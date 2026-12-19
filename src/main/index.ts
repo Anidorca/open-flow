@@ -274,6 +274,9 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
   if (isRecord(ext.t3)) {
     settings.t3 = ext.t3 as unknown as Settings['t3'];
   }
+  if (isRecord(ext.onboarding)) {
+    settings.onboarding = ext.onboarding as unknown as Settings['onboarding'];
+  }
 
   return settings;
 }
@@ -488,6 +491,9 @@ export function buildStoreSettingsPatch(
   }
   if (isRecord(patch.t3)) {
     mergeExtSection('t3', patch.t3 as Record<string, unknown>);
+  }
+  if (isRecord(patch.onboarding)) {
+    mergeExtSection('onboarding', patch.onboarding as Record<string, unknown>);
   }
 
   if (keysModified) {

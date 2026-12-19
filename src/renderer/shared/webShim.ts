@@ -583,6 +583,24 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
     } as Settings['t3'];
   }
 
+  if (isRecord(patch.onboarding)) {
+    const incomingOnboarding = patch.onboarding as Record<string, unknown>;
+    const currentOnboarding = (next.onboarding ?? {}) as Record<string, unknown>;
+    const mergedAccount = isRecord(incomingOnboarding.account)
+      ? {
+          ...(isRecord(currentOnboarding.account) ? currentOnboarding.account : {}),
+          ...incomingOnboarding.account,
+        }
+      : incomingOnboarding.account === null
+        ? null
+        : currentOnboarding.account;
+    next.onboarding = {
+      ...currentOnboarding,
+      ...incomingOnboarding,
+      ...(mergedAccount !== undefined ? { account: mergedAccount } : {}),
+    } as Settings['onboarding'];
+  }
+
   return next;
 }
 
@@ -781,10 +799,7 @@ function resolveApiBaseUrl(options: WebShimOptions, storage: WebShimStorage): st
 
   if (typeof window !== 'undefined' && window.location) {
     const { hostname, port } = window.location;
-    if (
-      (hostname === 'localhost' || hostname === '127.0.0.1') &&
-      (port === '5173' || port === '4173')
-    ) {
+    if ((hostname === 'localhost' || hostname === '127.0.0.1') && port === '5173') {
       return 'http://localhost:3001';
     }
   }

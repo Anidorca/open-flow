@@ -23,6 +23,8 @@ const DEFAULT_MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_COLLECTION_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_SYNC_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DIST_WEB_DIR = path.resolve(__dirname, '..', 'dist-web');
+const DEFAULT_RELEASE_DIR = path.resolve(__dirname, '..', 'release');
+const DEFAULT_MAX_ONBOARDING_BYTES = 256 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_RATE_LIMIT_MAX = 120;
@@ -139,6 +141,9 @@ function loadConfig(overrides = {}) {
   const fallbackDataDir = dataDir || (syncDataFile ? path.dirname(syncDataFile) : '');
   const distWebInput = overrides.distWebDir ?? env.DIST_WEB_DIR;
   const distWebDir = distWebInput ? path.resolve(String(distWebInput)) : DEFAULT_DIST_WEB_DIR;
+  const releaseDirInput = overrides.releaseDir ?? env.RELEASE_DIR;
+  const releaseDir = releaseDirInput ? path.resolve(String(releaseDirInput)) : DEFAULT_RELEASE_DIR;
+  const macDmgPath = (overrides.macDmgPath ?? env.MAC_DMG_PATH ?? '').trim();
 
   return {
     port: parsePort(overrides.port ?? env.PORT, DEFAULT_PORT),
@@ -146,6 +151,8 @@ function loadConfig(overrides = {}) {
     corsOrigin: overrides.corsOrigin ?? env.CORS_ORIGIN ?? '*',
     proxyToken: (overrides.proxyToken ?? env.OPENFLOW_PROXY_TOKEN ?? env.PROXY_AUTH_TOKEN ?? '').trim(),
     distWebDir,
+    releaseDir,
+    macDmgPath,
     maxAudioBytes: parsePositiveInt(overrides.maxAudioBytes ?? env.MAX_AUDIO_BYTES, DEFAULT_MAX_AUDIO_BYTES),
     upstreamTimeoutMs: parsePositiveInt(overrides.upstreamTimeoutMs ?? env.UPSTREAM_TIMEOUT_MS, DEFAULT_UPSTREAM_TIMEOUT_MS),
     rateLimitWindowMs: parsePositiveInt(overrides.rateLimitWindowMs ?? env.RATE_LIMIT_WINDOW_MS, DEFAULT_RATE_LIMIT_WINDOW_MS),
@@ -154,6 +161,11 @@ function loadConfig(overrides = {}) {
       String(overrides.allowHeuristicFallback ?? env.ALLOW_HEURISTIC_FALLBACK).toLowerCase() === 'true',
     dataDir,
     syncDataFile,
+    onboardingDataFile: (
+      overrides.onboardingDataFile ??
+      env.ONBOARDING_DATA_FILE ??
+      (fallbackDataDir ? path.join(fallbackDataDir, 'onboarding.json') : '')
+    ).trim(),
     callsDataFile: (
       overrides.callsDataFile ??
       env.CALLS_DATA_FILE ??
@@ -1790,6 +1802,250 @@ function resolveDistWebIndex(distWebDir) {
   return null;
 }
 
+const installerHashCache = new Map();
+
+function formatBytesHuman(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  const kb = bytes / 1024;
+  return `${kb.toFixed(1)} KB`;
+}
+
+function findLatestMacDmg(releaseDir, explicitDmgPath) {
+  if (explicitDmgPath) {
+    const resolved = path.resolve(explicitDmgPath);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch {
+      // Fall through to scanning releaseDir.
+    }
+  }
+  if (!releaseDir) {
+    return null;
+  }
+  try {
+    if (!fs.existsSync(releaseDir)) {
+      return null;
+    }
+    const found = [];
+    const stack = [releaseDir];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      const entries = fs.readdirSync(current, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== 'mac-arm64' && entry.name !== 'mac' && !entry.name.endsWith('.app')) {
+            stack.push(full);
+          }
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.dmg')) {
+          const stat = fs.statSync(full);
+          found.push({ path: full, mtimeMs: stat.mtimeMs, size: stat.size });
+        }
+      }
+    }
+    if (found.length === 0) return null;
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return found[0].path;
+  } catch {
+    return null;
+  }
+}
+
+function resolveMacInstallerInfo(releaseDir, explicitDmgPath, { computeSha256 = false } = {}) {
+  const filePath = findLatestMacDmg(releaseDir, explicitDmgPath);
+  if (!filePath) {
+    return {
+      available: false,
+      filename: 'Open-Flow-0.1.0-arm64.dmg',
+      version: '0.1.0',
+      arch: 'arm64',
+      platform: 'darwin',
+      sizeBytes: 0,
+      sizeFormatted: null,
+      signed: 'ad-hoc',
+      sha256: null,
+      downloadUrl: '/download/mac',
+      filePath: null,
+    };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return {
+      available: false,
+      filename: 'Open-Flow-0.1.0-arm64.dmg',
+      version: '0.1.0',
+      arch: 'arm64',
+      platform: 'darwin',
+      sizeBytes: 0,
+      sizeFormatted: null,
+      signed: 'ad-hoc',
+      sha256: null,
+      downloadUrl: '/download/mac',
+      filePath: null,
+    };
+  }
+
+  const rawName = path.basename(filePath);
+  const versionMatch = rawName.match(/(\d+\.\d+\.\d+)/);
+  const archMatch = rawName.match(/(arm64|x64|universal)/i);
+  const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}`;
+  let sha256 = installerHashCache.get(cacheKey) ?? null;
+
+  if (computeSha256 && !sha256) {
+    try {
+      const hash = crypto.createHash('sha256');
+      const fd = fs.openSync(filePath, 'r');
+      const chunk = Buffer.allocUnsafe(1024 * 1024);
+      try {
+        let bytesRead = 0;
+        while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+          hash.update(chunk.subarray(0, bytesRead));
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      sha256 = hash.digest('hex');
+      installerHashCache.set(cacheKey, sha256);
+    } catch {
+      sha256 = null;
+    }
+  }
+
+  return {
+    available: true,
+    filename: rawName,
+    downloadFilename: rawName.replace(/[^A-Za-z0-9._-]+/g, '-'),
+    version: versionMatch ? versionMatch[1] : '0.1.0',
+    arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
+    platform: 'darwin',
+    sizeBytes: stat.size,
+    sizeFormatted: formatBytesHuman(stat.size),
+    signed: 'ad-hoc',
+    sha256,
+    updatedAt: new Date(stat.mtimeMs).toISOString(),
+    downloadUrl: '/download/mac',
+    filePath,
+  };
+}
+
+function createOnboardingStore(dataFile) {
+  const namespaces = new Map();
+
+  function loadFromDisk() {
+    if (!dataFile) return;
+    try {
+      if (!fs.existsSync(dataFile)) return;
+      const raw = fs.readFileSync(dataFile, 'utf8');
+      if (!raw.trim()) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [ns, value] of Object.entries(parsed)) {
+          if (value && typeof value === 'object') {
+            namespaces.set(ns, value);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt/missing onboarding persistence file on boot.
+    }
+  }
+
+  function persistToDisk() {
+    if (!dataFile) return;
+    const dir = path.dirname(dataFile);
+    fs.mkdirSync(dir, { recursive: true });
+    const serialized = JSON.stringify(Object.fromEntries(namespaces.entries()), null, 2);
+    const tmpFile = `${dataFile}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, 'utf8');
+    fs.renameSync(tmpFile, dataFile);
+  }
+
+  loadFromDisk();
+
+  function sanitizeText(val, maxLen) {
+    if (typeof val !== 'string') return '';
+    return val.trim().slice(0, maxLen);
+  }
+
+  return {
+    get(namespaceId) {
+      return namespaces.get(namespaceId) ?? {
+        completed: false,
+        lastStep: 'account',
+        account: null,
+        setupId: null,
+        updatedAt: null,
+      };
+    },
+    save(namespaceId, body) {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new HttpError(400, 'INVALID_ONBOARDING_PAYLOAD', 'Onboarding payload must be a JSON object.');
+      }
+      const prev = namespaces.get(namespaceId) ?? {};
+      const rawAccount = body.account && typeof body.account === 'object' && !Array.isArray(body.account)
+        ? body.account
+        : null;
+      const email = rawAccount ? sanitizeText(rawAccount.email, 200) : '';
+      if (rawAccount && email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new HttpError(400, 'INVALID_EMAIL', 'Please provide a valid email address.');
+      }
+
+      const validSteps = new Set(['account', 'profile', 'engine', 'permissions', 'install']);
+      const lastStep = validSteps.has(body.lastStep) ? body.lastStep : (prev.lastStep || 'account');
+
+      const account = rawAccount
+        ? {
+            fullName: sanitizeText(rawAccount.fullName, 120),
+            email,
+            workspaceName: sanitizeText(rawAccount.workspaceName, 120),
+            teamSize: sanitizeText(rawAccount.teamSize, 40),
+            role: sanitizeText(rawAccount.role, 80),
+            useCases: Array.isArray(rawAccount.useCases)
+              ? rawAccount.useCases
+                  .filter((u) => typeof u === 'string' && u.trim())
+                  .map((u) => u.trim().slice(0, 60))
+                  .slice(0, 10)
+              : [],
+            authMode: rawAccount.authMode === 'login' ? 'login' : 'signup',
+            createdAt: typeof rawAccount.createdAt === 'number' && Number.isFinite(rawAccount.createdAt)
+              ? rawAccount.createdAt
+              : Date.now(),
+          }
+        : (prev.account ?? null);
+
+      const nowIso = new Date().toISOString();
+      const record = {
+        setupId: prev.setupId || `of_${crypto.randomBytes(6).toString('hex')}`,
+        completed: typeof body.completed === 'boolean' ? body.completed : Boolean(prev.completed),
+        completedAt: body.completed === true ? (prev.completedAt || nowIso) : (prev.completedAt ?? null),
+        lastStep,
+        skipped: typeof body.skipped === 'boolean' ? body.skipped : Boolean(prev.skipped),
+        account,
+        macAppInstalled: typeof body.macAppInstalled === 'boolean' ? body.macAppInstalled : Boolean(prev.macAppInstalled),
+        micVerified: typeof body.micVerified === 'boolean' ? body.micVerified : Boolean(prev.micVerified),
+        hotkeyVerified: typeof body.hotkeyVerified === 'boolean' ? body.hotkeyVerified : Boolean(prev.hotkeyVerified),
+        installerDownloaded: typeof body.installerDownloaded === 'boolean' ? body.installerDownloaded : Boolean(prev.installerDownloaded),
+        updatedAt: nowIso,
+      };
+
+      namespaces.set(namespaceId, record);
+      persistToDisk();
+      return record;
+    },
+    remove(namespaceId) {
+      const deleted = namespaces.delete(namespaceId);
+      if (deleted) persistToDisk();
+      return deleted;
+    },
+  };
+}
+
 function registerCollectionRoutes(app, basePath, store, { itemKey, listKey, filterFn }) {
   const jsonParser = express.json({ limit: DEFAULT_MAX_COLLECTION_BYTES });
 
@@ -1861,6 +2117,7 @@ function registerCollectionRoutes(app, basePath, store, { itemKey, listKey, filt
 function createApp(overrides = {}) {
   const config = loadConfig(overrides);
   const syncStore = createSyncStore(config.syncDataFile);
+  const onboardingStore = createOnboardingStore(config.onboardingDataFile);
   const callsStore = createJsonCollectionStore(config.callsDataFile, {
     label: 'calls',
     notFoundCode: 'CALL_NOT_FOUND',
@@ -1897,6 +2154,8 @@ function createApp(overrides = {}) {
         calls: true,
         t3Notes: true,
         sync: true,
+        onboarding: true,
+        macInstaller: resolveMacInstallerInfo(config.releaseDir, config.macDmgPath).available,
         staticWeb: Boolean(resolveDistWebIndex(config.distWebDir)),
       },
       providers: {
@@ -1911,13 +2170,40 @@ function createApp(overrides = {}) {
   app.get('/health', handleHealth);
   app.get('/api/health', handleHealth);
 
+  // Public macOS DMG installer download + metadata endpoint
+  app.get('/download/mac', (_req, res, next) => {
+    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath);
+    if (!info.available || !info.filePath) {
+      return sendError(
+        res,
+        404,
+        'INSTALLER_NOT_FOUND',
+        'macOS DMG installer has not been built yet. Run "npm run dist:mac" to generate it.'
+      );
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${info.downloadFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(path.basename(info.filePath), { root: path.dirname(info.filePath) }, (err) => {
+      if (err && !res.headersSent) {
+        return next(err);
+      }
+    });
+  });
+
+  app.get('/api/installer/info', (_req, res) => {
+    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, { computeSha256: true });
+    const { filePath: _omitFilePath, ...publicInfo } = info;
+    return res.status(200).json(publicInfo);
+  });
+
   // Serve built web frontend assets from dist-web/ when present.
   app.use(express.static(config.distWebDir, { index: ['index.html'], fallthrough: true }));
 
   app.get('/', (_req, res) => {
     const indexFile = resolveDistWebIndex(config.distWebDir);
     if (indexFile) {
-      return res.sendFile(indexFile);
+      return res.sendFile(path.basename(indexFile), { root: path.dirname(indexFile) });
     }
     return res.status(200).json({
       service: SERVICE_NAME,
@@ -2157,12 +2443,37 @@ function createApp(overrides = {}) {
     return res.status(200).json({ deleted });
   });
 
+  app.get('/api/onboarding', (req, res) => {
+    const namespaceId = resolveSyncNamespace(req);
+    return res.status(200).json(onboardingStore.get(namespaceId));
+  });
+
+  app.post(
+    '/api/onboarding',
+    express.json({ limit: DEFAULT_MAX_ONBOARDING_BYTES }),
+    (req, res, next) => {
+      try {
+        const namespaceId = resolveSyncNamespace(req);
+        const saved = onboardingStore.save(namespaceId, req.body);
+        return res.status(200).json(saved);
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.delete('/api/onboarding', (req, res) => {
+    const namespaceId = resolveSyncNamespace(req);
+    const deleted = onboardingStore.remove(namespaceId);
+    return res.status(200).json({ deleted });
+  });
+
   // SPA fallback for client-side routes when dist-web/ is built.
   app.use((req, res, next) => {
     if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/api') && !path.extname(req.path)) {
       const indexFile = resolveDistWebIndex(config.distWebDir);
       if (indexFile) {
-        return res.sendFile(indexFile);
+        return res.sendFile(path.basename(indexFile), { root: path.dirname(indexFile) });
       }
     }
     return next();

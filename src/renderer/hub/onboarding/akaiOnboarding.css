@@ -1,0 +1,1526 @@
+/* ==========================================================================
+   Akai Design System — Open Flow Signup, Onboarding & Installation Flow
+   Extracted from https://www.akai.run/ & https://www.akai.run/book-a-demo/
+   Scoped strictly to .akai-flow so Hub workspace styles stay untouched.
+   ========================================================================== */
+
+.akai-flow,
+.akai-flow *,
+.akai-flow *::before,
+.akai-flow *::after {
+  box-sizing: border-box;
+}
+
+.akai-flow {
+  /* Core Akai Palette */
+  --akai-bg: #090802;
+  --akai-bg-wash: #121212;
+  --akai-banner-bg: #1c1b16;
+  --akai-grey-deep: #0f0f0f;
+  --akai-grey-mid: #838383;
+  --akai-product-window: #0b0b0b;
+  --akai-product-sidebar: rgba(14, 14, 15, 0.92);
+  --akai-product-card: #141414;
+  --akai-product-card-glass: rgba(20, 20, 20, 0.9);
+  --akai-deck-card: #1a1a1a;
+
+  /* Akai Brand Accent & Semantic Tones */
+  --akai-mint: #c2eae0;
+  --akai-accent: #c2eae0;
+  --akai-accent-20: rgba(194, 234, 224, 0.2);
+  --akai-accent-12: rgba(194, 234, 224, 0.12);
+  --akai-accent-06: rgba(194, 234, 224, 0.06);
+  --akai-on-accent: #090802;
+  --akai-go: #2ce890;
+  --akai-go-soft: rgba(52, 168, 83, 0.14);
+  --akai-go-text: #5fd07e;
+  --akai-blue: #6fa8ee;
+  --akai-blue-soft: rgba(92, 155, 225, 0.16);
+  --akai-blue-text: #8dbbf2;
+  --akai-violet: #efc2ff;
+  --akai-violet-soft: rgba(239, 194, 255, 0.12);
+  --akai-warn: #e8cb2c;
+  --akai-warn-soft: rgba(232, 203, 44, 0.14);
+  --akai-stop: #ff6a52;
+  --akai-stop-soft: rgba(230, 0, 10, 0.14);
+  --akai-stop-text: #ff4d55;
+
+  /* Akai Ink & Hairline Borders */
+  --akai-ink: #ffffff;
+  --akai-paper: #f5f5f5;
+  --akai-paper-75: rgba(245, 245, 245, 0.75);
+  --akai-paper-50: rgba(245, 245, 245, 0.5);
+  --akai-paper-35: rgba(245, 245, 245, 0.35);
+  --akai-paper-30: rgba(245, 245, 245, 0.3);
+  --akai-paper-10: rgba(245, 245, 245, 0.1);
+  --akai-paper-08: rgba(245, 245, 245, 0.08);
+  --akai-paper-05: rgba(245, 245, 245, 0.05);
+  --akai-hairline: rgba(255, 255, 255, 0.1);
+  --akai-hairline-hover: rgba(255, 255, 255, 0.22);
+  --akai-image-edge: rgba(255, 255, 255, 0.07);
+  --akai-divider: rgba(255, 255, 255, 0.055);
+  --akai-mark-ink: rgba(192, 192, 192, 0.32);
+
+  /* Akai Typography */
+  --akai-font-display: 'Geist', 'GeistSans', -apple-system, BlinkMacSystemFont, 'SF Pro Display',
+    'Inter', system-ui, sans-serif;
+  --akai-font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui,
+    sans-serif;
+  --akai-font-mono: 'Geist Mono', 'GeistMono', ui-monospace, SFMono-Regular, Menlo, Monaco,
+    monospace;
+
+  /* Akai Radii */
+  --akai-radius-sm: 3px;
+  --akai-radius-tag: 4px;
+  --akai-radius-btn: 6px;
+  --akai-radius-field: 7px;
+  --akai-radius-card: 8px;
+  --akai-radius-panel: 12px;
+  --akai-radius-pill: 999px;
+
+  /* Akai Motion */
+  --akai-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --akai-press-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  min-height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background-color: var(--akai-bg);
+  color: var(--akai-paper);
+  font-family: var(--akai-font-display);
+  font-size: 16px;
+  line-height: 1.5;
+  color-scheme: dark;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ==========================================================================
+   Top Announcement Bar (#1c1b16, 40px)
+   ========================================================================== */
+
+.akai-top-banner {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 96px;
+  background: var(--akai-banner-bg);
+  border-bottom: 1px solid var(--akai-divider);
+  color: var(--akai-ink);
+  font-family: var(--akai-font-display);
+  font-size: 12px;
+  font-weight: 450;
+  letter-spacing: -0.13px;
+  text-align: center;
+  -webkit-app-region: drag;
+}
+
+.akai-top-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: color 0.14s var(--akai-press-ease);
+}
+
+.akai-top-banner-btn:hover {
+  color: var(--akai-accent);
+}
+
+.akai-top-banner-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  box-shadow: 0 0 8px rgba(44, 232, 144, 0.65);
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Sticky Header (68px, 3-column grid: nav | centered wordmark | actions)
+   ========================================================================== */
+
+.akai-header {
+  position: sticky;
+  top: 0;
+  z-index: 18;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 20px;
+  height: 68px;
+  padding: 0 clamp(20px, 4vw, 40px);
+  background: linear-gradient(
+    to bottom,
+    rgba(9, 8, 2, 0.94) 0%,
+    rgba(9, 8, 2, 0.78) 65%,
+    rgba(9, 8, 2, 0) 100%
+  );
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.akai-header-nav {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  min-width: 0;
+}
+
+.akai-nav-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  font-family: var(--akai-font-display);
+  font-size: 14px;
+  font-weight: 450;
+  letter-spacing: -0.14px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s var(--akai-press-ease);
+}
+
+.akai-nav-link:hover,
+.akai-nav-link.is-active {
+  color: var(--akai-accent);
+}
+
+.akai-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-self: center;
+  color: var(--akai-ink);
+  font-family: var(--akai-font-display);
+  font-size: 19px;
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  user-select: none;
+}
+
+.akai-wordmark-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--akai-ink);
+  color: var(--akai-bg);
+}
+
+.akai-wordmark-sub {
+  font-family: var(--akai-font-mono);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--akai-paper-50);
+  padding: 2px 6px;
+  border-radius: var(--akai-radius-sm);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+}
+
+.akai-header-ghost-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--akai-ink);
+  font-family: var(--akai-font-display);
+  font-size: 14px;
+  font-weight: 450;
+  letter-spacing: -0.14px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s var(--akai-press-ease);
+}
+
+.akai-header-ghost-link:hover {
+  color: var(--akai-accent);
+}
+
+.akai-header-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--akai-radius-sm);
+  background: var(--akai-hairline);
+  backdrop-filter: blur(12px);
+  color: var(--akai-ink);
+  font-family: var(--akai-font-display);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.15px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.14s var(--akai-press-ease),
+    transform 0.12s var(--akai-press-ease);
+}
+
+.akai-header-pill:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.akai-header-pill:active {
+  transform: scale(0.97);
+}
+
+/* ==========================================================================
+   Orbital Mint Radiance Canvas & Technical Corner Telemetry Marks
+   ========================================================================== */
+
+.akai-stage {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 20px clamp(20px, 5vw, 64px) 64px;
+  isolation: isolate;
+}
+
+.akai-orbital-backdrop {
+  position: absolute;
+  top: -120px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(1180px, 100vw);
+  height: 640px;
+  pointer-events: none;
+  z-index: -1;
+  overflow: hidden;
+}
+
+.akai-orbital-ring {
+  position: absolute;
+  inset: 30px 10% -180px;
+  border-radius: 50%;
+  background:
+    radial-gradient(
+      closest-side,
+      rgba(9, 8, 2, 1) 46%,
+      rgba(194, 234, 224, 0.18) 62%,
+      rgba(194, 234, 224, 0.34) 70%,
+      rgba(194, 234, 224, 0.14) 80%,
+      rgba(9, 8, 2, 0) 94%
+    );
+  filter: blur(12px);
+  opacity: 0.78;
+}
+
+.akai-orbital-ring::after {
+  content: '';
+  position: absolute;
+  inset: 14%;
+  border-radius: 50%;
+  border: 1px solid rgba(194, 234, 224, 0.22);
+  box-shadow:
+    0 0 80px 12px rgba(194, 234, 224, 0.12),
+    inset 0 0 60px 8px rgba(194, 234, 224, 0.08);
+}
+
+.akai-orbital-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.075) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 68% 58% at 50% 34%, #000 10%, transparent 78%);
+  opacity: 0.55;
+}
+
+.akai-mono-mark {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  user-select: none;
+  margin: 0;
+  font-family: var(--akai-font-mono);
+  font-size: 9px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--akai-mark-ink);
+  white-space: pre-line;
+}
+
+.akai-mono-mark.is-tl {
+  top: 12px;
+  left: clamp(20px, 5vw, 64px);
+  text-align: left;
+}
+
+.akai-mono-mark.is-tr {
+  top: 12px;
+  right: clamp(20px, 5vw, 64px);
+  text-align: right;
+}
+
+/* ==========================================================================
+   Horizontal Akai Step Indicator (bookSteps)
+   ========================================================================== */
+
+.akai-container {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.akai-stepper-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding-top: 8px;
+}
+
+.akai-eyebrow {
+  margin: 0;
+  font-family: var(--akai-font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--akai-paper-35);
+}
+
+.akai-book-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 14px;
+  list-style: none;
+  border-radius: var(--akai-radius-panel);
+  background: rgba(20, 20, 20, 0.72);
+  border: 1px solid var(--akai-image-edge);
+  backdrop-filter: blur(16px);
+}
+
+.akai-book-step-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.akai-book-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--akai-radius-btn);
+  background: transparent;
+  color: var(--akai-paper-50);
+  font-family: var(--akai-font-display);
+  font-size: 12.5px;
+  font-weight: 450;
+  cursor: pointer;
+  transition:
+    color 0.2s var(--akai-ease),
+    background-color 0.2s var(--akai-ease),
+    border-color 0.2s var(--akai-ease);
+}
+
+.akai-book-step-btn:hover {
+  color: var(--akai-paper);
+  background: var(--akai-paper-05);
+}
+
+.akai-book-step-btn.is-now {
+  color: var(--akai-paper);
+  background: var(--akai-paper-08);
+  border-color: var(--akai-hairline);
+}
+
+.akai-book-step-btn.is-past {
+  color: var(--akai-accent);
+}
+
+.akai-book-step-num {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: inherit;
+  opacity: 0.75;
+}
+
+.akai-book-step-btn.is-now .akai-book-step-num,
+.akai-book-step-btn.is-past .akai-book-step-num {
+  opacity: 1;
+  color: var(--akai-accent);
+}
+
+.akai-book-step-rule {
+  width: 22px;
+  height: 1px;
+  background: var(--akai-hairline);
+  transition: background-color 0.24s var(--akai-ease);
+}
+
+.akai-book-step-rule.is-lit {
+  background: var(--akai-accent);
+}
+
+/* ==========================================================================
+   Hero Title & Proof Pill (matches Akai / and /book-a-demo)
+   ========================================================================== */
+
+.akai-hero-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.akai-h1 {
+  margin: 0;
+  font-family: var(--akai-font-display);
+  font-size: clamp(34px, 4.4vw, 52px);
+  font-weight: 400;
+  line-height: 1.02;
+  letter-spacing: -0.015em;
+  color: var(--akai-paper);
+}
+
+.akai-h1-mint {
+  color: var(--akai-mint);
+}
+
+.akai-lead {
+  margin: 0;
+  max-width: 520px;
+  font-family: var(--akai-font-body);
+  font-size: 16px;
+  font-weight: 300;
+  line-height: 1.5;
+  letter-spacing: 0.005em;
+  color: var(--akai-paper-50);
+}
+
+.akai-proof-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px 8px 12px;
+  border-radius: var(--akai-radius-card);
+  background: var(--akai-ink);
+  color: var(--akai-bg);
+  font-family: var(--akai-font-body);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.akai-proof-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--akai-font-display);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  padding-right: 10px;
+  border-right: 1px solid rgba(9, 8, 2, 0.14);
+}
+
+.akai-counter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: var(--akai-radius-btn);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--akai-image-edge);
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--akai-paper-50);
+}
+
+.akai-counter-pill strong {
+  color: var(--akai-paper);
+  font-weight: 500;
+}
+
+/* ==========================================================================
+   Akai 2-Column Workspace Grid (Form / Controls + Live Glass Product Panel)
+   ========================================================================== */
+
+.akai-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.akai-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 28px;
+  border-radius: var(--akai-radius-panel);
+  background: var(--akai-grey-deep);
+  outline: 1px solid var(--akai-image-edge);
+  outline-offset: -1px;
+}
+
+.akai-panel-glass {
+  background: var(--akai-product-card-glass);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
+}
+
+.akai-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.akai-section-title {
+  margin: 0;
+  font-family: var(--akai-font-display);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--akai-paper);
+}
+
+.akai-section-subtitle {
+  margin: 6px 0 0;
+  font-family: var(--akai-font-body);
+  font-size: 14px;
+  font-weight: 300;
+  line-height: 1.5;
+  color: var(--akai-paper-50);
+}
+
+/* ==========================================================================
+   Akai Form Fields (exact hs-input & hs-form-field styling)
+   ========================================================================== */
+
+.akai-auth-switch {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--akai-radius-btn);
+  background: var(--akai-paper-05);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-auth-tab {
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--akai-paper-50);
+  font-family: var(--akai-font-display);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--akai-ease),
+    color 0.16s var(--akai-ease);
+}
+
+.akai-auth-tab.is-active {
+  background: var(--akai-ink);
+  color: var(--akai-bg);
+}
+
+.akai-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.akai-field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.akai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.akai-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  color: var(--akai-paper);
+}
+
+.akai-label-hint {
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--akai-paper-35);
+}
+
+.akai-input,
+.akai-select,
+.akai-textarea {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--akai-radius-btn);
+  background: var(--akai-paper-05);
+  color: var(--akai-paper);
+  font-family: var(--akai-font-body);
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  outline: none;
+  transition:
+    background-color 0.14s var(--akai-press-ease),
+    border-color 0.14s var(--akai-press-ease),
+    box-shadow 0.14s var(--akai-press-ease);
+}
+
+.akai-textarea {
+  height: auto;
+  min-height: 84px;
+  padding: 10px 12px;
+  resize: vertical;
+}
+
+.akai-input::placeholder,
+.akai-textarea::placeholder {
+  color: var(--akai-paper-30);
+}
+
+.akai-input:hover,
+.akai-select:hover,
+.akai-textarea:hover {
+  background: var(--akai-paper-08);
+}
+
+.akai-input:focus,
+.akai-select:focus,
+.akai-textarea:focus {
+  background: var(--akai-paper-08);
+  border-color: var(--akai-accent);
+  box-shadow:
+    0 0 0 1px var(--akai-accent),
+    0 0 0 4px var(--akai-accent-20);
+}
+
+.akai-input.has-error {
+  border-color: var(--akai-stop);
+  box-shadow: 0 0 0 3px var(--akai-stop-soft);
+}
+
+.akai-select option {
+  background: #141414;
+  color: #f5f5f5;
+}
+
+.akai-error-text {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-stop-text);
+}
+
+/* ==========================================================================
+   Akai Buttons (h2BtnPrimary mint, h2BtnGhost glass, spBtn product)
+   ========================================================================== */
+
+.akai-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 20px;
+  border: 1px solid var(--akai-hairline);
+  border-radius: var(--akai-radius-btn);
+  background: var(--akai-paper-05);
+  color: var(--akai-paper);
+  font-family: var(--akai-font-display);
+  font-size: 14.5px;
+  font-weight: 500;
+  letter-spacing: -0.15px;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color 0.14s var(--akai-press-ease),
+    border-color 0.14s var(--akai-press-ease),
+    filter 0.14s var(--akai-press-ease),
+    transform 0.12s var(--akai-press-ease);
+}
+
+.akai-btn:hover:not(:disabled) {
+  background: var(--akai-paper-10);
+  border-color: var(--akai-hairline-hover);
+}
+
+.akai-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.akai-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.akai-btn-primary {
+  background: var(--akai-accent);
+  border-color: var(--akai-accent);
+  color: var(--akai-on-accent);
+}
+
+.akai-btn-primary:hover:not(:disabled) {
+  background: #d2f2e9;
+  border-color: #d2f2e9;
+  filter: none;
+}
+
+.akai-btn-white {
+  background: var(--akai-ink);
+  border-color: var(--akai-ink);
+  color: var(--akai-bg);
+}
+
+.akai-btn-white:hover:not(:disabled) {
+  background: #e5e5e5;
+  border-color: #e5e5e5;
+}
+
+.akai-btn-sm {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--akai-radius-field);
+  font-size: 12px;
+}
+
+.akai-actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--akai-divider);
+}
+
+.akai-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   Akai Status Pills & Chips (spPill, spChip, tags)
+   ========================================================================== */
+
+.akai-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--akai-radius-pill);
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.akai-pill.is-good {
+  background: var(--akai-go-soft);
+  color: var(--akai-go-text);
+}
+
+.akai-pill.is-blue {
+  background: var(--akai-blue-soft);
+  color: var(--akai-blue-text);
+}
+
+.akai-pill.is-mint {
+  background: var(--akai-accent-12);
+  color: var(--akai-accent);
+}
+
+.akai-pill.is-warn {
+  background: var(--akai-warn-soft);
+  color: var(--akai-warn);
+}
+
+.akai-pill.is-stop {
+  background: var(--akai-stop-soft);
+  color: var(--akai-stop-text);
+}
+
+.akai-pill.is-idle {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--akai-paper-50);
+}
+
+.akai-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.akai-pill-dot.is-pulse {
+  animation: akaiPulse 1.8s ease-out infinite;
+}
+
+@keyframes akaiPulse {
+  0% {
+    box-shadow: 0 0 0 0 currentColor;
+  }
+  70% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* ==========================================================================
+   Selection Cards & Chip Lists (Use Cases, Styles, Providers, Hotkeys)
+   ========================================================================== */
+
+.akai-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.akai-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--akai-image-edge);
+  border-radius: var(--akai-radius-btn);
+  background: var(--akai-paper-05);
+  color: var(--akai-paper-75);
+  font-family: var(--akai-font-body);
+  font-size: 13px;
+  font-weight: 450;
+  cursor: pointer;
+  transition:
+    background-color 0.14s var(--akai-ease),
+    border-color 0.14s var(--akai-ease),
+    color 0.14s var(--akai-ease);
+}
+
+.akai-chip-btn:hover {
+  background: var(--akai-paper-08);
+  color: var(--akai-paper);
+}
+
+.akai-chip-btn.is-selected {
+  background: var(--akai-accent-12);
+  border-color: var(--akai-accent);
+  color: var(--akai-accent);
+}
+
+.akai-option-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.akai-option-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.akai-option-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 14px 16px;
+  text-align: left;
+  border: 1px solid var(--akai-image-edge);
+  border-radius: var(--akai-radius-card);
+  background: var(--akai-product-card);
+  color: var(--akai-paper);
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--akai-ease),
+    background-color 0.16s var(--akai-ease),
+    transform 0.12s var(--akai-press-ease);
+}
+
+.akai-option-card:hover {
+  border-color: var(--akai-hairline-hover);
+  background: #181818;
+}
+
+.akai-option-card.is-selected {
+  border-color: var(--akai-accent);
+  background: linear-gradient(
+    180deg,
+    rgba(194, 234, 224, 0.08) 0%,
+    rgba(20, 20, 20, 0.96) 100%
+  );
+}
+
+.akai-option-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.akai-option-title {
+  font-family: var(--akai-font-display);
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--akai-paper);
+}
+
+.akai-option-desc {
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  font-weight: 300;
+  line-height: 1.45;
+  color: var(--akai-paper-50);
+}
+
+/* ==========================================================================
+   Akai How-It-Works Vertical Mint Step Rail (howSteps + howChip)
+   ========================================================================== */
+
+.akai-how-rail-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.akai-how-rail-list::before {
+  content: '';
+  position: absolute;
+  left: 13px;
+  top: 20px;
+  bottom: 20px;
+  width: 2px;
+  background: linear-gradient(to bottom, var(--akai-accent), rgba(46, 46, 44, 0.8));
+}
+
+.akai-how-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.akai-how-chip {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--akai-radius-pill);
+  background: #2e2e2c;
+  color: var(--akai-paper-50);
+  font-family: var(--akai-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    background-color 0.22s var(--akai-ease),
+    color 0.22s var(--akai-ease);
+}
+
+.akai-how-step.is-lit .akai-how-chip {
+  background: var(--akai-accent);
+  color: var(--akai-bg);
+}
+
+.akai-how-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.akai-how-step-title {
+  font-family: var(--akai-font-display);
+  font-size: 16px;
+  font-weight: 450;
+  color: var(--akai-paper);
+}
+
+.akai-how-step-copy {
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
+  font-weight: 300;
+  line-height: 1.5;
+  color: var(--akai-paper-50);
+}
+
+/* ==========================================================================
+   Akai Floating Product Preview Card (hsCard / spCard)
+   ========================================================================== */
+
+.akai-preview-window {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  border-radius: var(--akai-radius-panel);
+  background: var(--akai-product-window);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-preview-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--akai-divider);
+}
+
+.akai-preview-chrome-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.akai-hs-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--akai-radius-card);
+  background: var(--akai-ink);
+  flex-shrink: 0;
+}
+
+.akai-hs-badge > span {
+  width: 11px;
+  height: 11px;
+  border-radius: var(--akai-radius-pill);
+  background: var(--akai-mint);
+}
+
+.akai-hs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--akai-radius-panel);
+  background: var(--akai-product-card);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-hs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--akai-radius-btn);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 13px;
+}
+
+.akai-hs-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.akai-hs-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  color: var(--akai-paper-75);
+  flex-shrink: 0;
+}
+
+.akai-hs-row-title {
+  color: var(--akai-paper);
+  font-weight: 450;
+}
+
+.akai-hs-row-meta {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  color: var(--akai-paper-50);
+}
+
+.akai-quote-box {
+  padding: 12px 14px;
+  border-radius: var(--akai-radius-card);
+  background: rgba(194, 234, 224, 0.05);
+  border: 1px solid rgba(194, 234, 224, 0.16);
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--akai-paper);
+}
+
+.akai-quote-box.is-raw {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--akai-image-edge);
+  color: var(--akai-paper-50);
+  font-style: italic;
+}
+
+/* ==========================================================================
+   Toggle Rows, Waveform Meter, Code Blocks & Install Case Cards
+   ========================================================================== */
+
+.akai-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: var(--akai-radius-card);
+  background: var(--akai-product-card);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-toggle-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.akai-toggle-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--akai-paper);
+}
+
+.akai-toggle-desc {
+  font-family: var(--akai-font-body);
+  font-size: 12px;
+  font-weight: 300;
+  color: var(--akai-paper-50);
+}
+
+.akai-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
+  height: 22px;
+  padding: 2px;
+  border: 1px solid var(--akai-hairline);
+  border-radius: var(--akai-radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 0.18s var(--akai-ease),
+    border-color 0.18s var(--akai-ease);
+}
+
+.akai-switch.is-on {
+  background: var(--akai-accent);
+  border-color: var(--akai-accent);
+}
+
+.akai-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--akai-ink);
+  transform: translateX(0);
+  transition: transform 0.18s var(--akai-ease), background-color 0.18s var(--akai-ease);
+}
+
+.akai-switch.is-on .akai-switch-thumb {
+  background: var(--akai-bg);
+  transform: translateX(18px);
+}
+
+.akai-waveform {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--akai-radius-card);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-waveform-bar {
+  width: 4px;
+  min-height: 6px;
+  border-radius: 999px;
+  background: var(--akai-accent);
+  transition: height 0.12s linear;
+}
+
+.akai-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--akai-radius-btn);
+  background: #070705;
+  border: 1px solid var(--akai-image-edge);
+  font-family: var(--akai-font-mono);
+  font-size: 11.5px;
+  color: var(--akai-accent);
+  overflow-x: auto;
+}
+
+.akai-code-box code {
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.akai-case-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.akai-case-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border-radius: var(--akai-radius-panel);
+  background: var(--akai-product-card);
+  border: 1px solid var(--akai-image-edge);
+}
+
+.akai-case-card.is-featured {
+  border-color: rgba(194, 234, 224, 0.35);
+  background: linear-gradient(
+    180deg,
+    rgba(194, 234, 224, 0.09) 0%,
+    rgba(20, 20, 20, 0.98) 55%
+  );
+}
+
+.akai-case-meta {
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--akai-paper-50);
+}
+
+.akai-case-title {
+  margin: 0;
+  font-family: var(--akai-font-display);
+  font-size: 19px;
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  color: var(--akai-paper);
+}
+
+.akai-case-desc {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
+  font-weight: 300;
+  line-height: 1.5;
+  color: var(--akai-paper-50);
+  flex: 1;
+}
+
+.akai-footnote {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12px;
+  font-weight: 300;
+  color: var(--akai-paper-50);
+  text-align: center;
+}
+
+.akai-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--akai-hairline);
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--akai-paper);
+}
+
+/* ==========================================================================
+   Hub Header Setup Trigger Pill (used inside HubApp topbar)
+   ========================================================================== */
+
+.hub-setup-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(194, 234, 224, 0.35);
+  background: #090802;
+  color: #c2eae0;
+  font-family: 'Geist', 'Inter', -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.12s ease;
+}
+
+.hub-setup-trigger-btn:hover {
+  background: #181712;
+  border-color: #c2eae0;
+}
+
+.hub-setup-trigger-btn:active {
+  transform: scale(0.97);
+}
+
+.hub-setup-trigger-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #2ce890;
+}
+
+.hub-setup-trigger-dot.is-pending {
+  background: #c2eae0;
+}
+
+/* ==========================================================================
+   Responsive Breakpoints & Reduced Motion
+   ========================================================================== */
+
+@media (max-width: 960px) {
+  .akai-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .akai-case-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .akai-header-nav {
+    display: none;
+  }
+  .akai-header {
+    grid-template-columns: auto 1fr;
+  }
+  .akai-wordmark {
+    justify-self: start;
+  }
+  .akai-mono-mark {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .akai-field-row,
+  .akai-option-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .akai-panel {
+    padding: 20px;
+  }
+  .akai-book-step-rule {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .akai-pill-dot.is-pulse {
+    animation: none;
+  }
+  .akai-flow * {
+    transition-duration: 0.01ms !important;
+  }
+}

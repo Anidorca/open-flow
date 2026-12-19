@@ -1000,6 +1000,39 @@ export interface T3IntegrationSettings {
   autoAttachContext: boolean;
 }
 
+/** Step identifier within the Akai Signup, Onboarding, and Installation flow. */
+export type OnboardingStepId =
+  | 'account'
+  | 'profile'
+  | 'engine'
+  | 'permissions'
+  | 'install';
+
+/** User account details collected during Signup / Sign In. */
+export interface OnboardingAccountProfile {
+  fullName: string;
+  email: string;
+  workspaceName: string;
+  teamSize: string;
+  role: string;
+  useCases: string[];
+  authMode: 'signup' | 'login';
+  createdAt: number;
+}
+
+/** Persisted state for Signup, Onboarding, and Mac Installation setup. */
+export interface OnboardingSettings {
+  completed: boolean;
+  completedAt: number | null;
+  lastStep: OnboardingStepId;
+  skipped?: boolean;
+  account?: OnboardingAccountProfile | null;
+  macAppInstalled?: boolean;
+  micVerified?: boolean;
+  hotkeyVerified?: boolean;
+  installerDownloaded?: boolean;
+}
+
 /** Complete persisted user configuration. */
 export interface Settings {
   general: GeneralSettings;
@@ -1012,6 +1045,7 @@ export interface Settings {
   styles?: StyleSettings;
   transforms?: TransformSettings;
   t3?: T3IntegrationSettings;
+  onboarding?: OnboardingSettings;
 }
 
 export type PartialSettings = DeepPartial<Settings>;
