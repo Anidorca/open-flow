@@ -144,7 +144,7 @@ function loadConfig(overrides = {}) {
   const releaseDirInput = overrides.releaseDir ?? env.RELEASE_DIR;
   const releaseDir = releaseDirInput ? path.resolve(String(releaseDirInput)) : DEFAULT_RELEASE_DIR;
   const macDmgPath = (overrides.macDmgPath ?? env.MAC_DMG_PATH ?? '').trim();
-  const macDmgFallbackUrl = sanitizeEndpoint(
+  const macDmgFallbackUrl = normalizeBaseUrl(
     overrides.macDmgFallbackUrl ?? env.MAC_DMG_DOWNLOAD_URL ?? '',
     ''
   );
