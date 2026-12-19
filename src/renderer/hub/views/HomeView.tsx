@@ -25,19 +25,76 @@ export interface HomeStats {
   baselineTypingWpm?: number;
 }
 
+/** Loose input shape compatible with `TranscriptItem` and `HistoryEntry`. */
+export interface RecentTranscriptInput {
+  id: string;
+  formattedText?: string;
+  rawText?: string;
+  text?: string;
+  createdAt?: number;
+  durationMs?: number;
+  wordCount?: number;
+  wpm?: number;
+  appName?: string | null;
+  style?: string | null;
+  sttProvider?: string | null;
+  llmProvider?: string | null;
+  injected?: boolean;
+  error?: string | null;
+}
+
+/** Normalized recent dictation entry rendered in the Home activity feed. */
+export interface RecentActivityItem {
+  id: string;
+  formattedText: string;
+  rawText: string;
+  hasCleanupChanges: boolean;
+  createdAt: number;
+  durationMs: number;
+  wordCount: number;
+  wpm: number;
+  appName: string | null;
+  style: string | null;
+  injected: boolean;
+  error: string | null;
+}
+
+export interface DailyActivityPoint {
+  dayKey: string;
+  label: string;
+  words: number;
+  count: number;
+  isToday: boolean;
+}
+
+export interface ActivitySummary {
+  todayWords: number;
+  dailyStreakDays: number;
+  weeklyPoints: DailyActivityPoint[];
+  weeklyWords: number;
+  topAppName: string | null;
+}
+
 export interface HomeViewProps {
   userName?: string;
   shortcutLabel?: string;
   stats?: Partial<HomeStats>;
   permissions?: Partial<PermissionStatusMap>;
+  recentTranscripts?: ReadonlyArray<RecentTranscriptInput>;
+  maxRecentItems?: number;
   isDictating?: boolean;
   liveTranscript?: string;
   onRefreshStats?: () => Promise<Partial<HomeStats> | void> | void;
   onRefreshPermissions?: () => Promise<Partial<PermissionStatusMap> | void> | void;
+  onRefreshActivity?: () => Promise<ReadonlyArray<RecentTranscriptInput> | void> | void;
   onRequestPermission?: (kind: PermissionKind) => Promise<PermissionState | boolean | void> | void;
   onOpenPermissionSettings?: (kind: PermissionKind) => Promise<boolean | void> | void;
   onStartTestDictation?: () => Promise<void> | void;
   onStopTestDictation?: () => Promise<void> | void;
+  onCopyTranscript?: (
+    text: string,
+    item: RecentActivityItem
+  ) => Promise<boolean | void> | boolean | void;
   onOpenHistory?: () => void;
   onOpenSettings?: () => void;
   className?: string;
@@ -84,6 +141,8 @@ type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
  * fallback bridge shapes (`window.openFlow`, `window.electronAPI`).
  */
 interface PreloadBridgeLike {
+  invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  on?: (channel: string, cb: (payload: unknown) => void) => (() => void) | void;
   app?: {
     getState?: () => Promise<unknown>;
     checkPermissions?: () => Promise<unknown>;
@@ -102,13 +161,19 @@ interface PreloadBridgeLike {
     onStatusChange?: (cb: (active: boolean) => void) => (() => void) | void;
   };
   transcripts?: {
+    list?: (filter?: { limit?: number; offset?: number }) => Promise<unknown>;
+    copy?: (id: string) => Promise<boolean>;
     stats?: () => Promise<unknown>;
+  };
+  history?: {
+    list?: (filter?: { limit?: number; offset?: number }) => Promise<unknown>;
   };
   settings?: {
     get?: () => Promise<unknown>;
   };
   events?: {
     onStateChanged?: (cb: (state: unknown) => void) => (() => void) | void;
+    onAudioLevel?: (cb: (update: unknown) => void) => (() => void) | void;
     onPartialTranscript?: (cb: (update: unknown) => void) => (() => void) | void;
     onTranscriptCreated?: (cb: (item: unknown) => void) => (() => void) | void;
     onSettingsChanged?: (cb: (settings: unknown) => void) => (() => void) | void;
@@ -141,8 +206,55 @@ interface BridgeWindowLike {
   webkitSpeechRecognition?: SpeechRecognitionConstructor;
 }
 
+interface EngineSummary {
+  providerLabel: string;
+  styleLabel: string | null;
+}
+
+interface QuickPromptPreset {
+  id: string;
+  label: string;
+  sample: string;
+}
+
 const DEFAULT_BASELINE_TYPING_WPM = 40;
 const DEFAULT_SHORTCUT_LABEL = 'Fn';
+const DEFAULT_MAX_RECENT_ITEMS = 5;
+const RECENT_FETCH_LIMIT = 60;
+const WAVE_BAR_COUNT = 24;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+const QUICK_TEST_PROMPTS: readonly QuickPromptPreset[] = [
+  {
+    id: 'slack',
+    label: 'Slack update',
+    sample: 'Hey team, um, let us push the release review to Thursday at 10 AM.',
+  },
+  {
+    id: 'email',
+    label: 'Email reply',
+    sample: 'Thanks for sending the proposal over. I will review the timeline this afternoon.',
+  },
+  {
+    id: 'cleanup',
+    label: 'Filler cleanup',
+    sample: 'So basically I wanted to, like, quickly test how cleanly Open Flow formats speech.',
+  },
+  {
+    id: 'notes',
+    label: 'Product note',
+    sample: 'Action items: finalize onboarding copy, verify microphone levels, and ship build.',
+  },
+];
+
+const PROVIDER_LABELS: Record<string, string> = {
+  'whisper-local': 'Local Whisper',
+  'local-whisper': 'Local Whisper',
+  openai: 'OpenAI Whisper',
+  groq: 'Groq Whisper',
+  deepgram: 'Deepgram',
+  custom: 'Custom STT',
+};
 
 const DEFAULT_STATS: HomeStats = {
   averageWpm: 0,
@@ -182,6 +294,26 @@ function readFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? value
     : undefined;
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function extractTranscriptText(record: Record<string, unknown>): {
+  formattedText: string;
+  rawText: string;
+} {
+  const formatted =
+    readNonEmptyString(record.formattedText) ??
+    readNonEmptyString(record.text) ??
+    readNonEmptyString(record.rawText) ??
+    '';
+  const raw =
+    readNonEmptyString(record.rawText) ??
+    readNonEmptyString(record.text) ??
+    formatted;
+  return { formattedText: formatted, rawText: raw };
 }
 
 export function normalizePermissionState(value: unknown): PermissionState {
@@ -293,15 +425,117 @@ function normalizeStats(raw: unknown): Partial<HomeStats> {
   return next;
 }
 
-function extractShortcutFromSettings(raw: unknown): string | null {
-  if (!isRecord(raw) || !isRecord(raw.hotkeys)) {
+export function normalizeRecentItem(raw: unknown): RecentActivityItem | null {
+  if (!isRecord(raw)) {
     return null;
   }
-  const candidate = raw.hotkeys.pushToTalk ?? raw.hotkeys.toggleDictation;
-  if (typeof candidate === 'string' && candidate.trim().length > 0) {
-    return candidate.trim();
+  const { formattedText, rawText } = extractTranscriptText(raw);
+  const error = readNonEmptyString(raw.error);
+  if (!formattedText && !error) {
+    return null;
+  }
+
+  const createdAt = readFiniteNumber(raw.createdAt) ?? Date.now();
+  const id =
+    readNonEmptyString(raw.id) ??
+    `recent-${createdAt}-${Math.abs(formattedText.length * 31)}`;
+  const durationMs = readFiniteNumber(raw.durationMs) ?? 0;
+  const wordCount = readFiniteNumber(raw.wordCount) ?? countWords(formattedText);
+
+  let wpm = readFiniteNumber(raw.wpm) ?? 0;
+  if (wpm === 0 && wordCount > 0 && durationMs >= 1000) {
+    wpm = Math.round((wordCount / durationMs) * 60_000);
+  }
+
+  const rawTrimmed = rawText.trim();
+  const formattedTrimmed = formattedText.trim();
+  const hasCleanupChanges =
+    Boolean(rawTrimmed) &&
+    Boolean(formattedTrimmed) &&
+    rawTrimmed !== formattedTrimmed;
+
+  return {
+    id,
+    formattedText: formattedTrimmed || error || '',
+    rawText: rawTrimmed,
+    hasCleanupChanges,
+    createdAt,
+    durationMs,
+    wordCount,
+    wpm,
+    appName: readNonEmptyString(raw.appName),
+    style: readNonEmptyString(raw.style),
+    injected: typeof raw.injected === 'boolean' ? raw.injected : true,
+    error,
+  };
+}
+
+function normalizeRecentList(raw: unknown): RecentActivityItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : isRecord(raw) && Array.isArray(raw.items)
+      ? raw.items
+      : [];
+
+  const seen = new Set<string>();
+  const normalized: RecentActivityItem[] = [];
+  for (const entry of list) {
+    const item = normalizeRecentItem(entry);
+    if (!item || seen.has(item.id)) {
+      continue;
+    }
+    seen.add(item.id);
+    normalized.push(item);
+  }
+  return normalized.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+function extractShortcutFromSettings(raw: unknown): string | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (isRecord(raw.hotkeys)) {
+    const candidate = raw.hotkeys.pushToTalk ?? raw.hotkeys.toggleDictation;
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  if (typeof raw.pushToTalkHotkey === 'string' && raw.pushToTalkHotkey.trim().length > 0) {
+    return raw.pushToTalkHotkey.trim();
   }
   return null;
+}
+
+function extractEngineSummary(raw: unknown): EngineSummary | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  let providerRaw: string | null = null;
+  let styleRaw: string | null = null;
+
+  if (isRecord(raw.transcription)) {
+    providerRaw = readNonEmptyString(raw.transcription.sttProvider);
+  } else {
+    providerRaw = readNonEmptyString(raw.transcriptionProvider);
+  }
+
+  if (isRecord(raw.formatting)) {
+    styleRaw = readNonEmptyString(raw.formatting.defaultStyle);
+  } else {
+    styleRaw = readNonEmptyString(raw.tone);
+  }
+
+  if (!providerRaw && !styleRaw) {
+    return null;
+  }
+
+  const providerLabel = providerRaw
+    ? PROVIDER_LABELS[providerRaw] ?? providerRaw
+    : 'Voice Engine';
+  const styleLabel = styleRaw
+    ? `${styleRaw.charAt(0).toUpperCase()}${styleRaw.slice(1)}`
+    : null;
+  return { providerLabel, styleLabel };
 }
 
 export function countWords(text: string): number {
@@ -357,6 +591,187 @@ export function formatTimer(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+export function formatRelativeTime(timestamp: number, now = Date.now()): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return '';
+  }
+  const diffMs = Math.max(0, now - timestamp);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) {
+    return 'Just now';
+  }
+  if (diffMin < 60) {
+    return `${diffMin}m ago`;
+  }
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24 && getDayKey(timestamp) === getDayKey(now)) {
+    return `${diffHours}h ago`;
+  }
+  const yesterdayKey = getDayKey(now - MS_PER_DAY);
+  if (getDayKey(timestamp) === yesterdayKey) {
+    return 'Yesterday';
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+  }).format(new Date(timestamp));
+}
+
+function formatDurationCompact(durationMs: number): string | null {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const seconds = Math.max(1, Math.round(durationMs / 1000));
+  if (seconds < 60) {
+    return `${seconds}s`;
+  }
+  return formatTimer(seconds);
+}
+
+function getDayKey(timestamp: number): string {
+  const d = new Date(timestamp);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function startOfLocalDay(timestamp: number): Date {
+  const d = new Date(timestamp);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+export function computeActivitySummary(
+  items: ReadonlyArray<RecentActivityItem>,
+  now = Date.now()
+): ActivitySummary {
+  const dayTotals = new Map<string, { words: number; count: number }>();
+  const appCounts = new Map<string, number>();
+
+  for (const item of items) {
+    if (!Number.isFinite(item.createdAt) || item.createdAt <= 0) {
+      continue;
+    }
+    const key = getDayKey(item.createdAt);
+    const prev = dayTotals.get(key) ?? { words: 0, count: 0 };
+    dayTotals.set(key, {
+      words: prev.words + Math.max(0, item.wordCount),
+      count: prev.count + 1,
+    });
+    if (item.appName) {
+      appCounts.set(item.appName, (appCounts.get(item.appName) ?? 0) + 1);
+    }
+  }
+
+  const todayDate = startOfLocalDay(now);
+  const todayKey = getDayKey(todayDate.getTime());
+  const todayWords = dayTotals.get(todayKey)?.words ?? 0;
+
+  let dailyStreakDays = 0;
+  const cursor = new Date(todayDate.getTime());
+  if (!dayTotals.has(todayKey)) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  while (dayTotals.has(getDayKey(cursor.getTime()))) {
+    dailyStreakDays += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+
+  const weekdayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+  const weeklyPoints: DailyActivityPoint[] = [];
+  let weeklyWords = 0;
+
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const day = new Date(todayDate.getTime());
+    day.setDate(todayDate.getDate() - offset);
+    const key = getDayKey(day.getTime());
+    const entry = dayTotals.get(key);
+    const words = entry?.words ?? 0;
+    weeklyWords += words;
+    weeklyPoints.push({
+      dayKey: key,
+      label: weekdayFmt.format(day).slice(0, 3),
+      words,
+      count: entry?.count ?? 0,
+      isToday: offset === 0,
+    });
+  }
+
+  let topAppName: string | null = null;
+  let topAppCount = 0;
+  for (const [name, count] of appCounts.entries()) {
+    if (count > topAppCount) {
+      topAppName = name;
+      topAppCount = count;
+    }
+  }
+
+  return {
+    todayWords,
+    dailyStreakDays,
+    weeklyPoints,
+    weeklyWords,
+    topAppName,
+  };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) {
+    return false;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand copy fallback.
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+  return false;
+}
+
+function buildWaveBars(level: number, bands: number[] | undefined, tick: number, active: boolean): number[] {
+  const result: number[] = [];
+  for (let i = 0; i < WAVE_BAR_COUNT; i += 1) {
+    if (!active) {
+      const center = (WAVE_BAR_COUNT - 1) / 2;
+      const dist = Math.abs(i - center) / center;
+      result.push(0.14 + (1 - dist) * 0.08);
+      continue;
+    }
+    const bandVal =
+      bands && bands.length > 0
+        ? bands[Math.floor((i / WAVE_BAR_COUNT) * bands.length)] ?? level
+        : level;
+    const clampedLevel = Math.max(0.08, Math.min(1, Number.isFinite(bandVal) ? bandVal : 0.15));
+    const wave =
+      0.55 +
+      0.45 * Math.sin(tick * 0.45 + i * 0.58) * Math.cos(tick * 0.23 - i * 0.27);
+    const center = (WAVE_BAR_COUNT - 1) / 2;
+    const envelope = 1 - Math.abs(i - center) / (center * 1.45);
+    const height = Math.max(0.16, Math.min(1, clampedLevel * (0.45 + 0.55 * wave) * envelope + 0.16));
+    result.push(height);
+  }
+  return result;
+}
+
 async function fetchStatsFromBridge(bridge: PreloadBridgeLike): Promise<Partial<HomeStats> | null> {
   if (bridge.transcripts?.stats) {
     return normalizeStats(await bridge.transcripts.stats());
@@ -366,6 +781,9 @@ async function fetchStatsFromBridge(bridge: PreloadBridgeLike): Promise<Partial<
   }
   if (bridge.getStats) {
     return normalizeStats(await bridge.getStats());
+  }
+  if (bridge.invoke) {
+    return normalizeStats(await bridge.invoke('transcripts:stats'));
   }
   return null;
 }
@@ -384,6 +802,22 @@ async function fetchPermissionsFromBridge(
   }
   if (bridge.getPermissions) {
     return normalizePermissionMap(await bridge.getPermissions());
+  }
+  if (bridge.invoke) {
+    return normalizePermissionMap(await bridge.invoke('app:check-permissions'));
+  }
+  return null;
+}
+
+async function fetchRecentFromBridge(bridge: PreloadBridgeLike): Promise<RecentActivityItem[] | null> {
+  if (bridge.transcripts?.list) {
+    return normalizeRecentList(await bridge.transcripts.list({ limit: RECENT_FETCH_LIMIT }));
+  }
+  if (bridge.history?.list) {
+    return normalizeRecentList(await bridge.history.list({ limit: RECENT_FETCH_LIMIT }));
+  }
+  if (bridge.invoke) {
+    return normalizeRecentList(await bridge.invoke('transcripts:list', { limit: RECENT_FETCH_LIMIT }));
   }
   return null;
 }
@@ -433,6 +867,10 @@ function getPermissionBadge(state: PermissionState): {
       return { label: 'Check needed', tone: 'neutral' };
   }
 }
+
+/* ==========================================================================
+   Inline Icons
+   ========================================================================== */
 
 const MicIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
   <svg
@@ -510,6 +948,38 @@ const TextIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
   </svg>
 );
 
+const FlameIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12 2c1 3 4 5.2 4 9a4 4 0 1 1-8 0c0-1.9.8-3.6 2-5-.2 1.6.7 2.8 2 3-1-2.5-.5-4.8 0-7z" />
+  </svg>
+);
+
+const ActivityIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+  </svg>
+);
+
 const ShieldCheckIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
   <svg
     width={size}
@@ -561,15 +1031,78 @@ const CopyIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
   </svg>
 );
 
+const CheckIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2.2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+const SparkleIcon: React.FC<{ size?: number }> = ({ size = 13 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+  </svg>
+);
+
+const ArrowRightIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <line x1="5" y1="12" x2="19" y2="12" />
+    <polyline points="12 5 19 12 12 19" />
+  </svg>
+);
+
+/* ==========================================================================
+   Subcomponents
+   ========================================================================== */
+
 interface StatCardProps {
   label: string;
   value: string;
   detail: string;
   badge?: string;
+  badgeTone?: 'brand' | 'success' | 'warm';
   icon: React.ReactNode;
+  footerExtra?: React.ReactNode;
 }
 
-const StatCard: React.FC<StatCardProps> = ({ label, value, detail, badge, icon }) => (
+const StatCard: React.FC<StatCardProps> = ({
+  label,
+  value,
+  detail,
+  badge,
+  badgeTone = 'brand',
+  icon,
+  footerExtra,
+}) => (
   <article className="of-home-stat-card">
     <div className="of-home-stat-top">
       <span className="of-home-stat-label">{label}</span>
@@ -577,21 +1110,32 @@ const StatCard: React.FC<StatCardProps> = ({ label, value, detail, badge, icon }
     </div>
     <div className="of-home-stat-value-row">
       <span className="of-home-stat-value">{value}</span>
-      {badge ? <span className="of-home-stat-badge">{badge}</span> : null}
+      {badge ? (
+        <span className={`of-home-stat-badge of-home-stat-badge--${badgeTone}`}>
+          {badge}
+        </span>
+      ) : null}
     </div>
     <p className="of-home-stat-detail">{detail}</p>
+    {footerExtra}
   </article>
 );
+
+/* ==========================================================================
+   Scoped Wispr-Inspired Styles
+   ========================================================================== */
 
 const SCOPED_STYLES = `
 .of-home-root {
   --of-bg: var(--hub-bg-canvas, #f7f7fa);
   --of-surface: var(--hub-bg-surface, #ffffff);
   --of-surface-muted: var(--hub-bg-surface-subtle, #f2f2f6);
+  --of-surface-hover: var(--hub-bg-surface-hover, rgba(20, 20, 24, 0.04));
   --of-border: var(--hub-border-subtle, rgba(20, 20, 24, 0.085));
   --of-border-strong: var(--hub-border-strong, rgba(20, 20, 24, 0.16));
   --of-text: var(--hub-text-primary, #141418);
   --of-text-muted: var(--hub-text-secondary, #5c5c66);
+  --of-text-tertiary: var(--hub-text-tertiary, #8a8a94);
   --of-accent: var(--hub-text-primary, #141418);
   --of-accent-fg: var(--hub-bg-surface, #ffffff);
   --of-brand: var(--hub-accent, #007aff);
@@ -608,7 +1152,7 @@ const SCOPED_STYLES = `
   background: var(--of-bg);
   font-family: var(--hub-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif);
   width: 100%;
-  padding: 24px 28px 32px;
+  padding: 24px 28px 36px;
   box-sizing: border-box;
 }
 
@@ -622,10 +1166,12 @@ const SCOPED_STYLES = `
     --of-bg: var(--hub-bg-canvas, #131316);
     --of-surface: var(--hub-bg-surface, #1b1b1f);
     --of-surface-muted: var(--hub-bg-surface-subtle, #222227);
+    --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.06));
     --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.085));
     --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
     --of-text: var(--hub-text-primary, #f5f5f7);
     --of-text-muted: var(--hub-text-secondary, #a1a1aa);
+    --of-text-tertiary: var(--hub-text-tertiary, #71717a);
     --of-accent: var(--hub-text-primary, #f5f5f7);
     --of-accent-fg: var(--hub-bg-canvas, #131316);
     --of-brand: var(--hub-accent, #0a84ff);
@@ -645,10 +1191,12 @@ const SCOPED_STYLES = `
   --of-bg: var(--hub-bg-canvas, #f7f7fa);
   --of-surface: var(--hub-bg-surface, #ffffff);
   --of-surface-muted: var(--hub-bg-surface-subtle, #f2f2f6);
+  --of-surface-hover: var(--hub-bg-surface-hover, rgba(20, 20, 24, 0.04));
   --of-border: var(--hub-border-subtle, rgba(20, 20, 24, 0.085));
   --of-border-strong: var(--hub-border-strong, rgba(20, 20, 24, 0.16));
   --of-text: var(--hub-text-primary, #141418);
   --of-text-muted: var(--hub-text-secondary, #5c5c66);
+  --of-text-tertiary: var(--hub-text-tertiary, #8a8a94);
   --of-accent: var(--hub-text-primary, #141418);
   --of-accent-fg: var(--hub-bg-surface, #ffffff);
   --of-brand: var(--hub-accent, #007aff);
@@ -667,10 +1215,12 @@ const SCOPED_STYLES = `
   --of-bg: var(--hub-bg-canvas, #131316);
   --of-surface: var(--hub-bg-surface, #1b1b1f);
   --of-surface-muted: var(--hub-bg-surface-subtle, #222227);
+  --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.06));
   --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.085));
   --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
   --of-text: var(--hub-text-primary, #f5f5f7);
   --of-text-muted: var(--hub-text-secondary, #a1a1aa);
+  --of-text-tertiary: var(--hub-text-tertiary, #71717a);
   --of-accent: var(--hub-text-primary, #f5f5f7);
   --of-accent-fg: var(--hub-bg-canvas, #131316);
   --of-brand: var(--hub-accent, #0a84ff);
@@ -693,24 +1243,29 @@ const SCOPED_STYLES = `
   gap: 18px;
 }
 
-.of-home-header {
+.of-home-hero {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+  padding: 20px 22px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, var(--of-surface) 0%, var(--of-surface-muted) 100%);
+  border: 1px solid var(--of-border);
+  box-shadow: var(--of-shadow);
 }
 
 .of-home-title {
   margin: 0;
   font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.025em;
-  line-height: 1.25;
+  font-weight: 680;
+  letter-spacing: -0.028em;
+  line-height: 1.2;
 }
 
 .of-home-subtitle {
-  margin: 5px 0 0;
+  margin: 6px 0 0;
   font-size: 13.5px;
   color: var(--of-text-muted);
   display: flex;
@@ -724,9 +1279,9 @@ const SCOPED_STYLES = `
   align-items: center;
   padding: 2px 8px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  font-family: inherit;
+  font-family: var(--hub-font-mono, ui-monospace, SFMono-Regular, monospace);
   background: var(--of-surface);
   border: 1px solid var(--of-border-strong);
   color: var(--of-text);
@@ -747,7 +1302,7 @@ const SCOPED_STYLES = `
   padding: 6px 12px;
   border-radius: 999px;
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 560;
   border: 1px solid var(--of-border);
   background: var(--of-surface);
 }
@@ -761,19 +1316,39 @@ const SCOPED_STYLES = `
 
 .of-home-status-dot--ok {
   background: var(--of-success);
+  box-shadow: 0 0 0 3px var(--of-success-bg);
 }
 
 .of-home-status-dot--warn {
   background: var(--of-warning);
+  box-shadow: 0 0 0 3px var(--of-warning-bg);
+}
+
+.of-home-status-dot--live {
+  background: var(--of-brand);
+  box-shadow: 0 0 0 3px var(--of-brand-soft);
+  animation: of-home-pulse 1.2s ease-in-out infinite;
+}
+
+.of-home-stats-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .of-home-stats-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 900px) {
+  .of-home-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
   .of-home-root {
     padding: 16px;
   }
@@ -785,12 +1360,12 @@ const SCOPED_STYLES = `
 .of-home-stat-card {
   background: var(--of-surface);
   border: 1px solid var(--of-border);
-  border-radius: 14px;
-  padding: 18px 20px;
+  border-radius: 15px;
+  padding: 16px 18px;
   box-shadow: var(--of-shadow);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .of-home-stat-top {
@@ -801,14 +1376,14 @@ const SCOPED_STYLES = `
 }
 
 .of-home-stat-label {
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 580;
   color: var(--of-text-muted);
 }
 
 .of-home-stat-icon {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 8px;
   background: var(--of-surface-muted);
   color: var(--of-text-muted);
@@ -820,12 +1395,12 @@ const SCOPED_STYLES = `
 .of-home-stat-value-row {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .of-home-stat-value {
-  font-size: 28px;
+  font-size: 25px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
@@ -834,19 +1409,130 @@ const SCOPED_STYLES = `
 }
 
 .of-home-stat-badge {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--of-brand-soft);
   color: var(--of-brand);
+  white-space: nowrap;
+}
+
+.of-home-stat-badge--success {
+  background: var(--of-success-bg);
+  color: var(--of-success);
+}
+
+.of-home-stat-badge--warm {
+  background: var(--of-warning-bg);
+  color: var(--of-warning);
 }
 
 .of-home-stat-detail {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--of-text-muted);
-  line-height: 1.4;
+  line-height: 1.38;
+}
+
+.of-home-speed-meter {
+  margin-top: 2px;
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--of-surface-muted);
+  overflow: hidden;
+}
+
+.of-home-speed-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--of-brand), var(--of-success));
+  transition: width 260ms ease;
+}
+
+.of-home-cadence-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-radius: 14px;
+  background: var(--of-surface);
+  border: 1px solid var(--of-border);
+  box-shadow: var(--of-shadow);
+}
+
+.of-home-cadence-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.of-home-cadence-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--of-text);
+}
+
+.of-home-cadence-sub {
+  font-size: 12px;
+  color: var(--of-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.of-home-sparkline {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.of-home-spark-day {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 28px;
+}
+
+.of-home-spark-track {
+  width: 10px;
+  height: 30px;
+  border-radius: 999px;
+  background: var(--of-surface-muted);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.of-home-spark-fill {
+  width: 100%;
+  border-radius: 999px;
+  background: var(--of-brand);
+  opacity: 0.6;
+  transition: height 220ms ease;
+}
+
+.of-home-spark-day.is-today .of-home-spark-fill {
+  opacity: 1;
+  background: linear-gradient(180deg, var(--of-brand), var(--of-success));
+}
+
+.of-home-spark-day.is-empty .of-home-spark-fill {
+  background: var(--of-border-strong);
+  opacity: 0.45;
+}
+
+.of-home-spark-label {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--of-text-tertiary);
+}
+
+.of-home-spark-day.is-today .of-home-spark-label {
+  color: var(--of-text);
+  font-weight: 650;
 }
 
 .of-home-card {
@@ -868,14 +1554,31 @@ const SCOPED_STYLES = `
   flex-wrap: wrap;
 }
 
+.of-home-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .of-home-card-title {
   margin: 0;
   font-size: 15.5px;
   font-weight: 650;
   letter-spacing: -0.015em;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.of-home-engine-chip {
+  font-size: 11px;
+  font-weight: 580;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--of-surface-muted);
+  border: 1px solid var(--of-border);
+  color: var(--of-text-muted);
 }
 
 .of-home-card-desc {
@@ -893,7 +1596,7 @@ const SCOPED_STYLES = `
   padding: 7px 13px;
   border-radius: 9px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 560;
   font-family: inherit;
   border: 1px solid var(--of-border-strong);
   background: var(--of-surface);
@@ -907,7 +1610,8 @@ const SCOPED_STYLES = `
 }
 
 .of-home-btn:focus-visible,
-.of-home-textarea:focus-visible {
+.of-home-textarea:focus-visible,
+.of-home-chip-btn:focus-visible {
   outline: 2px solid var(--of-brand);
   outline-offset: 2px;
 }
@@ -941,30 +1645,135 @@ const SCOPED_STYLES = `
 
 .of-home-btn--sm {
   padding: 5px 10px;
-  font-size: 12.5px;
+  font-size: 12px;
   border-radius: 8px;
+}
+
+.of-home-voice-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--of-surface-muted);
+  border: 1px solid var(--of-border);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.of-home-voice-stage.is-listening {
+  border-color: var(--of-brand);
+  box-shadow: 0 0 0 3px var(--of-brand-soft);
+}
+
+.of-home-wave-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.of-home-waveform {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  flex: 1;
+  min-width: 140px;
+}
+
+.of-home-wave-bar {
+  flex: 1;
+  max-width: 6px;
+  min-width: 3px;
+  border-radius: 999px;
+  background: var(--of-border-strong);
+  transition: height 90ms ease, background-color 150ms ease;
+}
+
+.of-home-voice-stage.is-listening .of-home-wave-bar {
+  background: var(--of-brand);
+}
+
+.of-home-prompts-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.of-home-prompts-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--of-text-tertiary);
+  margin-right: 2px;
+}
+
+.of-home-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface);
+  color: var(--of-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.of-home-chip-btn:hover {
+  background: var(--of-surface-hover);
+  color: var(--of-text);
+}
+
+.of-home-chip-btn.is-selected {
+  background: var(--of-brand-soft);
+  border-color: transparent;
+  color: var(--of-brand);
+}
+
+.of-home-prompt-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--of-surface);
+  border: 1px dashed var(--of-border-strong);
+  font-size: 12.5px;
+  color: var(--of-text-muted);
+}
+
+.of-home-prompt-quote {
+  color: var(--of-text);
+  font-style: italic;
 }
 
 .of-home-textarea {
   width: 100%;
-  min-height: 128px;
+  min-height: 112px;
   resize: vertical;
   box-sizing: border-box;
-  border-radius: 12px;
+  border-radius: 11px;
   border: 1px solid var(--of-border-strong);
-  background: var(--of-surface-muted);
+  background: var(--of-surface);
   color: var(--of-text);
   font-family: inherit;
   font-size: 14.5px;
   line-height: 1.55;
-  padding: 14px 16px;
+  padding: 12px 14px;
   user-select: text;
   transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .of-home-textarea--active {
   border-color: var(--of-brand);
-  background: var(--of-surface);
 }
 
 .of-home-textarea::placeholder {
@@ -982,7 +1791,7 @@ const SCOPED_STYLES = `
 .of-home-test-metrics {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   font-size: 12.5px;
   color: var(--of-text-muted);
   font-variant-numeric: tabular-nums;
@@ -993,11 +1802,24 @@ const SCOPED_STYLES = `
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   background: var(--of-danger-bg);
   color: var(--of-danger);
   font-weight: 600;
+  font-size: 12px;
+}
+
+.of-home-idle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--of-surface);
+  border: 1px solid var(--of-border);
+  color: var(--of-text-muted);
+  font-weight: 550;
   font-size: 12px;
 }
 
@@ -1024,11 +1846,120 @@ const SCOPED_STYLES = `
 .of-home-feedback {
   font-size: 12.5px;
   color: var(--of-text-muted);
-  background: var(--of-surface-muted);
+  background: var(--of-surface);
   border: 1px solid var(--of-border);
   border-radius: 9px;
   padding: 8px 12px;
   line-height: 1.4;
+}
+
+.of-home-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.of-home-activity-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--of-surface-muted);
+  border: 1px solid var(--of-border);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.of-home-activity-item:hover {
+  border-color: var(--of-border-strong);
+}
+
+.of-home-activity-main {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.of-home-activity-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--of-text);
+  user-select: text;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.of-home-activity-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--of-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.of-home-activity-app {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 6px;
+  background: var(--of-surface);
+  border: 1px solid var(--of-border);
+  color: var(--of-text);
+  font-weight: 560;
+}
+
+.of-home-activity-cleaned {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--of-brand-soft);
+  color: var(--of-brand);
+  font-weight: 600;
+}
+
+.of-home-activity-error {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--of-danger-bg);
+  color: var(--of-danger);
+  font-weight: 600;
+}
+
+.of-home-empty {
+  padding: 22px 16px;
+  border-radius: 12px;
+  background: var(--of-surface-muted);
+  border: 1px dashed var(--of-border-strong);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.of-home-empty-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--of-text);
+}
+
+.of-home-empty-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--of-text-muted);
 }
 
 .of-home-perm-list {
@@ -1123,35 +2054,50 @@ export const HomeView: React.FC<HomeViewProps> = ({
   shortcutLabel: shortcutLabelProp,
   stats: statsProp,
   permissions: permissionsProp,
+  recentTranscripts: recentTranscriptsProp,
+  maxRecentItems = DEFAULT_MAX_RECENT_ITEMS,
   isDictating: isDictatingProp,
   liveTranscript,
   onRefreshStats,
   onRefreshPermissions,
+  onRefreshActivity,
   onRequestPermission,
   onOpenPermissionSettings,
   onStartTestDictation,
   onStopTestDictation,
+  onCopyTranscript,
   onOpenHistory,
   onOpenSettings,
   className,
 }) => {
   const [bridgeStats, setBridgeStats] = useState<Partial<HomeStats>>({});
   const [bridgePermissions, setBridgePermissions] = useState<Partial<PermissionStatusMap>>({});
+  const [bridgeRecent, setBridgeRecent] = useState<RecentActivityItem[]>([]);
   const [bridgeShortcut, setBridgeShortcut] = useState<string | null>(null);
+  const [engineSummary, setEngineSummary] = useState<EngineSummary | null>(null);
   const [isRefreshingPerms, setIsRefreshingPerms] = useState(false);
+  const [isRefreshingActivity, setIsRefreshingActivity] = useState(false);
   const [pendingPermKind, setPendingPermKind] = useState<PermissionKind | null>(null);
+  const [showPermDetails, setShowPermDetails] = useState(false);
 
   const [testText, setTestText] = useState('');
   const [interimText, setInterimText] = useState('');
   const [isLocalTesting, setIsLocalTesting] = useState(false);
   const [isBridgeRecording, setIsBridgeRecording] = useState(false);
+  const [isBridgeProcessing, setIsBridgeProcessing] = useState(false);
   const [testElapsedSec, setTestElapsedSec] = useState(0);
   const [testNotice, setTestNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
+  const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [audioBands, setAudioBands] = useState<number[] | undefined>(undefined);
+  const [waveTick, setWaveTick] = useState(0);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const testStartMsRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const itemCopyTimerRef = useRef<number | null>(null);
   const awaitingTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isBoxFocusedRef = useRef(false);
@@ -1159,6 +2105,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const awaitingTestResultRef = useRef(false);
   const isMountedRef = useRef(true);
   const lastAppendedTranscriptIdRef = useRef<string | null>(null);
+  const hasRealAudioLevelRef = useRef(false);
 
   useEffect(() => {
     isLocalTestingRef.current = isLocalTesting;
@@ -1166,11 +2113,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const shortcutLabel = shortcutLabelProp ?? bridgeShortcut ?? DEFAULT_SHORTCUT_LABEL;
 
+  const recentItems: RecentActivityItem[] = useMemo(() => {
+    if (recentTranscriptsProp) {
+      return normalizeRecentList(recentTranscriptsProp);
+    }
+    return bridgeRecent;
+  }, [bridgeRecent, recentTranscriptsProp]);
+
+  const activitySummary = useMemo(
+    () => computeActivitySummary(recentItems),
+    [recentItems]
+  );
+
   const stats: HomeStats = useMemo(() => {
     const merged: HomeStats = {
       ...DEFAULT_STATS,
       ...bridgeStats,
       ...statsProp,
+      todayWords:
+        statsProp?.todayWords ??
+        bridgeStats.todayWords ??
+        activitySummary.todayWords,
+      dailyStreakDays:
+        statsProp?.dailyStreakDays ??
+        bridgeStats.dailyStreakDays ??
+        activitySummary.dailyStreakDays,
     };
     const baseline =
       merged.baselineTypingWpm && merged.baselineTypingWpm > 0
@@ -1185,7 +2152,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       baselineTypingWpm: baseline,
       timeSavedSeconds: derivedTimeSaved,
     };
-  }, [bridgeStats, statsProp]);
+  }, [activitySummary.dailyStreakDays, activitySummary.todayWords, bridgeStats, statsProp]);
 
   const permissions: PermissionStatusMap = useMemo(
     () => ({
@@ -1202,12 +2169,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
       return;
     }
     try {
-      const [fetchedStats, fetchedPerms, fetchedState, fetchedSettings] = await Promise.all([
-        fetchStatsFromBridge(bridge).catch(() => null),
-        fetchPermissionsFromBridge(bridge).catch(() => null),
-        bridge.app?.getState ? bridge.app.getState().catch(() => null) : Promise.resolve(null),
-        bridge.settings?.get ? bridge.settings.get().catch(() => null) : Promise.resolve(null),
-      ]);
+      const [fetchedStats, fetchedPerms, fetchedState, fetchedSettings, fetchedRecent] =
+        await Promise.all([
+          fetchStatsFromBridge(bridge).catch(() => null),
+          fetchPermissionsFromBridge(bridge).catch(() => null),
+          bridge.app?.getState ? bridge.app.getState().catch(() => null) : Promise.resolve(null),
+          bridge.settings?.get ? bridge.settings.get().catch(() => null) : Promise.resolve(null),
+          fetchRecentFromBridge(bridge).catch(() => null),
+        ]);
 
       if (!isMountedRef.current) {
         return;
@@ -1219,6 +2188,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (fetchedPerms) {
         setBridgePermissions((prev) => ({ ...prev, ...fetchedPerms }));
       }
+      if (fetchedRecent) {
+        setBridgeRecent(fetchedRecent);
+      }
       if (isRecord(fetchedState)) {
         if (isRecord(fetchedState.permissions)) {
           setBridgePermissions((prev) => ({
@@ -1229,10 +2201,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
         if (typeof fetchedState.isRecording === 'boolean') {
           setIsBridgeRecording(fetchedState.isRecording);
         }
+        if (typeof fetchedState.isProcessing === 'boolean') {
+          setIsBridgeProcessing(fetchedState.isProcessing);
+        }
+        if (typeof fetchedState.audioLevel === 'number') {
+          setAudioLevel(fetchedState.audioLevel);
+        }
       }
       const shortcut = extractShortcutFromSettings(fetchedSettings);
       if (shortcut) {
         setBridgeShortcut(shortcut);
+      }
+      const summary = extractEngineSummary(fetchedSettings);
+      if (summary) {
+        setEngineSummary(summary);
       }
     } catch {
       // Keep safe defaults when preload bridge calls are unavailable.
@@ -1269,6 +2251,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
           if (typeof nextState.isRecording === 'boolean') {
             setIsBridgeRecording(nextState.isRecording);
           }
+          if (typeof nextState.isProcessing === 'boolean') {
+            setIsBridgeProcessing(nextState.isProcessing);
+          }
+          if (typeof nextState.audioLevel === 'number') {
+            setAudioLevel(nextState.audioLevel);
+          }
+        })
+      );
+    }
+
+    if (bridge.events?.onAudioLevel) {
+      registerCleanup(
+        bridge.events.onAudioLevel((update) => {
+          if (!isRecord(update)) {
+            return;
+          }
+          hasRealAudioLevelRef.current = true;
+          if (typeof update.level === 'number' && Number.isFinite(update.level)) {
+            setAudioLevel(Math.max(0, Math.min(1, update.level)));
+          }
+          if (Array.isArray(update.bands)) {
+            setAudioBands(
+              update.bands.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+            );
+          }
         })
       );
     }
@@ -1276,7 +2283,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (bridge.events?.onPartialTranscript) {
       registerCleanup(
         bridge.events.onPartialTranscript((update) => {
-          if (!isBoxFocusedRef.current && !isLocalTestingRef.current && !awaitingTestResultRef.current) {
+          if (
+            !isBoxFocusedRef.current &&
+            !isLocalTestingRef.current &&
+            !awaitingTestResultRef.current
+          ) {
             return;
           }
           if (!isRecord(update) || typeof update.text !== 'string') {
@@ -1298,30 +2309,44 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (bridge.events?.onTranscriptCreated) {
       registerCleanup(
         bridge.events.onTranscriptCreated((item) => {
-          if ((isBoxFocusedRef.current || isLocalTestingRef.current || awaitingTestResultRef.current) && isRecord(item)) {
-            const itemId = typeof item.id === 'string' ? item.id : null;
-            const alreadyAppended = Boolean(itemId && lastAppendedTranscriptIdRef.current === itemId);
-            if (!alreadyAppended) {
-              const createdText =
-                typeof item.formattedText === 'string'
-                  ? item.formattedText.trim()
-                  : typeof item.rawText === 'string'
-                    ? item.rawText.trim()
-                    : '';
-              if (createdText) {
-                if (itemId) {
-                  lastAppendedTranscriptIdRef.current = itemId;
+          if (isRecord(item)) {
+            const normalized = normalizeRecentItem(item);
+            if (normalized) {
+              setBridgeRecent((prev) => {
+                const filtered = prev.filter((existing) => existing.id !== normalized.id);
+                return [normalized, ...filtered].slice(0, RECENT_FETCH_LIMIT);
+              });
+            }
+
+            if (
+              isBoxFocusedRef.current ||
+              isLocalTestingRef.current ||
+              awaitingTestResultRef.current
+            ) {
+              const itemId = typeof item.id === 'string' ? item.id : null;
+              const alreadyAppended = Boolean(
+                itemId && lastAppendedTranscriptIdRef.current === itemId
+              );
+              if (!alreadyAppended) {
+                const { formattedText } = extractTranscriptText(item);
+                if (formattedText) {
+                  if (itemId) {
+                    lastAppendedTranscriptIdRef.current = itemId;
+                  }
+                  setTestText((prev) =>
+                    prev ? `${prev.trimEnd()} ${formattedText}` : formattedText
+                  );
+                  setInterimText('');
                 }
-                setTestText((prev) => (prev ? `${prev.trimEnd()} ${createdText}` : createdText));
-                setInterimText('');
+              }
+              awaitingTestResultRef.current = false;
+              if (awaitingTimerRef.current !== null) {
+                window.clearTimeout(awaitingTimerRef.current);
+                awaitingTimerRef.current = null;
               }
             }
-            awaitingTestResultRef.current = false;
-            if (awaitingTimerRef.current !== null) {
-              window.clearTimeout(awaitingTimerRef.current);
-              awaitingTimerRef.current = null;
-            }
           }
+
           void fetchStatsFromBridge(bridge)
             .then((nextStats) => {
               if (isMountedRef.current && nextStats) {
@@ -1340,6 +2365,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
           if (shortcut) {
             setBridgeShortcut(shortcut);
           }
+          const summary = extractEngineSummary(nextSettings);
+          if (summary) {
+            setEngineSummary(summary);
+          }
+        })
+      );
+    }
+
+    if (bridge.events?.onError) {
+      registerCleanup(
+        bridge.events.onError((err) => {
+          if (
+            !isRecord(err) ||
+            typeof err.message !== 'string' ||
+            (!isLocalTestingRef.current && !awaitingTestResultRef.current)
+          ) {
+            return;
+          }
+          setTestNotice(err.message);
+          setIsLocalTesting(false);
+          awaitingTestResultRef.current = false;
         })
       );
     }
@@ -1412,6 +2458,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   useEffect(() => {
     if (!isListening) {
       testStartMsRef.current = null;
+      hasRealAudioLevelRef.current = false;
+      setAudioLevel(0);
+      setAudioBands(undefined);
       return;
     }
     if (isBoxFocusedRef.current || isLocalTesting) {
@@ -1423,13 +2472,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
     testStartMsRef.current = Date.now();
     setTestElapsedSec(0);
-    const interval = window.setInterval(() => {
+    const timerInterval = window.setInterval(() => {
       if (testStartMsRef.current !== null) {
         setTestElapsedSec(Math.max(0, Math.floor((Date.now() - testStartMsRef.current) / 1000)));
       }
     }, 500);
+
+    const waveInterval = window.setInterval(() => {
+      setWaveTick((prev) => prev + 1);
+      if (!hasRealAudioLevelRef.current) {
+        setAudioLevel((prev) => (prev > 0.1 ? prev : 0.36));
+      }
+    }, 110);
+
     return () => {
-      window.clearInterval(interval);
+      window.clearInterval(timerInterval);
+      window.clearInterval(waveInterval);
       testStartMsRef.current = null;
     };
   }, [isListening, isLocalTesting]);
@@ -1448,6 +2506,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (itemCopyTimerRef.current !== null) {
+        window.clearTimeout(itemCopyTimerRef.current);
       }
       if (awaitingTimerRef.current !== null) {
         window.clearTimeout(awaitingTimerRef.current);
@@ -1492,6 +2553,38 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
     }
   }, [onRefreshPermissions, onRefreshStats]);
+
+  const handleRefreshActivity = useCallback(async () => {
+    setIsRefreshingActivity(true);
+    try {
+      if (onRefreshActivity) {
+        const items = await onRefreshActivity();
+        if (isMountedRef.current && items) {
+          setBridgeRecent(normalizeRecentList(items));
+        }
+        return;
+      }
+      const bridge = getBridge();
+      if (bridge) {
+        const [recent, fetchedStats] = await Promise.all([
+          fetchRecentFromBridge(bridge).catch(() => null),
+          fetchStatsFromBridge(bridge).catch(() => null),
+        ]);
+        if (isMountedRef.current) {
+          if (recent) {
+            setBridgeRecent(recent);
+          }
+          if (fetchedStats) {
+            setBridgeStats((prev) => ({ ...prev, ...fetchedStats }));
+          }
+        }
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsRefreshingActivity(false);
+      }
+    }
+  }, [onRefreshActivity]);
 
   const handlePermissionAction = useCallback(
     async (kind: PermissionKind, currentState: PermissionState) => {
@@ -1603,17 +2696,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
         if (itemId && lastAppendedTranscriptIdRef.current === itemId) {
           return;
         }
-        const text =
-          typeof item.formattedText === 'string'
-            ? item.formattedText.trim()
-            : typeof item.rawText === 'string'
-              ? item.rawText.trim()
-              : '';
-        if (text) {
+        const { formattedText } = extractTranscriptText(item);
+        if (formattedText) {
           if (itemId) {
             lastAppendedTranscriptIdRef.current = itemId;
           }
-          setTestText((prev) => (prev ? `${prev.trimEnd()} ${text}` : text));
+          setTestText((prev) => (prev ? `${prev.trimEnd()} ${formattedText}` : formattedText));
         }
       }
     }
@@ -1756,32 +2844,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (!content) {
       return;
     }
-    let copiedOk = false;
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(content);
-        copiedOk = true;
-      } catch {
-        copiedOk = false;
-      }
-    }
-    if (!copiedOk && typeof document !== 'undefined') {
-      const textarea = document.createElement('textarea');
-      textarea.value = content;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      textarea.style.pointerEvents = 'none';
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        copiedOk = document.execCommand('copy');
-      } catch {
-        copiedOk = false;
-      } finally {
-        document.body.removeChild(textarea);
-      }
-    }
+    const copiedOk = await copyTextToClipboard(content);
     if (copiedOk && isMountedRef.current) {
       setCopied(true);
       if (copyTimerRef.current !== null) {
@@ -1792,6 +2855,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }, 1600);
     }
   }, [interimText, testText]);
+
+  const handleCopyActivityItem = useCallback(
+    async (item: RecentActivityItem) => {
+      let copiedOk = false;
+      if (onCopyTranscript) {
+        const res = await onCopyTranscript(item.formattedText, item);
+        copiedOk = res !== false;
+      } else {
+        const bridge = getBridge();
+        if (bridge?.transcripts?.copy) {
+          copiedOk = await bridge.transcripts.copy(item.id).catch(() => false);
+        }
+        if (!copiedOk) {
+          copiedOk = await copyTextToClipboard(item.formattedText);
+        }
+      }
+      if (copiedOk && isMountedRef.current) {
+        setCopiedItemId(item.id);
+        if (itemCopyTimerRef.current !== null) {
+          window.clearTimeout(itemCopyTimerRef.current);
+        }
+        itemCopyTimerRef.current = window.setTimeout(() => {
+          if (isMountedRef.current) setCopiedItemId(null);
+        }, 1600);
+      }
+    },
+    [onCopyTranscript]
+  );
 
   const displayedTestValue = interimText
     ? testText
@@ -1807,6 +2898,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
     return Math.round((sandboxWordCount / testElapsedSec) * 60);
   }, [sandboxWordCount, testElapsedSec]);
+
+  const waveBars = useMemo(
+    () => buildWaveBars(audioLevel, audioBands, waveTick, isListening),
+    [audioBands, audioLevel, isListening, waveTick]
+  );
+
+  const selectedPrompt = useMemo(
+    () => QUICK_TEST_PROMPTS.find((p) => p.id === selectedPromptId) ?? null,
+    [selectedPromptId]
+  );
 
   const visiblePermissions = useMemo(
     () =>
@@ -1824,23 +2925,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
     [permissions]
   );
 
+  const baselineWpm = stats.baselineTypingWpm ?? DEFAULT_BASELINE_TYPING_WPM;
+
   const speedBadge = useMemo(() => {
-    const baseline = stats.baselineTypingWpm ?? DEFAULT_BASELINE_TYPING_WPM;
-    if (stats.averageWpm <= 0 || baseline <= 0) {
+    if (stats.averageWpm <= 0 || baselineWpm <= 0) {
       return undefined;
     }
-    const ratio = stats.averageWpm / baseline;
+    const ratio = stats.averageWpm / baselineWpm;
     if (ratio >= 1.2) {
       return `${ratio.toFixed(1)}× faster`;
     }
     return undefined;
-  }, [stats.averageWpm, stats.baselineTypingWpm]);
+  }, [baselineWpm, stats.averageWpm]);
+
+  const speedMeterPercent = useMemo(() => {
+    if (stats.averageWpm <= 0) {
+      return 0;
+    }
+    return Math.max(12, Math.min(100, Math.round((stats.averageWpm / (baselineWpm * 4)) * 100)));
+  }, [baselineWpm, stats.averageWpm]);
 
   const wordsDetail = useMemo(() => {
     const parts: string[] = [];
-    if (typeof stats.todayWords === 'number' && stats.todayWords > 0) {
-      parts.push(`${formatNumber(stats.todayWords)} today`);
-    }
     if (typeof stats.dictationCount === 'number' && stats.dictationCount > 0) {
       parts.push(
         `${formatNumber(stats.dictationCount)} ${
@@ -1848,15 +2954,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
         }`
       );
     }
+    if (activitySummary.topAppName) {
+      parts.push(`Top app: ${activitySummary.topAppName}`);
+    }
     if (parts.length > 0) {
       return parts.join(' • ');
     }
     return stats.wordsDictated > 0
       ? 'Lifetime transcribed words'
       : 'Dictate anywhere to start tracking';
-  }, [stats.dictationCount, stats.todayWords, stats.wordsDictated]);
+  }, [activitySummary.topAppName, stats.dictationCount, stats.wordsDictated]);
+
+  const streakDays = stats.dailyStreakDays ?? 0;
+  const todayWords = stats.todayWords ?? 0;
+  const maxWeeklyWords = useMemo(
+    () => Math.max(1, ...activitySummary.weeklyPoints.map((p) => p.words)),
+    [activitySummary.weeklyPoints]
+  );
+
+  const visibleRecentItems = useMemo(
+    () => recentItems.slice(0, Math.max(1, maxRecentItems)),
+    [maxRecentItems, recentItems]
+  );
 
   const greeting = userName?.trim() ? `Welcome back, ${userName.trim()}` : 'Welcome back';
+  const showPermRows = !allRequiredGranted || showPermDetails;
 
   return (
     <section
@@ -1865,23 +2987,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
     >
       <style>{SCOPED_STYLES}</style>
       <div className="of-home-container">
-        <header className="of-home-header">
+        <header className="of-home-hero">
           <div>
             <h1 className="of-home-title">{greeting}</h1>
             <p className="of-home-subtitle">
               <span>Hold</span>
               <kbd className="of-home-kbd">{shortcutLabel}</kbd>
-              <span>and speak to dictate in any app.</span>
+              <span>anywhere to dictate cleanly at speaking speed.</span>
             </p>
           </div>
           <div className="of-home-header-actions">
             <span className="of-home-status-pill" role="status">
               <span
                 className={`of-home-status-dot ${
-                  allRequiredGranted ? 'of-home-status-dot--ok' : 'of-home-status-dot--warn'
+                  isListening
+                    ? 'of-home-status-dot--live'
+                    : allRequiredGranted
+                      ? 'of-home-status-dot--ok'
+                      : 'of-home-status-dot--warn'
                 }`}
               />
-              {allRequiredGranted ? 'Ready to dictate' : 'Setup incomplete'}
+              {isListening
+                ? 'Listening now'
+                : allRequiredGranted
+                  ? 'Ready to dictate'
+                  : 'Setup incomplete'}
             </span>
             {onOpenHistory ? (
               <button type="button" className="of-home-btn of-home-btn--sm" onClick={onOpenHistory}>
@@ -1900,40 +3030,108 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </header>
 
-        <div className="of-home-stats-grid" aria-label="Dictation statistics">
-          <StatCard
-            label="Average speed"
-            value={stats.averageWpm > 0 ? `${Math.round(stats.averageWpm)} WPM` : '—'}
-            badge={speedBadge}
-            detail={`Compared against ${stats.baselineTypingWpm ?? DEFAULT_BASELINE_TYPING_WPM} WPM average typing`}
-            icon={<BoltIcon />}
-          />
-          <StatCard
-            label="Words dictated"
-            value={formatNumber(stats.wordsDictated)}
-            badge={
-              stats.dailyStreakDays && stats.dailyStreakDays > 0
-                ? `${stats.dailyStreakDays}d streak`
-                : undefined
-            }
-            detail={wordsDetail}
-            icon={<TextIcon />}
-          />
-          <StatCard
-            label="Time saved"
-            value={formatTimeSaved(stats.timeSavedSeconds)}
-            detail="Estimated time saved over manual typing"
-            icon={<ClockIcon />}
-          />
-        </div>
+        <section className="of-home-stats-section" aria-label="Dictation statistics">
+          <div className="of-home-stats-grid">
+            <StatCard
+              label="Average speed"
+              value={stats.averageWpm > 0 ? `${Math.round(stats.averageWpm)} WPM` : '—'}
+              badge={speedBadge}
+              badgeTone="brand"
+              detail={`vs ${baselineWpm} WPM average typing`}
+              icon={<BoltIcon />}
+              footerExtra={
+                stats.averageWpm > 0 ? (
+                  <div className="of-home-speed-meter" aria-hidden="true">
+                    <div
+                      className="of-home-speed-fill"
+                      style={{ width: `${speedMeterPercent}%` }}
+                    />
+                  </div>
+                ) : null
+              }
+            />
+            <StatCard
+              label="Words dictated"
+              value={formatNumber(stats.wordsDictated)}
+              badge={todayWords > 0 ? `+${formatNumber(todayWords)} today` : undefined}
+              badgeTone="success"
+              detail={wordsDetail}
+              icon={<TextIcon />}
+            />
+            <StatCard
+              label="Time saved"
+              value={formatTimeSaved(stats.timeSavedSeconds)}
+              badge={stats.timeSavedSeconds >= 3600 ? 'Hours saved' : undefined}
+              badgeTone="brand"
+              detail="Estimated time saved over typing"
+              icon={<ClockIcon />}
+            />
+            <StatCard
+              label="Daily streak"
+              value={streakDays > 0 ? `${streakDays}d` : '0d'}
+              badge={todayWords > 0 ? 'Active today' : undefined}
+              badgeTone="warm"
+              detail={
+                streakDays > 0
+                  ? `${streakDays} consecutive ${streakDays === 1 ? 'day' : 'days'} in flow`
+                  : 'Dictate today to start your streak'
+              }
+              icon={<FlameIcon />}
+            />
+          </div>
+
+          <div className="of-home-cadence-bar" aria-label="7-day dictation activity">
+            <div className="of-home-cadence-copy">
+              <span className="of-home-cadence-title">Last 7 days</span>
+              <span className="of-home-cadence-sub">
+                {activitySummary.weeklyWords > 0
+                  ? `${formatNumber(activitySummary.weeklyWords)} words across the past week`
+                  : 'Your daily dictation rhythm appears here as you speak'}
+              </span>
+            </div>
+            <div className="of-home-sparkline">
+              {activitySummary.weeklyPoints.map((point) => {
+                const pct =
+                  point.words > 0
+                    ? Math.max(20, Math.round((point.words / maxWeeklyWords) * 100))
+                    : 12;
+                return (
+                  <div
+                    key={point.dayKey}
+                    className={`of-home-spark-day${point.isToday ? ' is-today' : ''}${
+                      point.words === 0 ? ' is-empty' : ''
+                    }`}
+                    title={`${point.label}: ${formatNumber(point.words)} words (${point.count} ${
+                      point.count === 1 ? 'dictation' : 'dictations'
+                    })`}
+                  >
+                    <div className="of-home-spark-track">
+                      <div className="of-home-spark-fill" style={{ height: `${pct}%` }} />
+                    </div>
+                    <span className="of-home-spark-label">{point.label}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
 
         <section className="of-home-card" aria-label="Quick test dictation">
           <div className="of-home-card-header">
             <div>
-              <h2 className="of-home-card-title">
-                <MicIcon size={17} />
-                Quick test dictation
-              </h2>
+              <div className="of-home-card-title-row">
+                <h2 className="of-home-card-title">
+                  <MicIcon size={17} />
+                  Quick voice test
+                </h2>
+                {engineSummary ? (
+                  <span className="of-home-engine-chip">
+                    {engineSummary.styleLabel
+                      ? `${engineSummary.providerLabel} • ${engineSummary.styleLabel}`
+                      : engineSummary.providerLabel}
+                  </span>
+                ) : null}
+              </div>
               <p className="of-home-card-desc">
                 Focus the box and hold <strong>{shortcutLabel}</strong>, or click{' '}
                 <strong>Start test</strong> to verify your microphone and transcription.
@@ -1951,37 +3149,90 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </button>
           </div>
 
-          <textarea
-            ref={textareaRef}
-            className={`of-home-textarea ${isListening ? 'of-home-textarea--active' : ''}`}
-            value={displayedTestValue}
-            onChange={handleTextareaChange}
-            onKeyDown={handleTextareaKeyDown}
-            onFocus={() => {
-              isBoxFocusedRef.current = true;
-            }}
-            onBlur={() => {
-              isBoxFocusedRef.current = false;
-            }}
-            placeholder={`Click here and hold ${shortcutLabel} to test dictating a quick sentence...`}
-            aria-label="Test dictation input"
-            aria-live="polite"
-          />
-
-          {testNotice ? (
-            <div className="of-home-feedback" role="status">
-              {testNotice}
-            </div>
-          ) : null}
-
-          <div className="of-home-test-footer">
-            <div className="of-home-test-metrics">
+          <div className={`of-home-voice-stage${isListening ? ' is-listening' : ''}`}>
+            <div className="of-home-wave-row">
+              <div className="of-home-waveform" aria-hidden="true">
+                {waveBars.map((height, idx) => (
+                  <span
+                    key={idx}
+                    className="of-home-wave-bar"
+                    style={{ height: `${Math.round(height * 100)}%` }}
+                  />
+                ))}
+              </div>
               {isListening ? (
                 <span className="of-home-listening-pill">
                   <span className="of-home-pulse-dot" />
                   Listening • {formatTimer(testElapsedSec)}
                 </span>
-              ) : null}
+              ) : isBridgeProcessing ? (
+                <span className="of-home-idle-pill">Transcribing…</span>
+              ) : (
+                <span className="of-home-idle-pill">Mic ready</span>
+              )}
+            </div>
+
+            <div className="of-home-prompts-row">
+              <span className="of-home-prompts-label">Try saying:</span>
+              {QUICK_TEST_PROMPTS.map((preset) => {
+                const isSelected = selectedPromptId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`of-home-chip-btn${isSelected ? ' is-selected' : ''}`}
+                    onClick={() =>
+                      setSelectedPromptId((prev) => (prev === preset.id ? null : preset.id))
+                    }
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedPrompt ? (
+              <div className="of-home-prompt-preview">
+                <span>
+                  Read aloud:{' '}
+                  <span className="of-home-prompt-quote">“{selectedPrompt.sample}”</span>
+                </span>
+                <button
+                  type="button"
+                  className="of-home-btn of-home-btn--sm"
+                  onClick={() => setSelectedPromptId(null)}
+                >
+                  Hide
+                </button>
+              </div>
+            ) : null}
+
+            <textarea
+              ref={textareaRef}
+              className={`of-home-textarea ${isListening ? 'of-home-textarea--active' : ''}`}
+              value={displayedTestValue}
+              onChange={handleTextareaChange}
+              onKeyDown={handleTextareaKeyDown}
+              onFocus={() => {
+                isBoxFocusedRef.current = true;
+              }}
+              onBlur={() => {
+                isBoxFocusedRef.current = false;
+              }}
+              placeholder={`Click here and hold ${shortcutLabel} to test dictating a quick sentence...`}
+              aria-label="Test dictation input"
+              aria-live="polite"
+            />
+
+            {testNotice ? (
+              <div className="of-home-feedback" role="status">
+                {testNotice}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="of-home-test-footer">
+            <div className="of-home-test-metrics">
               <span>
                 {formatNumber(sandboxWordCount)}{' '}
                 {sandboxWordCount === 1 ? 'word' : 'words'}
@@ -1995,7 +3246,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 onClick={handleCopyTest}
                 disabled={sandboxWordCount === 0}
               >
-                <CopyIcon />
+                {copied ? <CheckIcon /> : <CopyIcon />}
                 {copied ? 'Copied' : 'Copy'}
               </button>
               <button
@@ -2010,71 +3261,187 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </section>
 
+        <section className="of-home-card" aria-label="Recent activity">
+          <div className="of-home-card-header">
+            <div>
+              <div className="of-home-card-title-row">
+                <h2 className="of-home-card-title">
+                  <ActivityIcon size={17} />
+                  Recent activity
+                </h2>
+                {recentItems.length > 0 ? (
+                  <span className="of-home-engine-chip">
+                    {formatNumber(recentItems.length)} recent
+                  </span>
+                ) : null}
+              </div>
+              <p className="of-home-card-desc">
+                Your latest voice transcriptions with app context, speed, and quick copy.
+              </p>
+            </div>
+            <div className="of-home-test-actions">
+              <button
+                type="button"
+                className="of-home-btn of-home-btn--sm"
+                onClick={handleRefreshActivity}
+                disabled={isRefreshingActivity}
+              >
+                <RefreshIcon />
+                {isRefreshingActivity ? 'Refreshing...' : 'Refresh'}
+              </button>
+              {onOpenHistory ? (
+                <button
+                  type="button"
+                  className="of-home-btn of-home-btn--sm"
+                  onClick={onOpenHistory}
+                >
+                  View all
+                  <ArrowRightIcon />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {visibleRecentItems.length === 0 ? (
+            <div className="of-home-empty">
+              <p className="of-home-empty-title">No recent dictations yet</p>
+              <p className="of-home-empty-desc">
+                Hold <kbd className="of-home-kbd">{shortcutLabel}</kbd> in any app or try the quick
+                voice test above to see your activity here.
+              </p>
+            </div>
+          ) : (
+            <div className="of-home-activity-list">
+              {visibleRecentItems.map((item) => {
+                const isItemCopied = copiedItemId === item.id;
+                const durationLabel = formatDurationCompact(item.durationMs);
+                return (
+                  <article key={item.id} className="of-home-activity-item">
+                    <div className="of-home-activity-main">
+                      <p className="of-home-activity-text">{item.formattedText}</p>
+                      <div className="of-home-activity-meta">
+                        {item.appName ? (
+                          <span className="of-home-activity-app">{item.appName}</span>
+                        ) : null}
+                        {item.hasCleanupChanges ? (
+                          <span className="of-home-activity-cleaned">
+                            <SparkleIcon size={11} />
+                            Cleaned
+                          </span>
+                        ) : null}
+                        {item.error ? (
+                          <span className="of-home-activity-error">Issue</span>
+                        ) : null}
+                        <span>
+                          {formatNumber(item.wordCount)}{' '}
+                          {item.wordCount === 1 ? 'word' : 'words'}
+                        </span>
+                        {item.wpm > 0 ? <span>• {Math.round(item.wpm)} WPM</span> : null}
+                        {durationLabel ? <span>• {durationLabel}</span> : null}
+                        {item.createdAt > 0 ? (
+                          <span>• {formatRelativeTime(item.createdAt)}</span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="of-home-btn of-home-btn--sm"
+                      onClick={() => void handleCopyActivityItem(item)}
+                      aria-label={`Copy transcript ${item.id}`}
+                    >
+                      {isItemCopied ? <CheckIcon /> : <CopyIcon />}
+                      {isItemCopied ? 'Copied' : 'Copy'}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
         <section className="of-home-card" aria-label="Permission status">
           <div className="of-home-card-header">
             <div>
-              <h2 className="of-home-card-title">
-                <ShieldCheckIcon size={17} />
-                Permissions
-              </h2>
+              <div className="of-home-card-title-row">
+                <h2 className="of-home-card-title">
+                  <ShieldCheckIcon size={17} />
+                  Permissions
+                </h2>
+                {allRequiredGranted ? (
+                  <span className="of-home-badge of-home-badge--success">All ready</span>
+                ) : null}
+              </div>
               <p className="of-home-card-desc">
                 {allRequiredGranted
                   ? 'All required system permissions are enabled.'
                   : 'Grant the required permissions below so Open Flow can hear you and insert text.'}
               </p>
             </div>
-            <button
-              type="button"
-              className="of-home-btn of-home-btn--sm"
-              onClick={handleRefreshPermissions}
-              disabled={isRefreshingPerms}
-            >
-              <RefreshIcon />
-              {isRefreshingPerms ? 'Checking...' : 'Re-check'}
-            </button>
+            <div className="of-home-test-actions">
+              {allRequiredGranted ? (
+                <button
+                  type="button"
+                  className="of-home-btn of-home-btn--sm"
+                  onClick={() => setShowPermDetails((prev) => !prev)}
+                >
+                  {showPermDetails ? 'Hide details' : 'Details'}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="of-home-btn of-home-btn--sm"
+                onClick={handleRefreshPermissions}
+                disabled={isRefreshingPerms}
+              >
+                <RefreshIcon />
+                {isRefreshingPerms ? 'Checking...' : 'Re-check'}
+              </button>
+            </div>
           </div>
 
-          <div className="of-home-perm-list">
-            {visiblePermissions.map((item) => {
-              const state = permissions[item.kind] ?? 'unknown';
-              const badge = getPermissionBadge(state);
-              const isGranted = state === 'granted';
-              const isBusy = pendingPermKind === item.kind;
-              const actionLabel =
-                state === 'denied' || state === 'restricted' || item.kind !== 'microphone'
-                  ? 'Open Settings'
-                  : 'Grant Access';
+          {showPermRows ? (
+            <div className="of-home-perm-list">
+              {visiblePermissions.map((item) => {
+                const state = permissions[item.kind] ?? 'unknown';
+                const badge = getPermissionBadge(state);
+                const isGranted = state === 'granted';
+                const isBusy = pendingPermKind === item.kind;
+                const actionLabel =
+                  state === 'denied' || state === 'restricted' || item.kind !== 'microphone'
+                    ? 'Open Settings'
+                    : 'Grant Access';
 
-              return (
-                <div key={item.kind} className="of-home-perm-row">
-                  <div className="of-home-perm-info">
-                    <div className="of-home-perm-title-row">
-                      <span className="of-home-perm-title">{item.title}</span>
-                      {!item.required ? (
-                        <span className="of-home-perm-optional">Optional</span>
-                      ) : null}
-                      <span className={`of-home-badge of-home-badge--${badge.tone}`}>
-                        {badge.label}
-                      </span>
+                return (
+                  <div key={item.kind} className="of-home-perm-row">
+                    <div className="of-home-perm-info">
+                      <div className="of-home-perm-title-row">
+                        <span className="of-home-perm-title">{item.title}</span>
+                        {!item.required ? (
+                          <span className="of-home-perm-optional">Optional</span>
+                        ) : null}
+                        <span className={`of-home-badge of-home-badge--${badge.tone}`}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p className="of-home-perm-desc">{item.description}</p>
                     </div>
-                    <p className="of-home-perm-desc">{item.description}</p>
+                    {!isGranted ? (
+                      <div className="of-home-perm-actions">
+                        <button
+                          type="button"
+                          className="of-home-btn of-home-btn--sm of-home-btn--primary"
+                          onClick={() => void handlePermissionAction(item.kind, state)}
+                          disabled={isBusy}
+                        >
+                          {isBusy ? 'Opening...' : actionLabel}
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
-                  {!isGranted ? (
-                    <div className="of-home-perm-actions">
-                      <button
-                        type="button"
-                        className="of-home-btn of-home-btn--sm of-home-btn--primary"
-                        onClick={() => void handlePermissionAction(item.kind, state)}
-                        disabled={isBusy}
-                      >
-                        {isBusy ? 'Opening...' : actionLabel}
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : null}
         </section>
       </div>
     </section>

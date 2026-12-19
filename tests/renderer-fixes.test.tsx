@@ -311,11 +311,14 @@ describe('Fix-2 Renderer, Audio & UI Bug Fixes', () => {
       });
       expect(screen.getAllByText('Listening…').length).toBeGreaterThan(0);
 
-      // Cmd+Space must NOT switch tabs; Cmd+2 switches to History
+      // Cmd+Space must NOT switch tabs; Cmd+2 switches to Calls and Cmd+7 switches to History
       fireEvent.keyDown(window, { key: ' ', metaKey: true });
       expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Home');
 
       fireEvent.keyDown(window, { key: '2', metaKey: true });
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Calls');
+
+      fireEvent.keyDown(window, { key: '7', metaKey: true });
       expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('History');
     });
   });

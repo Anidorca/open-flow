@@ -8,6 +8,7 @@ import {
 } from '../../../shared/types';
 
 export type DictionaryFilterTab = 'all' | 'words' | 'corrections';
+export type DictionaryStatusFilter = 'all' | 'enabled' | 'disabled' | 'starred';
 export type DictionarySortOrder = 'newest' | 'oldest' | 'alphabetical' | 'most-used' | 'starred';
 
 export interface DictionaryAddWordRequest {
@@ -50,8 +51,13 @@ interface ToastState {
   text: string;
 }
 
+interface ParsedCsvEntry {
+  input: CreateDictionaryEntryInput;
+  tags: string[];
+}
+
 interface ParsedCsvImport {
-  validItems: CreateDictionaryEntryInput[];
+  validItems: ParsedCsvEntry[];
   duplicateCount: number;
   skippedInvalidCount: number;
 }
@@ -64,23 +70,67 @@ interface ModalFormState {
   replacement: string;
   aliasesText: string;
   category: DictionaryCategory;
+  tags: string[];
+  tagDraft: string;
   caseSensitive: boolean;
   enabled: boolean;
+  addAnother: boolean;
+}
+
+interface QuickAddState {
+  phrase: string;
+  replacement: string;
+  showReplacement: boolean;
+  category: DictionaryCategory;
+  isSubmitting: boolean;
+}
+
+interface RuleSimulationMatch {
+  entryId: string;
+  matchedText: string;
+  outputText: string;
+  category: DictionaryCategory;
+  disabled: boolean;
+}
+
+interface RuleSimulationResult {
+  outputText: string;
+  appliedMatches: RuleSimulationMatch[];
+  disabledMatches: RuleSimulationMatch[];
 }
 
 const STORAGE_KEY = 'open-flow:dictionary:v1';
 const STARRED_STORAGE_KEY = 'open-flow:dictionary-starred:v1';
+const CATEGORY_MAP_STORAGE_KEY = 'open-flow:dictionary-categories:v1';
+const CUSTOM_TAGS_STORAGE_KEY = 'open-flow:dictionary-tags:v1';
+
 const MAX_PHRASE_LENGTH = 120;
+const MAX_TAG_LENGTH = 32;
+const MAX_TAGS_PER_ENTRY = 8;
 const MAX_IMPORT_BYTES = 3 * 1024 * 1024;
 const MAX_IMPORT_ENTRIES = 2000;
 
-const CATEGORY_OPTIONS: readonly { value: DictionaryCategory; label: string }[] = [
-  { value: 'general', label: 'General' },
-  { value: 'name', label: 'Name' },
-  { value: 'technical', label: 'Technical' },
-  { value: 'acronym', label: 'Acronym' },
-  { value: 'custom', label: 'Custom' },
+interface CategoryMeta {
+  value: DictionaryCategory;
+  label: string;
+  description: string;
+}
+
+const CATEGORY_OPTIONS: readonly CategoryMeta[] = [
+  { value: 'general', label: 'General', description: 'Everyday terms & vocabulary' },
+  { value: 'name', label: 'Name', description: 'People, brands & places' },
+  { value: 'technical', label: 'Technical', description: 'Code, tools & domain jargon' },
+  { value: 'acronym', label: 'Acronym', description: 'Abbreviations & initialisms' },
+  { value: 'custom', label: 'Custom', description: 'Specialized personal terms' },
 ];
+
+const CATEGORY_LABEL_MAP: Record<DictionaryCategory, string> = {
+  general: 'General',
+  name: 'Name',
+  technical: 'Technical',
+  acronym: 'Acronym',
+  custom: 'Custom',
+};
 
 const STARTER_EXAMPLES: readonly {
   phrase: string;
@@ -114,6 +164,14 @@ function normalizeLookup(value: string): string {
   return cleanText(value).toLowerCase();
 }
 
+function normalizeTag(raw: string): string {
+  return cleanText(raw)
+    .replace(/^#+/, '')
+    .replace(/\s+/g, '-')
+    .toLowerCase()
+    .slice(0, MAX_TAG_LENGTH);
+}
+
 function parseAliases(raw: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -125,6 +183,19 @@ function parseAliases(raw: string): string[] {
       seen.add(key);
       result.push(cleaned);
     }
+  }
+  return result;
+}
+
+function parseTagList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,;]/)) {
+    const normalized = normalizeTag(part);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+    if (result.length >= MAX_TAGS_PER_ENTRY) break;
   }
   return result;
 }
@@ -153,12 +224,15 @@ function normalizeEntry(raw: unknown): DictionaryEntry | null {
     typeof raw.replacement === 'string' ? cleanText(raw.replacement) : '';
   const replacement = rawReplacement.length > 0 ? rawReplacement : null;
 
-  const aliases = Array.isArray(raw.aliases)
+  const aliasesSource = Array.isArray(raw.aliases)
     ? raw.aliases
-        .filter((item): item is string => typeof item === 'string')
-        .map(cleanText)
-        .filter(Boolean)
-    : [];
+    : Array.isArray(raw.spokenForms)
+      ? raw.spokenForms
+      : [];
+  const aliases = aliasesSource
+    .filter((item): item is string => typeof item === 'string')
+    .map(cleanText)
+    .filter(Boolean);
 
   const category =
     typeof raw.category === 'string' && VALID_CATEGORIES.has(raw.category as DictionaryCategory)
@@ -230,6 +304,67 @@ function writeStarredIds(ids: Set<string>): void {
   }
 }
 
+function readCategoryMap(): Record<string, DictionaryCategory> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(CATEGORY_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return {};
+    const out: Record<string, DictionaryCategory> = {};
+    for (const [id, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && VALID_CATEGORIES.has(value as DictionaryCategory)) {
+        out[id] = value as DictionaryCategory;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeCategoryMap(map: Record<string, DictionaryCategory>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(CATEGORY_MAP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readCustomTagsMap(): Record<string, string[]> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(CUSTOM_TAGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [id, value] of Object.entries(parsed)) {
+      if (!Array.isArray(value)) continue;
+      const cleaned = value
+        .filter((item): item is string => typeof item === 'string')
+        .map(normalizeTag)
+        .filter(Boolean);
+      if (cleaned.length > 0) {
+        out[id] = Array.from(new Set(cleaned)).slice(0, MAX_TAGS_PER_ENTRY);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeCustomTagsMap(map: Record<string, string[]>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(CUSTOM_TAGS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 interface DictionaryBridge {
   hasIpc: boolean;
   list: () => Promise<DictionaryEntry[]>;
@@ -241,6 +376,22 @@ interface DictionaryBridge {
 function getWindowRecord(): Record<string, unknown> | undefined {
   if (typeof window === 'undefined') return undefined;
   return window as unknown as Record<string, unknown>;
+}
+
+function buildCreatedFallback(input: CreateDictionaryEntryInput): DictionaryEntry {
+  const now = Date.now();
+  return {
+    id: generateId(),
+    phrase: input.phrase,
+    replacement: input.replacement ?? null,
+    aliases: input.aliases ?? [],
+    caseSensitive: input.caseSensitive ?? false,
+    enabled: input.enabled ?? true,
+    category: input.category ?? 'general',
+    usageCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 function resolveDictionaryBridge(): DictionaryBridge {
@@ -264,30 +415,34 @@ function resolveDictionaryBridge(): DictionaryBridge {
         add: async (input) => {
           const res = await invoke(IPC_CHANNELS.DICTIONARY_ADD, input);
           const normalized = normalizeEntry(res);
-          if (normalized) return normalized;
-          const now = Date.now();
-          return {
-            id: generateId(),
-            phrase: input.phrase,
-            replacement: input.replacement ?? null,
-            aliases: input.aliases ?? [],
-            caseSensitive: input.caseSensitive ?? false,
-            enabled: input.enabled ?? true,
-            category: input.category ?? 'general',
-            usageCount: 0,
-            createdAt: now,
-            updatedAt: now,
-          };
+          if (normalized) {
+            return {
+              ...normalized,
+              category:
+                normalized.category !== 'general'
+                  ? normalized.category
+                  : (input.category ?? normalized.category),
+            };
+          }
+          return buildCreatedFallback(input);
         },
         update: async (input, current) => {
           const res = await invoke(IPC_CHANNELS.DICTIONARY_UPDATE, input);
-          return (
-            normalizeEntry(res) ?? {
-              ...current,
-              ...input,
-              updatedAt: Date.now(),
-            }
-          );
+          const normalized = normalizeEntry(res);
+          if (normalized) {
+            return {
+              ...normalized,
+              category:
+                normalized.category !== 'general'
+                  ? normalized.category
+                  : (input.category ?? current.category),
+            };
+          }
+          return {
+            ...current,
+            ...input,
+            updatedAt: Date.now(),
+          };
         },
         remove: async (id) => {
           const res = await invoke(IPC_CHANNELS.DICTIONARY_DELETE, id);
@@ -321,7 +476,6 @@ function resolveDictionaryBridge(): DictionaryBridge {
             : [];
         },
         add: async (input) => {
-          const now = Date.now();
           if (addFn) {
             const payload = {
               phrase: input.phrase,
@@ -334,20 +488,17 @@ function resolveDictionaryBridge(): DictionaryBridge {
             };
             const res = await addFn(payload);
             const normalized = normalizeEntry(res);
-            if (normalized) return normalized;
+            if (normalized) {
+              return {
+                ...normalized,
+                category:
+                  normalized.category !== 'general'
+                    ? normalized.category
+                    : (input.category ?? normalized.category),
+              };
+            }
           }
-          return {
-            id: generateId(),
-            phrase: input.phrase,
-            replacement: input.replacement ?? null,
-            aliases: input.aliases ?? [],
-            caseSensitive: input.caseSensitive ?? false,
-            enabled: input.enabled ?? true,
-            category: input.category ?? 'general',
-            usageCount: 0,
-            createdAt: now,
-            updatedAt: now,
-          };
+          return buildCreatedFallback(input);
         },
         update: async (input, current) => {
           if (updateFn) {
@@ -356,12 +507,21 @@ function resolveDictionaryBridge(): DictionaryBridge {
               word: input.phrase ?? current.phrase,
             });
             const normalized = normalizeEntry(res);
-            if (normalized) return normalized;
+            if (normalized) {
+              return {
+                ...normalized,
+                category:
+                  normalized.category !== 'general'
+                    ? normalized.category
+                    : (input.category ?? current.category),
+              };
+            }
           }
           // Preload fallback if only remove + add exist
           if (removeFn && addFn) {
             await removeFn(current.id);
             const nextPhrase = input.phrase ?? current.phrase;
+            const nextCategory = input.category ?? current.category;
             const res = await addFn({
               phrase: nextPhrase,
               word: nextPhrase,
@@ -370,10 +530,15 @@ function resolveDictionaryBridge(): DictionaryBridge {
               aliases: input.aliases ?? current.aliases,
               caseSensitive: input.caseSensitive ?? current.caseSensitive,
               enabled: input.enabled ?? current.enabled,
-              category: input.category ?? current.category,
+              category: nextCategory,
             });
             const normalized = normalizeEntry(res);
-            if (normalized) return normalized;
+            if (normalized) {
+              return {
+                ...normalized,
+                category: normalized.category !== 'general' ? normalized.category : nextCategory,
+              };
+            }
           }
           return {
             ...current,
@@ -395,19 +560,7 @@ function resolveDictionaryBridge(): DictionaryBridge {
     hasIpc: false,
     list: async () => readLocalEntries(),
     add: async (input) => {
-      const now = Date.now();
-      const created: DictionaryEntry = {
-        id: generateId(),
-        phrase: input.phrase,
-        replacement: input.replacement ?? null,
-        aliases: input.aliases ?? [],
-        caseSensitive: input.caseSensitive ?? false,
-        enabled: input.enabled ?? true,
-        category: input.category ?? 'general',
-        usageCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
+      const created = buildCreatedFallback(input);
       const next = [created, ...readLocalEntries()];
       writeLocalEntries(next);
       return created;
@@ -491,15 +644,28 @@ function parseDictionaryCsv(
   }
 
   const headerLower = rows[0].map((col) => cleanText(col).toLowerCase());
-  const hasHeader =
-    headerLower.some((h) =>
-      ['phrase', 'word', 'term', 'correct', 'replacement', 'misspelling', 'category'].includes(h),
-    );
+  const hasHeader = headerLower.some((h) =>
+    [
+      'phrase',
+      'word',
+      'term',
+      'correct',
+      'replacement',
+      'misspelling',
+      'category',
+      'aliases',
+      'variants',
+      'tags',
+    ].includes(h),
+  );
 
   let phraseCol = 0;
   let replacementCol = 1;
   let categoryCol = 2;
   let caseCol = 3;
+  let aliasesCol = -1;
+  let tagsCol = -1;
+  let enabledCol = -1;
   let startIndex = 0;
 
   if (hasHeader) {
@@ -508,14 +674,20 @@ function parseDictionaryCsv(
     const rIdx = headerLower.findIndex((h) => ['replacement', 'misspelling', 'spoken', 'from'].includes(h));
     const cIdx = headerLower.findIndex((h) => h === 'category');
     const sIdx = headerLower.findIndex((h) => ['casesensitive', 'case_sensitive', 'case'].includes(h));
+    const aIdx = headerLower.findIndex((h) => ['aliases', 'variants', 'spokenforms'].includes(h));
+    const tIdx = headerLower.findIndex((h) => ['tags', 'labels'].includes(h));
+    const eIdx = headerLower.findIndex((h) => ['enabled', 'active'].includes(h));
     phraseCol = pIdx >= 0 ? pIdx : 0;
     replacementCol = rIdx;
     categoryCol = cIdx;
     caseCol = sIdx;
+    aliasesCol = aIdx;
+    tagsCol = tIdx;
+    enabledCol = eIdx;
   }
 
   const seenInFile = new Set<string>();
-  const validItems: CreateDictionaryEntryInput[] = [];
+  const validItems: ParsedCsvEntry[] = [];
   let duplicateCount = 0;
   let skippedInvalidCount = 0;
 
@@ -545,13 +717,25 @@ function parseDictionaryCsv(
     const rawCase = caseCol >= 0 ? cleanText(cols[caseCol] ?? '').toLowerCase() : '';
     const caseSensitive = rawCase === 'true' || rawCase === '1' || rawCase === 'yes';
 
+    const aliases =
+      aliasesCol >= 0
+        ? parseAliases((cols[aliasesCol] ?? '').replace(/;/g, ','))
+        : [];
+    const tags = tagsCol >= 0 ? parseTagList(cols[tagsCol] ?? '') : [];
+    const rawEnabled = enabledCol >= 0 ? cleanText(cols[enabledCol] ?? '').toLowerCase() : '';
+    const enabled =
+      rawEnabled === '' ? true : rawEnabled !== 'false' && rawEnabled !== '0' && rawEnabled !== 'no';
+
     validItems.push({
-      phrase,
-      replacement,
-      category,
-      caseSensitive,
-      enabled: true,
-      aliases: [],
+      input: {
+        phrase,
+        replacement,
+        category,
+        caseSensitive,
+        enabled,
+        aliases,
+      },
+      tags,
     });
   }
 
@@ -565,34 +749,182 @@ function escapeCsvCell(value: string): string {
   return value;
 }
 
-function HighlightedText({ text, query }: { text: string; query: string }) {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    return <>{text}</>;
-  }
-  const lowerText = text.toLowerCase();
-  const lowerQuery = trimmed.toLowerCase();
-  const parts: React.ReactNode[] = [];
-  let cursor = 0;
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  while (cursor < text.length) {
-    const idx = lowerText.indexOf(lowerQuery, cursor);
-    if (idx === -1) {
-      parts.push(text.slice(cursor));
+function buildSearchTokens(query: string): string[] {
+  return query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function entryMatchesSearch(
+  entry: DictionaryEntry,
+  tokens: string[],
+  customTags: string[],
+): boolean {
+  if (tokens.length === 0) return true;
+  const fields = [
+    entry.phrase.toLowerCase(),
+    entry.replacement?.toLowerCase() ?? '',
+    ...entry.aliases.map((alias) => alias.toLowerCase()),
+    entry.category.toLowerCase(),
+    CATEGORY_LABEL_MAP[entry.category].toLowerCase(),
+    ...customTags.map((tag) => tag.toLowerCase()),
+  ];
+
+  return tokens.every((token) => {
+    const cleanToken = token.startsWith('#') && token.length > 1 ? token.slice(1) : token;
+    return fields.some((field) => field.includes(cleanToken));
+  });
+}
+
+function simulateDictionaryPreview(
+  sampleText: string,
+  entries: DictionaryEntry[],
+): RuleSimulationResult {
+  if (!sampleText.trim() || entries.length === 0) {
+    return { outputText: sampleText, appliedMatches: [], disabledMatches: [] };
+  }
+
+  interface CandidatePattern {
+    entry: DictionaryEntry;
+    source: string;
+    regex: RegExp;
+  }
+
+  const candidates: CandidatePattern[] = [];
+  for (const entry of entries) {
+    const sources = new Set<string>();
+    if (entry.replacement) sources.add(entry.replacement);
+    for (const alias of entry.aliases) {
+      if (alias) sources.add(alias);
+    }
+    if (!entry.replacement) {
+      sources.add(entry.phrase);
+    }
+
+    for (const src of sources) {
+      try {
+        const escaped = escapeRegExp(src);
+        const flags = entry.caseSensitive ? 'gu' : 'giu';
+        const regex = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, flags);
+        candidates.push({ entry, source: src, regex });
+      } catch {
+        // Fallback if Unicode lookbehind is unsupported
+        const escaped = escapeRegExp(src);
+        const flags = entry.caseSensitive ? 'g' : 'gi';
+        candidates.push({ entry, source: src, regex: new RegExp(escaped, flags) });
+      }
+    }
+  }
+
+  // Check disabled matches separately for helpful tester hints
+  const disabledMatches: RuleSimulationMatch[] = [];
+  for (const cand of candidates) {
+    if (cand.entry.enabled) continue;
+    cand.regex.lastIndex = 0;
+    const hit = cand.regex.exec(sampleText);
+    if (hit) {
+      disabledMatches.push({
+        entryId: cand.entry.id,
+        matchedText: hit[0],
+        outputText: cand.entry.phrase,
+        category: cand.entry.category,
+        disabled: true,
+      });
+    }
+  }
+
+  // Longest pattern first for enabled rules, single-pass non-overlapping substitution
+  const activeCandidates = candidates
+    .filter((c) => c.entry.enabled)
+    .sort((a, b) => b.source.length - a.source.length);
+
+  if (activeCandidates.length === 0) {
+    return { outputText: sampleText, appliedMatches: [], disabledMatches };
+  }
+
+  const appliedMatches: RuleSimulationMatch[] = [];
+  let cursor = 0;
+  let result = '';
+
+  while (cursor < sampleText.length) {
+    let bestMatch: { index: number; length: number; cand: CandidatePattern; text: string } | null =
+      null;
+
+    for (const cand of activeCandidates) {
+      cand.regex.lastIndex = cursor;
+      const m = cand.regex.exec(sampleText);
+      if (!m) continue;
+      if (
+        !bestMatch ||
+        m.index < bestMatch.index ||
+        (m.index === bestMatch.index && m[0].length > bestMatch.length)
+      ) {
+        bestMatch = { index: m.index, length: m[0].length, cand, text: m[0] };
+      }
+    }
+
+    if (!bestMatch) {
+      result += sampleText.slice(cursor);
       break;
     }
-    if (idx > cursor) {
-      parts.push(text.slice(cursor, idx));
+
+    if (bestMatch.index > cursor) {
+      result += sampleText.slice(cursor, bestMatch.index);
     }
-    parts.push(
-      <mark key={`${idx}-${cursor}`} className="of-dict-highlight">
-        {text.slice(idx, idx + trimmed.length)}
-      </mark>,
-    );
-    cursor = idx + trimmed.length;
+
+    result += bestMatch.cand.entry.phrase;
+    appliedMatches.push({
+      entryId: bestMatch.cand.entry.id,
+      matchedText: bestMatch.text,
+      outputText: bestMatch.cand.entry.phrase,
+      category: bestMatch.cand.entry.category,
+      disabled: false,
+    });
+
+    cursor = bestMatch.index + Math.max(1, bestMatch.length);
   }
 
-  return <>{parts}</>;
+  return { outputText: result, appliedMatches, disabledMatches };
+}
+
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const tokens = useMemo(() => {
+    const raw = buildSearchTokens(query).map((t) =>
+      t.startsWith('#') && t.length > 1 ? t.slice(1) : t,
+    );
+    return Array.from(new Set(raw)).sort((a, b) => b.length - a.length);
+  }, [query]);
+
+  if (tokens.length === 0) {
+    return <>{text}</>;
+  }
+
+  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = text.split(pattern);
+  if (parts.length <= 1) {
+    return <>{text}</>;
+  }
+
+  const lowerTokens = new Set(tokens.map((t) => t.toLowerCase()));
+  return (
+    <>
+      {parts.map((part, idx) =>
+        lowerTokens.has(part.toLowerCase()) ? (
+          <mark key={`${idx}-${part}`} className="of-dict-highlight">
+            {part}
+          </mark>
+        ) : (
+          <React.Fragment key={`${idx}-${part}`}>{part}</React.Fragment>
+        ),
+      )}
+    </>
+  );
 }
 
 /* ============================================================================
@@ -685,6 +1017,33 @@ function IconStar({ filled }: { filled: boolean }) {
   );
 }
 
+function IconPlay() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M5 3.5l7.5 4.5L5 12.5V3.5z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconTag() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M2.5 8.3V3.75A1.25 1.25 0 013.75 2.5H8.3a1.25 1.25 0 01.88.37l4.2 4.2a1.25 1.25 0 010 1.77l-4.54 4.54a1.25 1.25 0 01-1.77 0l-4.2-4.2a1.25 1.25 0 01-.37-.88z"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+      <circle cx="5.75" cy="5.75" r="0.9" fill="currentColor" />
+    </svg>
+  );
+}
+
 function IconClose() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -713,6 +1072,13 @@ export function DictionaryView({
   const isControlled = controlledEntries !== undefined;
   const bridge = useMemo(() => resolveDictionaryBridge(), []);
 
+  const [categoryMap, setCategoryMap] = useState<Record<string, DictionaryCategory>>(() =>
+    readCategoryMap(),
+  );
+  const [customTagsMap, setCustomTagsMap] = useState<Record<string, string[]>>(() =>
+    readCustomTagsMap(),
+  );
+
   const [internalEntries, setInternalEntries] = useState<DictionaryEntry[]>(() => {
     if (controlledEntries) return controlledEntries;
     if (initialEntries) return initialEntries;
@@ -723,12 +1089,28 @@ export function DictionaryView({
 
   const [activeTab, setActiveTab] = useState<DictionaryFilterTab>('all');
   const [categoryFilter, setCategoryFilter] = useState<DictionaryCategory | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<DictionaryStatusFilter>('all');
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortOrder, setSortOrder] = useState<DictionarySortOrder>('newest');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const lastClickedIndexRef = useRef<number | null>(null);
   const lastShiftKeyRef = useRef<boolean>(false);
+
+  const [quickAdd, setQuickAdd] = useState<QuickAddState>({
+    phrase: '',
+    replacement: '',
+    showReplacement: false,
+    category: 'general',
+    isSubmitting: false,
+  });
+
+  const [inlineCategoryRowId, setInlineCategoryRowId] = useState<string | null>(null);
+  const [bulkCategoryValue, setBulkCategoryValue] = useState<DictionaryCategory | ''>('');
+
+  const [showTester, setShowTester] = useState(false);
+  const [testerInput, setTesterInput] = useState('');
 
   const [modalForm, setModalForm] = useState<ModalFormState | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -762,7 +1144,21 @@ export function DictionaryView({
     };
   }, []);
 
-  const entries = controlledEntries ?? internalEntries;
+  const rawEntries = controlledEntries ?? internalEntries;
+
+  // Reconcile category tags from local metadata when IPC drops non-'general' categories
+  const entries = useMemo(
+    () =>
+      rawEntries.map((entry) => {
+        const storedCategory = categoryMap[entry.id];
+        if (entry.category === 'general' && storedCategory && storedCategory !== 'general') {
+          return { ...entry, category: storedCategory };
+        }
+        return entry;
+      }),
+    [categoryMap, rawEntries],
+  );
+
   const effectiveLoading = controlledLoading ?? isLoading;
 
   const showToast = useCallback((kind: ToastState['kind'], text: string) => {
@@ -777,6 +1173,53 @@ export function DictionaryView({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const setEntryCategoryOverride = useCallback((id: string, category: DictionaryCategory) => {
+    setCategoryMap((prev) => {
+      if (prev[id] === category) return prev;
+      const next = { ...prev, [id]: category };
+      writeCategoryMap(next);
+      return next;
+    });
+  }, []);
+
+  const setEntryCustomTags = useCallback((id: string, tags: string[]) => {
+    setCustomTagsMap((prev) => {
+      const next = { ...prev };
+      if (tags.length === 0) {
+        if (!(id in next)) return prev;
+        delete next[id];
+      } else {
+        next[id] = tags;
+      }
+      writeCustomTagsMap(next);
+      return next;
+    });
+  }, []);
+
+  const removeEntryMetadata = useCallback((id: string) => {
+    setStarredIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      writeStarredIds(next);
+      return next;
+    });
+    setCategoryMap((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      writeCategoryMap(next);
+      return next;
+    });
+    setCustomTagsMap((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      writeCustomTagsMap(next);
+      return next;
+    });
+  }, []);
+
   const loadEntries = useCallback(async () => {
     if (isControlled) return;
     setIsLoading(true);
@@ -784,7 +1227,7 @@ export function DictionaryView({
       const loaded = onLoad ? await onLoad() : await bridge.list();
       if (!isMountedRef.current) return;
       setInternalEntries(loaded);
-      if (!bridge.hasIpc) {
+      if (!onLoad && !bridge.hasIpc) {
         writeLocalEntries(loaded);
       }
     } catch {
@@ -809,6 +1252,7 @@ export function DictionaryView({
   const openAddModal = useCallback(
     (prefill?: { phrase?: string; replacement?: string; category?: DictionaryCategory }) => {
       const hasReplacement = Boolean(prefill?.replacement);
+      setInlineCategoryRowId(null);
       setModalForm({
         mode: 'add',
         editingId: null,
@@ -816,27 +1260,37 @@ export function DictionaryView({
         phrase: prefill?.phrase ?? '',
         replacement: prefill?.replacement ?? '',
         aliasesText: '',
-        category: prefill?.category ?? 'general',
+        category: prefill?.category ?? (categoryFilter !== 'all' ? categoryFilter : 'general'),
+        tags: tagFilter ? [tagFilter] : [],
+        tagDraft: '',
         caseSensitive: false,
         enabled: true,
+        addAnother: false,
       });
     },
-    [],
+    [categoryFilter, tagFilter],
   );
 
-  const openEditModal = useCallback((entry: DictionaryEntry) => {
-    setModalForm({
-      mode: 'edit',
-      editingId: entry.id,
-      isCorrection: Boolean(entry.replacement),
-      phrase: entry.phrase,
-      replacement: entry.replacement ?? '',
-      aliasesText: entry.aliases.join(', '),
-      category: entry.category,
-      caseSensitive: entry.caseSensitive,
-      enabled: entry.enabled,
-    });
-  }, []);
+  const openEditModal = useCallback(
+    (entry: DictionaryEntry) => {
+      setInlineCategoryRowId(null);
+      setModalForm({
+        mode: 'edit',
+        editingId: entry.id,
+        isCorrection: Boolean(entry.replacement),
+        phrase: entry.phrase,
+        replacement: entry.replacement ?? '',
+        aliasesText: entry.aliases.join(', '),
+        category: entry.category,
+        tags: customTagsMap[entry.id] ?? [],
+        tagDraft: '',
+        caseSensitive: entry.caseSensitive,
+        enabled: entry.enabled,
+        addAnother: false,
+      });
+    },
+    [customTagsMap],
+  );
 
   useEffect(() => {
     if (!addWordRequest) return;
@@ -860,6 +1314,18 @@ export function DictionaryView({
     return () => window.clearTimeout(timer);
   }, [isModalOpen]);
 
+  // Close inline category popover on outside click
+  useEffect(() => {
+    if (!inlineCategoryRowId) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-inline-category-popover]')) return;
+      setInlineCategoryRowId(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [inlineCategoryRowId]);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -873,6 +1339,10 @@ export function DictionaryView({
           target.isContentEditable);
 
       if (event.key === 'Escape') {
+        if (inlineCategoryRowId) {
+          setInlineCategoryRowId(null);
+          return;
+        }
         if (deleteTarget) {
           setDeleteTarget(null);
           return;
@@ -911,16 +1381,32 @@ export function DictionaryView({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deleteTarget, importOpen, modalForm, openAddModal, searchQuery, selectedIds.size]);
+  }, [
+    deleteTarget,
+    importOpen,
+    inlineCategoryRowId,
+    modalForm,
+    openAddModal,
+    searchQuery,
+    selectedIds.size,
+  ]);
 
   const counts = useMemo(() => {
     let words = 0;
     let corrections = 0;
+    let enabledCount = 0;
     for (const entry of entries) {
       if (entry.replacement) corrections += 1;
       else words += 1;
+      if (entry.enabled) enabledCount += 1;
     }
-    return { all: entries.length, words, corrections };
+    return {
+      all: entries.length,
+      words,
+      corrections,
+      enabled: enabledCount,
+      disabled: entries.length - enabledCount,
+    };
   }, [entries]);
 
   const existingPhraseKeys = useMemo(
@@ -928,20 +1414,60 @@ export function DictionaryView({
     [entries],
   );
 
+  const allCustomTags = useMemo(() => {
+    const tagCounts = new Map<string, number>();
+    for (const entry of entries) {
+      for (const tag of customTagsMap[entry.id] ?? []) {
+        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(tagCounts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [customTagsMap, entries]);
+
+  const searchTokens = useMemo(() => buildSearchTokens(searchQuery), [searchQuery]);
+
+  // Faceted counts for category pills (reflects tab, status, tag, and search)
+  const categoryCounts = useMemo(() => {
+    const map: Record<DictionaryCategory | 'all', number> = {
+      all: 0,
+      general: 0,
+      name: 0,
+      technical: 0,
+      acronym: 0,
+      custom: 0,
+    };
+
+    for (const entry of entries) {
+      if (activeTab === 'words' && entry.replacement) continue;
+      if (activeTab === 'corrections' && !entry.replacement) continue;
+      if (statusFilter === 'enabled' && !entry.enabled) continue;
+      if (statusFilter === 'disabled' && entry.enabled) continue;
+      if (statusFilter === 'starred' && !starredIds.has(entry.id)) continue;
+      const tags = customTagsMap[entry.id] ?? [];
+      if (tagFilter && !tags.includes(tagFilter)) continue;
+      if (!entryMatchesSearch(entry, searchTokens, tags)) continue;
+
+      map.all += 1;
+      map[entry.category] += 1;
+    }
+
+    return map;
+  }, [activeTab, customTagsMap, entries, searchTokens, starredIds, statusFilter, tagFilter]);
+
   const filteredEntries = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
     const list = entries.filter((entry) => {
       if (activeTab === 'words' && entry.replacement) return false;
       if (activeTab === 'corrections' && !entry.replacement) return false;
       if (categoryFilter !== 'all' && entry.category !== categoryFilter) return false;
-      if (!query) return true;
+      if (statusFilter === 'enabled' && !entry.enabled) return false;
+      if (statusFilter === 'disabled' && entry.enabled) return false;
+      if (statusFilter === 'starred' && !starredIds.has(entry.id)) return false;
 
-      return (
-        entry.phrase.toLowerCase().includes(query) ||
-        (entry.replacement?.toLowerCase().includes(query) ?? false) ||
-        entry.aliases.some((alias) => alias.toLowerCase().includes(query)) ||
-        entry.category.toLowerCase().includes(query)
-      );
+      const tags = customTagsMap[entry.id] ?? [];
+      if (tagFilter && !tags.includes(tagFilter)) return false;
+      return entryMatchesSearch(entry, searchTokens, tags);
     });
 
     const sorted = [...list];
@@ -973,7 +1499,22 @@ export function DictionaryView({
         break;
     }
     return sorted;
-  }, [activeTab, categoryFilter, entries, searchQuery, sortOrder, starredIds]);
+  }, [
+    activeTab,
+    categoryFilter,
+    customTagsMap,
+    entries,
+    searchTokens,
+    sortOrder,
+    starredIds,
+    statusFilter,
+    tagFilter,
+  ]);
+
+  const simulationResult = useMemo(
+    () => (showTester ? simulateDictionaryPreview(testerInput, entries) : null),
+    [entries, showTester, testerInput],
+  );
 
   // Clear stale selections when filtered list changes
   useEffect(() => {
@@ -1034,26 +1575,36 @@ export function DictionaryView({
     setSelectedIds(new Set(filteredEntries.map((entry) => entry.id)));
   }, [allVisibleSelected, filteredEntries]);
 
+  const findConflict = useCallback(
+    (phrase: string, caseSensitive: boolean, excludeId?: string | null): DictionaryEntry | undefined =>
+      entries.find(
+        (item) =>
+          item.id !== excludeId &&
+          (caseSensitive && item.caseSensitive
+            ? item.phrase === phrase
+            : normalizeLookup(item.phrase) === normalizeLookup(phrase)),
+      ),
+    [entries],
+  );
+
   const persistCreate = useCallback(
-    async (input: CreateDictionaryEntryInput): Promise<DictionaryEntry> => {
+    async (
+      input: CreateDictionaryEntryInput,
+      tags: string[] = [],
+    ): Promise<DictionaryEntry> => {
       let created: DictionaryEntry;
       if (onAdd) {
         const result = await onAdd(input);
-        const now = Date.now();
-        created = result ?? {
-          id: generateId(),
-          phrase: input.phrase,
-          replacement: input.replacement ?? null,
-          aliases: input.aliases ?? [],
-          caseSensitive: input.caseSensitive ?? false,
-          enabled: input.enabled ?? true,
-          category: input.category ?? 'general',
-          usageCount: 0,
-          createdAt: now,
-          updatedAt: now,
-        };
+        created = result ?? buildCreatedFallback(input);
       } else {
         created = await bridge.add(input);
+      }
+
+      if (input.category) {
+        setEntryCategoryOverride(created.id, input.category);
+      }
+      if (tags.length > 0) {
+        setEntryCustomTags(created.id, tags);
       }
 
       if (!isControlled) {
@@ -1065,7 +1616,7 @@ export function DictionaryView({
       }
       return created;
     },
-    [bridge, isControlled, onAdd],
+    [bridge, isControlled, onAdd, setEntryCategoryOverride, setEntryCustomTags],
   );
 
   const persistUpdate = useCallback(
@@ -1082,6 +1633,10 @@ export function DictionaryView({
         updated = await bridge.update(input, current);
       }
 
+      if (input.category) {
+        setEntryCategoryOverride(current.id, input.category);
+      }
+
       if (!isControlled) {
         setInternalEntries((prev) => {
           const next = prev.map((item) => (item.id === current.id ? updated : item));
@@ -1091,7 +1646,7 @@ export function DictionaryView({
       }
       return updated;
     },
-    [bridge, isControlled, onUpdate],
+    [bridge, isControlled, onUpdate, setEntryCategoryOverride],
   );
 
   const persistDelete = useCallback(
@@ -1106,20 +1661,14 @@ export function DictionaryView({
       if (!isControlled) {
         setInternalEntries((prev) => {
           const next = prev.filter((item) => item.id !== id);
-          if (!bridge.hasIpc) writeLocalEntries(next);
+          if (!onDelete && !bridge.hasIpc) writeLocalEntries(next);
           return next;
         });
       }
-      setStarredIds((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.delete(id);
-        writeStarredIds(next);
-        return next;
-      });
+      removeEntryMetadata(id);
       return true;
     },
-    [bridge, isControlled, onDelete],
+    [bridge, isControlled, onDelete, removeEntryMetadata],
   );
 
   const handleToggleEnabled = useCallback(
@@ -1137,6 +1686,89 @@ export function DictionaryView({
     [persistUpdate, showToast],
   );
 
+  const handleChangeEntryCategory = useCallback(
+    async (entry: DictionaryEntry, nextCategory: DictionaryCategory) => {
+      setInlineCategoryRowId(null);
+      if (entry.category === nextCategory) return;
+      try {
+        await persistUpdate({ id: entry.id, category: nextCategory }, entry);
+        showToast(
+          'success',
+          `Tagged “${entry.phrase}” as ${CATEGORY_LABEL_MAP[nextCategory]}.`,
+        );
+      } catch {
+        showToast('error', `Failed to update category for “${entry.phrase}”.`);
+      }
+    },
+    [persistUpdate, showToast],
+  );
+
+  const handleQuickAddSubmit = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (quickAdd.isSubmitting) return;
+
+      const phrase = cleanText(quickAdd.phrase).slice(0, MAX_PHRASE_LENGTH);
+      const replacement = quickAdd.showReplacement
+        ? cleanText(quickAdd.replacement).slice(0, MAX_PHRASE_LENGTH)
+        : '';
+
+      if (!phrase) {
+        showToast('error', 'Enter a word or phrase to quick-add.');
+        return;
+      }
+
+      if (findConflict(phrase, false)) {
+        showToast('error', `“${phrase}” already exists in your dictionary.`);
+        return;
+      }
+
+      setQuickAdd((prev) => ({ ...prev, isSubmitting: true }));
+      try {
+        await persistCreate(
+          {
+            phrase,
+            replacement: replacement || null,
+            aliases: [],
+            category: quickAdd.category,
+            caseSensitive: false,
+            enabled: true,
+          },
+          tagFilter ? [tagFilter] : [],
+        );
+        if (!isMountedRef.current) return;
+        setQuickAdd((prev) => ({
+          ...prev,
+          phrase: '',
+          replacement: '',
+          isSubmitting: false,
+        }));
+        showToast(
+          'success',
+          replacement
+            ? `Added rule: “${replacement}” → “${phrase}”.`
+            : `Added “${phrase}” to your dictionary.`,
+        );
+      } catch {
+        if (isMountedRef.current) {
+          setQuickAdd((prev) => ({ ...prev, isSubmitting: false }));
+          showToast('error', 'Could not quick-add entry. Please try again.');
+        }
+      }
+    },
+    [findConflict, persistCreate, quickAdd, showToast, tagFilter],
+  );
+
+  const handleAddDraftTag = useCallback(() => {
+    setModalForm((prev) => {
+      if (!prev) return prev;
+      const incoming = parseTagList(prev.tagDraft);
+      if (incoming.length === 0) return { ...prev, tagDraft: '' };
+      const merged = Array.from(new Set([...prev.tags, ...incoming])).slice(0, MAX_TAGS_PER_ENTRY);
+      return { ...prev, tags: merged, tagDraft: '' };
+    });
+  }, []);
+
   const handleSubmitModal = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault();
@@ -1145,6 +1777,11 @@ export function DictionaryView({
       const phrase = cleanText(modalForm.phrase);
       const replacement = modalForm.isCorrection ? cleanText(modalForm.replacement) : '';
       const aliases = parseAliases(modalForm.aliasesText);
+      const draftTags = modalForm.tagDraft.trim() ? parseTagList(modalForm.tagDraft) : [];
+      const finalTags = Array.from(new Set([...modalForm.tags, ...draftTags])).slice(
+        0,
+        MAX_TAGS_PER_ENTRY,
+      );
 
       if (!phrase) {
         showToast('error', 'Please enter a word or phrase.');
@@ -1156,13 +1793,7 @@ export function DictionaryView({
         return;
       }
 
-      const duplicate = entries.find(
-        (item) =>
-          item.id !== modalForm.editingId &&
-          (modalForm.caseSensitive && item.caseSensitive
-            ? item.phrase === phrase
-            : normalizeLookup(item.phrase) === normalizeLookup(phrase)),
-      );
+      const duplicate = findConflict(phrase, modalForm.caseSensitive, modalForm.editingId);
       if (duplicate) {
         showToast('error', `“${phrase}” already exists in your dictionary.`);
         return;
@@ -1171,14 +1802,17 @@ export function DictionaryView({
       setIsSubmitting(true);
       try {
         if (modalForm.mode === 'add') {
-          await persistCreate({
-            phrase,
-            replacement: modalForm.isCorrection ? replacement : null,
-            aliases,
-            category: modalForm.category,
-            caseSensitive: modalForm.caseSensitive,
-            enabled: modalForm.enabled,
-          });
+          await persistCreate(
+            {
+              phrase,
+              replacement: modalForm.isCorrection ? replacement : null,
+              aliases,
+              category: modalForm.category,
+              caseSensitive: modalForm.caseSensitive,
+              enabled: modalForm.enabled,
+            },
+            finalTags,
+          );
           if (!isMountedRef.current) return;
           showToast(
             'success',
@@ -1186,6 +1820,22 @@ export function DictionaryView({
               ? `Added rule: “${replacement}” → “${phrase}”.`
               : `Added “${phrase}” to your dictionary.`,
           );
+
+          if (modalForm.addAnother) {
+            setModalForm((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    phrase: '',
+                    replacement: '',
+                    aliasesText: '',
+                    tagDraft: '',
+                  }
+                : null,
+            );
+            window.setTimeout(() => modalPhraseRef.current?.focus(), 10);
+            return;
+          }
         } else if (modalForm.editingId) {
           const current = entries.find((item) => item.id === modalForm.editingId);
           if (!current) {
@@ -1204,6 +1854,7 @@ export function DictionaryView({
             },
             current,
           );
+          setEntryCustomTags(current.id, finalTags);
           if (!isMountedRef.current) return;
           showToast('success', `Updated “${phrase}”.`);
         }
@@ -1218,7 +1869,16 @@ export function DictionaryView({
         }
       }
     },
-    [entries, isSubmitting, modalForm, persistCreate, persistUpdate, showToast],
+    [
+      entries,
+      findConflict,
+      isSubmitting,
+      modalForm,
+      persistCreate,
+      persistUpdate,
+      setEntryCustomTags,
+      showToast,
+    ],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -1285,16 +1945,52 @@ export function DictionaryView({
     [filteredEntries, persistUpdate, selectedIds, showToast],
   );
 
+  const handleBulkAssignCategory = useCallback(
+    async (nextCategory: DictionaryCategory) => {
+      const targets = filteredEntries.filter(
+        (entry) => selectedIds.has(entry.id) && entry.category !== nextCategory,
+      );
+      setBulkCategoryValue('');
+      if (targets.length === 0) {
+        showToast('info', `Selected entries are already tagged as ${CATEGORY_LABEL_MAP[nextCategory]}.`);
+        return;
+      }
+      try {
+        await Promise.all(
+          targets.map((entry) => persistUpdate({ id: entry.id, category: nextCategory }, entry)),
+        );
+        setSelectedIds(new Set());
+        showToast(
+          'success',
+          `Tagged ${targets.length} ${targets.length === 1 ? 'entry' : 'entries'} as ${CATEGORY_LABEL_MAP[nextCategory]}.`,
+        );
+      } catch {
+        showToast('error', 'Failed to update category for some selected entries.');
+      }
+    },
+    [filteredEntries, persistUpdate, selectedIds, showToast],
+  );
+
   const handleExportCsv = useCallback(() => {
-    const header = ['phrase', 'replacement', 'category', 'caseSensitive'];
+    const header = ['phrase', 'replacement', 'category', 'caseSensitive', 'aliases', 'tags', 'enabled'];
+    const targetList =
+      selectedIds.size > 0
+        ? filteredEntries.filter((e) => selectedIds.has(e.id))
+        : filteredEntries.length < entries.length
+          ? filteredEntries
+          : entries;
+
     const lines = [
       header.join(','),
-      ...entries.map((entry) =>
+      ...targetList.map((entry) =>
         [
           escapeCsvCell(entry.phrase),
           escapeCsvCell(entry.replacement ?? ''),
           escapeCsvCell(entry.category),
           entry.caseSensitive ? 'true' : 'false',
+          escapeCsvCell(entry.aliases.join('; ')),
+          escapeCsvCell((customTagsMap[entry.id] ?? []).join('; ')),
+          entry.enabled ? 'true' : 'false',
         ].join(','),
       ),
     ];
@@ -1307,8 +2003,8 @@ export function DictionaryView({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    showToast('info', `Exported ${entries.length} dictionary entries.`);
-  }, [entries, showToast]);
+    showToast('info', `Exported ${targetList.length} dictionary ${targetList.length === 1 ? 'entry' : 'entries'}.`);
+  }, [customTagsMap, entries, filteredEntries, selectedIds, showToast]);
 
   const processImportFile = useCallback(
     async (file: File) => {
@@ -1346,10 +2042,11 @@ export function DictionaryView({
   const handleConfirmImport = useCallback(async () => {
     if (!importPreview || importPreview.validItems.length === 0 || isImporting) return;
     setIsImporting(true);
+    setImportError(null);
+    let imported = 0;
     try {
-      let imported = 0;
       for (const item of importPreview.validItems) {
-        await persistCreate(item);
+        await persistCreate(item.input, item.tags);
         imported += 1;
       }
       if (!isMountedRef.current) return;
@@ -1360,7 +2057,21 @@ export function DictionaryView({
       );
     } catch {
       if (isMountedRef.current) {
-        setImportError('Import interrupted while saving entries. Please try again.');
+        if (imported > 0) {
+          setImportPreview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  validItems: prev.validItems.slice(imported),
+                }
+              : null,
+          );
+          setImportError(
+            `Imported ${imported} entries before an error occurred. Remaining entries are still queued below.`,
+          );
+        } else {
+          setImportError('Import interrupted while saving entries. Please try again.');
+        }
       }
     } finally {
       if (isMountedRef.current) {
@@ -1373,6 +2084,21 @@ export function DictionaryView({
     () => filteredEntries.filter((entry) => selectedIds.has(entry.id)),
     [filteredEntries, selectedIds],
   );
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    categoryFilter !== 'all' ||
+    activeTab !== 'all' ||
+    statusFilter !== 'all' ||
+    tagFilter !== null;
+
+  const resetAllFilters = useCallback(() => {
+    setSearchQuery('');
+    setCategoryFilter('all');
+    setActiveTab('all');
+    setStatusFilter('all');
+    setTagFilter(null);
+  }, []);
 
   const modalCanSubmit =
     modalForm !== null &&
@@ -1388,11 +2114,20 @@ export function DictionaryView({
         <div>
           <h1 className="of-dict-title">Dictionary</h1>
           <p className="of-dict-subtitle">
-            Teach Open Flow uncommon names, technical terms, and automatic spelling corrections.
+            Teach Open Flow uncommon names, technical terms, category tags, and automatic spelling corrections.
           </p>
         </div>
 
         <div className="of-dict-header-actions">
+          <button
+            type="button"
+            className={`of-dict-btn ${showTester ? 'is-active' : ''}`}
+            aria-expanded={showTester}
+            onClick={() => setShowTester((prev) => !prev)}
+          >
+            <IconPlay />
+            <span>Test rules</span>
+          </button>
           <button
             type="button"
             className="of-dict-btn"
@@ -1439,7 +2174,60 @@ export function DictionaryView({
         </div>
       )}
 
-      {/* Starter Banner (when empty or not dismissed) */}
+      {/* Live Dictionary Rule Tester */}
+      {showTester && (
+        <section className="of-dict-tester" aria-label="Dictionary rule simulator">
+          <div className="of-dict-tester-top">
+            <label htmlFor={`${baseId}-tester-input`} className="of-dict-tester-label">
+              Test sample transcript
+            </label>
+            <input
+              id={`${baseId}-tester-input`}
+              type="text"
+              className="of-dict-input"
+              placeholder='Try typing e.g. "I talked about post gres QL and kube"'
+              value={testerInput}
+              onChange={(e) => setTesterInput(e.target.value)}
+            />
+          </div>
+          {simulationResult && testerInput.trim() && (
+            <div className="of-dict-tester-result">
+              {simulationResult.appliedMatches.length > 0 ? (
+                <>
+                  <div className="of-dict-tester-status is-matched">
+                    Applied {simulationResult.appliedMatches.length}{' '}
+                    {simulationResult.appliedMatches.length === 1 ? 'rule' : 'rules'}
+                  </div>
+                  <div className="of-dict-tester-output">{simulationResult.outputText}</div>
+                  <div className="of-dict-tester-chips">
+                    {simulationResult.appliedMatches.map((m, idx) => (
+                      <span key={`${m.entryId}-${idx}`} className="of-dict-tester-chip">
+                        <span>{m.matchedText}</span>
+                        <span aria-hidden="true">→</span>
+                        <strong>{m.outputText}</strong>
+                        <span className={`of-dict-badge of-dict-cat-${m.category}`}>
+                          {CATEGORY_LABEL_MAP[m.category]}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                </>
+              ) : simulationResult.disabledMatches.length > 0 ? (
+                <div className="of-dict-tester-status is-paused">
+                  Matched disabled rule “{simulationResult.disabledMatches[0]!.outputText}” — enable
+                  it below to apply during dictation.
+                </div>
+              ) : (
+                <div className="of-dict-tester-status is-none">
+                  No active dictionary rules matched that sample text.
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Starter Banner (when empty and not dismissed) */}
       {!effectiveLoading && entries.length === 0 && !bannerDismissed && (
         <section className="of-dict-banner" aria-label="Dictionary quick start">
           <button
@@ -1490,6 +2278,83 @@ export function DictionaryView({
 
       {/* Controls Card */}
       <section className="of-dict-card">
+        {/* Quick Add Inline Bar */}
+        <form className="of-dict-quick-add" onSubmit={(e) => void handleQuickAddSubmit(e)}>
+          <div className="of-dict-quick-inputs">
+            {quickAdd.showReplacement && (
+              <>
+                <input
+                  type="text"
+                  className="of-dict-input of-dict-quick-input"
+                  placeholder="Spoken / wrong form…"
+                  aria-label="Quick add spoken or misspelled form"
+                  maxLength={MAX_PHRASE_LENGTH}
+                  value={quickAdd.replacement}
+                  onChange={(e) =>
+                    setQuickAdd((prev) => ({ ...prev, replacement: e.target.value }))
+                  }
+                />
+                <span className="of-dict-arrow" aria-hidden="true">
+                  →
+                </span>
+              </>
+            )}
+            <input
+              type="text"
+              className="of-dict-input of-dict-quick-input"
+              placeholder={
+                quickAdd.showReplacement
+                  ? 'Correct spelling…'
+                  : 'Quick add word or phrase (press Enter)…'
+              }
+              aria-label="Quick add word or phrase"
+              maxLength={MAX_PHRASE_LENGTH}
+              value={quickAdd.phrase}
+              onChange={(e) => setQuickAdd((prev) => ({ ...prev, phrase: e.target.value }))}
+            />
+          </div>
+
+          <div className="of-dict-quick-actions">
+            <button
+              type="button"
+              className={`of-dict-btn of-dict-btn-sm ${quickAdd.showReplacement ? 'is-active' : ''}`}
+              aria-pressed={quickAdd.showReplacement}
+              onClick={() =>
+                setQuickAdd((prev) => ({ ...prev, showReplacement: !prev.showReplacement }))
+              }
+            >
+              {quickAdd.showReplacement ? 'Correction rule' : '+ Replace from'}
+            </button>
+
+            <select
+              aria-label="Quick add category"
+              className="of-dict-select of-dict-select-sm"
+              value={quickAdd.category}
+              onChange={(e) =>
+                setQuickAdd((prev) => ({
+                  ...prev,
+                  category: e.target.value as DictionaryCategory,
+                }))
+              }
+            >
+              {CATEGORY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="submit"
+              className="of-dict-btn of-dict-btn-sm of-dict-btn-primary"
+              disabled={quickAdd.isSubmitting || !cleanText(quickAdd.phrase)}
+            >
+              <IconPlus />
+              <span>{quickAdd.isSubmitting ? 'Adding…' : 'Quick add'}</span>
+            </button>
+          </div>
+        </form>
+
         <div className="of-dict-controls-top">
           {/* Segmented Tabs */}
           <div className="of-dict-tabs" role="tablist" aria-label="Dictionary view filter">
@@ -1535,6 +2400,22 @@ export function DictionaryView({
               >
                 Disable
               </button>
+              <select
+                aria-label="Bulk set category"
+                className="of-dict-select of-dict-select-sm"
+                value={bulkCategoryValue}
+                onChange={(e) => {
+                  const val = e.target.value as DictionaryCategory | '';
+                  if (val) void handleBulkAssignCategory(val);
+                }}
+              >
+                <option value="">Set category…</option>
+                {CATEGORY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 className="of-dict-btn of-dict-btn-sm of-dict-btn-danger"
@@ -1561,7 +2442,7 @@ export function DictionaryView({
                   ref={searchInputRef}
                   type="search"
                   className="of-dict-search-input"
-                  placeholder="Search vocabulary… (/)"
+                  placeholder="Search words, variants, tags… (/)"
                   aria-label="Search dictionary"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -1577,6 +2458,18 @@ export function DictionaryView({
                   </button>
                 )}
               </div>
+
+              <select
+                aria-label="Filter by status"
+                className="of-dict-select"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as DictionaryStatusFilter)}
+              >
+                <option value="all">All status</option>
+                <option value="enabled">Enabled ({counts.enabled})</option>
+                <option value="disabled">Disabled ({counts.disabled})</option>
+                <option value="starred">Starred</option>
+              </select>
 
               <select
                 aria-label="Sort dictionary entries"
@@ -1602,7 +2495,8 @@ export function DictionaryView({
               className={`of-dict-pill-btn ${categoryFilter === 'all' ? 'is-active' : ''}`}
               onClick={() => setCategoryFilter('all')}
             >
-              All categories
+              <span>All categories</span>
+              <span className="of-dict-pill-count">{categoryCounts.all}</span>
             </button>
             {CATEGORY_OPTIONS.map((cat) => (
               <button
@@ -1611,22 +2505,75 @@ export function DictionaryView({
                 className={`of-dict-pill-btn ${categoryFilter === cat.value ? 'is-active' : ''}`}
                 onClick={() => setCategoryFilter(cat.value)}
               >
-                {cat.label}
+                <span className={`of-dict-cat-dot is-${cat.value}`} aria-hidden="true" />
+                <span>{cat.label}</span>
+                <span className="of-dict-pill-count">{categoryCounts[cat.value]}</span>
               </button>
             ))}
           </div>
 
-          {filteredEntries.length > 0 && (
-            <label className="of-dict-select-all">
-              <input
-                type="checkbox"
-                checked={allVisibleSelected}
-                onChange={toggleSelectAllVisible}
-              />
-              <span>Select all ({filteredEntries.length})</span>
-            </label>
-          )}
+          <div className="of-dict-category-right">
+            {hasActiveFilters && (
+              <>
+                <span className="of-dict-match-summary">
+                  Showing {filteredEntries.length} of {entries.length}
+                </span>
+                <button
+                  type="button"
+                  className="of-dict-clear-filters-btn"
+                  onClick={resetAllFilters}
+                >
+                  Clear filters
+                </button>
+              </>
+            )}
+            {filteredEntries.length > 0 && (
+              <label className="of-dict-select-all">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                />
+                <span>Select all ({filteredEntries.length})</span>
+              </label>
+            )}
+          </div>
         </div>
+
+        {/* Custom Tags Strip (shown when custom tags exist) */}
+        {allCustomTags.length > 0 && (
+          <div className="of-dict-tags-strip" role="group" aria-label="Filter by custom tag">
+            <span className="of-dict-tags-strip-label">
+              <IconTag />
+              <span>Tags:</span>
+            </span>
+            {tagFilter && (
+              <button
+                type="button"
+                className="of-dict-pill-btn is-active"
+                onClick={() => setTagFilter(null)}
+              >
+                <span>#{tagFilter}</span>
+                <IconClose />
+              </button>
+            )}
+            {allCustomTags.map(({ tag, count }) => {
+              const active = tagFilter === tag;
+              if (active) return null;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  className="of-dict-pill-btn"
+                  onClick={() => setTagFilter(tag)}
+                >
+                  <span>#{tag}</span>
+                  <span className="of-dict-pill-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* List / Empty / Loading */}
         {effectiveLoading ? (
@@ -1638,27 +2585,29 @@ export function DictionaryView({
         ) : filteredEntries.length === 0 ? (
           <div className="of-dict-empty">
             <p className="of-dict-empty-title">
-              {searchQuery.trim() || categoryFilter !== 'all' || activeTab !== 'all'
-                ? 'No matching dictionary entries'
-                : 'No custom words yet'}
+              {hasActiveFilters ? 'No matching dictionary entries' : 'No custom words yet'}
             </p>
             <p className="of-dict-empty-desc">
-              {searchQuery.trim() || categoryFilter !== 'all' || activeTab !== 'all'
-                ? 'Try adjusting your search query, tab, or category filter.'
-                : 'Add names, industry jargon, acronyms, or misspelling rules using the Add word button.'}
+              {hasActiveFilters
+                ? 'Try adjusting your search query, tab, status, or category filter.'
+                : 'Add names, industry jargon, acronyms, or misspelling rules using Quick add or Add word.'}
             </p>
-            {(searchQuery.trim() || categoryFilter !== 'all' || activeTab !== 'all') && (
-              <button
-                type="button"
-                className="of-dict-btn"
-                onClick={() => {
-                  setSearchQuery('');
-                  setCategoryFilter('all');
-                  setActiveTab('all');
-                }}
-              >
-                Reset filters
-              </button>
+            {hasActiveFilters && (
+              <div className="of-dict-empty-actions">
+                <button type="button" className="of-dict-btn" onClick={resetAllFilters}>
+                  Reset filters
+                </button>
+                {searchQuery.trim() && (
+                  <button
+                    type="button"
+                    className="of-dict-btn of-dict-btn-primary"
+                    onClick={() => openAddModal({ phrase: searchQuery.trim() })}
+                  >
+                    <IconPlus />
+                    <span>Add “{searchQuery.trim()}”</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (
@@ -1666,6 +2615,9 @@ export function DictionaryView({
             {filteredEntries.map((entry, index) => {
               const isSelected = selectedIds.has(entry.id);
               const isStarred = starredIds.has(entry.id);
+              const customTags = customTagsMap[entry.id] ?? [];
+              const isCategoryMenuOpen = inlineCategoryRowId === entry.id;
+
               return (
                 <li
                   key={entry.id}
@@ -1706,7 +2658,51 @@ export function DictionaryView({
                           </span>
                         )}
 
-                        <span className="of-dict-badge of-dict-badge-cat">{entry.category}</span>
+                        <span className="of-dict-cat-wrap" data-inline-category-popover>
+                          <button
+                            type="button"
+                            className={`of-dict-badge of-dict-badge-btn of-dict-cat-${entry.category}`}
+                            aria-label={`Change category for ${entry.phrase} (${CATEGORY_LABEL_MAP[entry.category]})`}
+                            aria-expanded={isCategoryMenuOpen}
+                            title="Click to change category tag"
+                            onClick={() =>
+                              setInlineCategoryRowId((prev) => (prev === entry.id ? null : entry.id))
+                            }
+                          >
+                            <span className={`of-dict-cat-dot is-${entry.category}`} aria-hidden="true" />
+                            <span>
+                              <HighlightedText
+                                text={CATEGORY_LABEL_MAP[entry.category]}
+                                query={searchQuery}
+                              />
+                            </span>
+                          </button>
+                          {isCategoryMenuOpen && (
+                            <div
+                              className="of-dict-cat-popover"
+                              role="menu"
+                              aria-label={`Category options for ${entry.phrase}`}
+                            >
+                              {CATEGORY_OPTIONS.map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={entry.category === opt.value}
+                                  className={`of-dict-cat-popover-item ${entry.category === opt.value ? 'is-active' : ''}`}
+                                  onClick={() => void handleChangeEntryCategory(entry, opt.value)}
+                                >
+                                  <span
+                                    className={`of-dict-cat-dot is-${opt.value}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{opt.label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </span>
+
                         {entry.caseSensitive && (
                           <span className="of-dict-badge">Case-sensitive</span>
                         )}
@@ -1720,13 +2716,30 @@ export function DictionaryView({
                         )}
                       </div>
 
-                      {entry.aliases.length > 0 && (
+                      {(entry.aliases.length > 0 || customTags.length > 0) && (
                         <div className="of-dict-aliases">
-                          <span className="of-dict-aliases-label">Variants:</span>
-                          {entry.aliases.map((alias) => (
-                            <span key={alias} className="of-dict-alias-chip">
-                              <HighlightedText text={alias} query={searchQuery} />
-                            </span>
+                          {entry.aliases.length > 0 && (
+                            <>
+                              <span className="of-dict-aliases-label">Variants:</span>
+                              {entry.aliases.map((alias) => (
+                                <span key={alias} className="of-dict-alias-chip">
+                                  <HighlightedText text={alias} query={searchQuery} />
+                                </span>
+                              ))}
+                            </>
+                          )}
+                          {customTags.map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`of-dict-tag-chip ${tagFilter === tag ? 'is-active' : ''}`}
+                              title={`Filter by #${tag}`}
+                              onClick={() =>
+                                setTagFilter((prev) => (prev === tag ? null : tag))
+                              }
+                            >
+                              #<HighlightedText text={tag} query={searchQuery} />
+                            </button>
                           ))}
                         </div>
                       )}
@@ -1892,32 +2905,41 @@ export function DictionaryView({
                 </div>
               </div>
 
-              {/* Category + Aliases */}
-              <div className="of-dict-field-pair is-split-meta">
-                <div className="of-dict-field">
-                  <label htmlFor={`${baseId}-category`} className="of-dict-label">
-                    Category
-                  </label>
-                  <select
-                    id={`${baseId}-category`}
-                    className="of-dict-input"
-                    value={modalForm.category}
-                    onChange={(e) =>
-                      setModalForm((prev) =>
-                        prev
-                          ? { ...prev, category: e.target.value as DictionaryCategory }
-                          : prev,
-                      )
-                    }
-                  >
-                    {CATEGORY_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+              {/* Category Tag Picker */}
+              <div className="of-dict-field">
+                <span id={`${baseId}-category`} className="of-dict-label">
+                  Category tag
+                </span>
+                <div
+                  className="of-dict-modal-cats"
+                  role="radiogroup"
+                  aria-labelledby={`${baseId}-category`}
+                >
+                  {CATEGORY_OPTIONS.map((opt) => {
+                    const selected = modalForm.category === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`of-dict-modal-cat-pill of-dict-cat-${opt.value} ${selected ? 'is-selected' : ''}`}
+                        onClick={() =>
+                          setModalForm((prev) =>
+                            prev ? { ...prev, category: opt.value } : prev,
+                          )
+                        }
+                      >
+                        <span className={`of-dict-cat-dot is-${opt.value}`} aria-hidden="true" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
 
+              {/* Aliases + Custom Tags */}
+              <div className="of-dict-field-pair">
                 <div className="of-dict-field">
                   <label htmlFor={`${baseId}-aliases`} className="of-dict-label">
                     Phonetic variants / aliases (optional)
@@ -1934,6 +2956,60 @@ export function DictionaryView({
                       )
                     }
                   />
+                </div>
+
+                <div className="of-dict-field">
+                  <label htmlFor={`${baseId}-tags`} className="of-dict-label">
+                    Custom tags (optional)
+                  </label>
+                  <div className="of-dict-tag-editor">
+                    {modalForm.tags.map((tag) => (
+                      <span key={tag} className="of-dict-tag-chip is-removable">
+                        <span>#{tag}</span>
+                        <button
+                          type="button"
+                          className="of-dict-tag-remove"
+                          aria-label={`Remove tag ${tag}`}
+                          onClick={() =>
+                            setModalForm((prev) =>
+                              prev
+                                ? { ...prev, tags: prev.tags.filter((item) => item !== tag) }
+                                : prev,
+                            )
+                          }
+                        >
+                          <IconClose />
+                        </button>
+                      </span>
+                    ))}
+                    <input
+                      id={`${baseId}-tags`}
+                      type="text"
+                      className="of-dict-tag-input"
+                      placeholder="Add tag & press Enter…"
+                      value={modalForm.tagDraft}
+                      onChange={(e) =>
+                        setModalForm((prev) =>
+                          prev ? { ...prev, tagDraft: e.target.value } : prev,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ',') {
+                          e.preventDefault();
+                          handleAddDraftTag();
+                        } else if (
+                          e.key === 'Backspace' &&
+                          !modalForm.tagDraft &&
+                          modalForm.tags.length > 0
+                        ) {
+                          setModalForm((prev) =>
+                            prev ? { ...prev, tags: prev.tags.slice(0, -1) } : prev,
+                          );
+                        }
+                      }}
+                      onBlur={handleAddDraftTag}
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -1962,6 +3038,21 @@ export function DictionaryView({
                   />
                   <span>Enabled</span>
                 </label>
+
+                {modalForm.mode === 'add' && (
+                  <label className="of-dict-check-label">
+                    <input
+                      type="checkbox"
+                      checked={modalForm.addAnother}
+                      onChange={(e) =>
+                        setModalForm((prev) =>
+                          prev ? { ...prev, addAnother: e.target.checked } : prev,
+                        )
+                      }
+                    />
+                    <span>Add another</span>
+                  </label>
+                )}
               </div>
 
               <div className="of-dict-modal-actions">
@@ -2098,18 +3189,23 @@ export function DictionaryView({
                 </p>
                 {importPreview.validItems.length > 0 && (
                   <ul className="of-dict-import-list">
-                    {importPreview.validItems.slice(0, 50).map((item) => (
-                      <li key={item.phrase} className="of-dict-import-item">
-                        {item.replacement ? (
-                          <span>
-                            <s>{item.replacement}</s> → <strong>{item.phrase}</strong>
+                    {importPreview.validItems.slice(0, 50).map((item) => {
+                      const cat = item.input.category ?? 'general';
+                      return (
+                        <li key={item.input.phrase} className="of-dict-import-item">
+                          {item.input.replacement ? (
+                            <span>
+                              <s>{item.input.replacement}</s> → <strong>{item.input.phrase}</strong>
+                            </span>
+                          ) : (
+                            <strong>{item.input.phrase}</strong>
+                          )}
+                          <span className={`of-dict-badge of-dict-cat-${cat}`}>
+                            {CATEGORY_LABEL_MAP[cat]}
                           </span>
-                        ) : (
-                          <strong>{item.phrase}</strong>
-                        )}
-                        <span className="of-dict-badge of-dict-badge-cat">{item.category}</span>
-                      </li>
-                    ))}
+                        </li>
+                      );
+                    })}
                     {importPreview.validItems.length > 50 && (
                       <li className="of-dict-import-more">
                         …and {importPreview.validItems.length - 50} more
@@ -2247,7 +3343,6 @@ const DICTIONARY_STYLES = `
     --d-accent-soft: var(--hub-accent-soft, rgba(10, 132, 255, 0.18));
     --d-danger: var(--hub-danger, #ff453a);
     --d-danger-soft: var(--hub-danger-soft, rgba(255, 69, 58, 0.16));
-    --d-status-ready: var(--hub-status-ready, #30d158);
   }
 }
 
@@ -2324,6 +3419,12 @@ const DICTIONARY_STYLES = `
 
 .of-dict-btn:hover:not(:disabled) {
   background: var(--d-bg-hover);
+}
+
+.of-dict-btn.is-active {
+  background: var(--d-accent-soft);
+  border-color: rgba(0, 122, 255, 0.35);
+  color: var(--d-accent);
 }
 
 .of-dict-btn:disabled {
@@ -2416,6 +3517,81 @@ const DICTIONARY_STYLES = `
   opacity: 1;
 }
 
+/* Tester */
+.of-dict-tester {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--d-border);
+  background: var(--d-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.of-dict-tester-top {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.of-dict-tester-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--d-text-secondary);
+}
+
+.of-dict-tester-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.of-dict-tester-status {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.of-dict-tester-status.is-matched {
+  color: var(--d-success);
+}
+
+.of-dict-tester-status.is-paused {
+  color: #e8a800;
+}
+
+.of-dict-tester-status.is-none {
+  color: var(--d-text-secondary);
+}
+
+.of-dict-tester-output {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--d-border);
+  background: var(--d-bg-surface);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.of-dict-tester-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.of-dict-tester-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--d-border);
+  background: var(--d-bg-surface);
+  font-size: 11.5px;
+}
+
+/* Starter Banner */
 .of-dict-banner {
   position: relative;
   padding: 20px 22px;
@@ -2488,12 +3664,46 @@ const DICTIONARY_STYLES = `
   color: var(--d-text-tertiary);
 }
 
+/* Main Card */
 .of-dict-card {
   border-radius: 12px;
   border: 1px solid var(--d-border);
   background: var(--d-bg-surface);
   box-shadow: var(--d-shadow-sm);
-  overflow: hidden;
+  overflow: visible;
+}
+
+.of-dict-quick-add {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--d-border);
+  background: var(--d-bg-subtle);
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+  flex-wrap: wrap;
+}
+
+.of-dict-quick-inputs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.of-dict-quick-input {
+  height: 30px !important;
+  font-size: 12.5px !important;
+}
+
+.of-dict-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .of-dict-controls-top {
@@ -2548,7 +3758,8 @@ const DICTIONARY_STYLES = `
   gap: 8px;
   flex: 1;
   justify-content: flex-end;
-  min-width: 220px;
+  min-width: 240px;
+  flex-wrap: wrap;
 }
 
 .of-dict-search-wrap {
@@ -2557,7 +3768,7 @@ const DICTIONARY_STYLES = `
   align-items: center;
   flex: 1;
   max-width: 280px;
-  min-width: 160px;
+  min-width: 170px;
 }
 
 .of-dict-search-icon {
@@ -2614,6 +3825,12 @@ const DICTIONARY_STYLES = `
   cursor: pointer;
 }
 
+.of-dict-select-sm {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
 .of-dict-bulk-bar {
   display: flex;
   align-items: center;
@@ -2646,8 +3863,38 @@ const DICTIONARY_STYLES = `
   flex-wrap: wrap;
 }
 
+.of-dict-category-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.of-dict-match-summary {
+  font-size: 11.5px;
+  color: var(--d-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.of-dict-clear-filters-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--d-accent);
+  cursor: pointer;
+}
+
+.of-dict-clear-filters-btn:hover {
+  text-decoration: underline;
+}
+
 .of-dict-pill-btn {
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
   padding: 0 9px;
   border-radius: 999px;
   border: 1px solid transparent;
@@ -2668,6 +3915,30 @@ const DICTIONARY_STYLES = `
   background: var(--d-accent-soft);
   border-color: rgba(0, 122, 255, 0.25);
   color: var(--d-accent);
+}
+
+.of-dict-pill-count {
+  font-size: 10.5px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.of-dict-tags-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--d-border);
+  flex-wrap: wrap;
+}
+
+.of-dict-tags-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--d-text-tertiary);
 }
 
 .of-dict-select-all {
@@ -2697,6 +3968,8 @@ const DICTIONARY_STYLES = `
 
 .of-dict-row:last-child {
   border-bottom: none;
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
 }
 
 .of-dict-row:hover {
@@ -2727,7 +4000,7 @@ const DICTIONARY_STYLES = `
 .of-dict-row-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
 }
@@ -2774,19 +4047,122 @@ const DICTIONARY_STYLES = `
 .of-dict-badge {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   height: 20px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 550;
   background: var(--d-bg-pill);
   color: var(--d-text-secondary);
-  text-transform: capitalize;
 }
 
-.of-dict-badge-cat {
+.of-dict-badge-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-family: inherit;
+  transition: filter 120ms ease, border-color 120ms ease;
+}
+
+.of-dict-badge-btn:hover {
+  filter: brightness(0.95);
+  border-color: var(--d-border-strong);
+}
+
+.of-dict-cat-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.of-dict-cat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.of-dict-cat-dot.is-general { background: #64748b; }
+.of-dict-cat-dot.is-name { background: #8b5cf6; }
+.of-dict-cat-dot.is-technical { background: #007aff; }
+.of-dict-cat-dot.is-acronym { background: #f59e0b; }
+.of-dict-cat-dot.is-custom { background: #10b981; }
+
+.of-dict-cat-general {
+  background: rgba(100, 116, 139, 0.13);
+  color: #475569;
+}
+.of-dict-cat-name {
+  background: rgba(139, 92, 246, 0.13);
+  color: #6d28d9;
+}
+.of-dict-cat-technical {
+  background: rgba(0, 122, 255, 0.13);
+  color: #0066dc;
+}
+.of-dict-cat-acronym {
+  background: rgba(245, 158, 11, 0.15);
+  color: #b45309;
+}
+.of-dict-cat-custom {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .of-dict-cat-general { color: #cbd5e1; }
+  :root:not([data-theme="light"]) .of-dict-cat-name { color: #c4b5fd; }
+  :root:not([data-theme="light"]) .of-dict-cat-technical { color: #60a5fa; }
+  :root:not([data-theme="light"]) .of-dict-cat-acronym { color: #fcd34d; }
+  :root:not([data-theme="light"]) .of-dict-cat-custom { color: #6ee7b7; }
+}
+
+[data-theme="dark"] .of-dict-cat-general { color: #cbd5e1; }
+[data-theme="dark"] .of-dict-cat-name { color: #c4b5fd; }
+[data-theme="dark"] .of-dict-cat-technical { color: #60a5fa; }
+[data-theme="dark"] .of-dict-cat-acronym { color: #fcd34d; }
+[data-theme="dark"] .of-dict-cat-custom { color: #6ee7b7; }
+
+.of-dict-cat-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  min-width: 140px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--d-border-strong);
+  background: var(--d-bg-surface);
+  box-shadow: var(--d-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.of-dict-cat-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--d-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.of-dict-cat-popover-item:hover {
+  background: var(--d-bg-hover);
+}
+
+.of-dict-cat-popover-item.is-active {
   background: var(--d-accent-soft);
   color: var(--d-accent);
+  font-weight: 600;
 }
 
 .of-dict-badge.is-muted {
@@ -2812,6 +4188,110 @@ const DICTIONARY_STYLES = `
   border: 1px solid var(--d-border);
   background: var(--d-bg-subtle);
   color: var(--d-text-secondary);
+}
+
+.of-dict-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--d-border);
+  background: var(--d-bg-surface);
+  color: var(--d-text-secondary);
+  cursor: pointer;
+}
+
+.of-dict-tag-chip:hover,
+.of-dict-tag-chip.is-active {
+  border-color: var(--d-accent);
+  background: var(--d-accent-soft);
+  color: var(--d-accent);
+}
+
+.of-dict-tag-chip.is-removable {
+  cursor: default;
+  padding-right: 4px;
+}
+
+.of-dict-tag-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 1px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.of-dict-tag-remove:hover {
+  opacity: 1;
+}
+
+.of-dict-tag-editor {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 34px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--d-border-strong);
+  background: var(--d-bg-surface);
+}
+
+.of-dict-tag-editor:focus-within {
+  border-color: var(--d-accent);
+  box-shadow: var(--d-focus);
+}
+
+.of-dict-tag-input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--d-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  flex: 1;
+  min-width: 120px;
+  height: 24px;
+}
+
+.of-dict-modal-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.of-dict-modal-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--d-border);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.of-dict-modal-cat-pill:hover {
+  opacity: 0.95;
+}
+
+.of-dict-modal-cat-pill.is-selected {
+  opacity: 1;
+  border-color: currentColor;
+  box-shadow: 0 0 0 1px currentColor;
 }
 
 .of-dict-row-actions {
@@ -2919,6 +4399,15 @@ const DICTIONARY_STYLES = `
   max-width: 400px;
 }
 
+.of-dict-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 4px;
+}
+
 /* Modal */
 .of-dict-modal-backdrop {
   position: fixed;
@@ -2998,10 +4487,6 @@ const DICTIONARY_STYLES = `
 
 .of-dict-field-pair.is-split {
   grid-template-columns: 1fr auto 1fr;
-}
-
-.of-dict-field-pair.is-split-meta {
-  grid-template-columns: 150px 1fr;
 }
 
 .of-dict-pair-arrow {
@@ -3150,8 +4635,7 @@ const DICTIONARY_STYLES = `
 }
 
 @media (max-width: 640px) {
-  .of-dict-field-pair.is-split,
-  .of-dict-field-pair.is-split-meta {
+  .of-dict-field-pair.is-split {
     grid-template-columns: 1fr;
   }
 

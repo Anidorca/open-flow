@@ -21,6 +21,7 @@ import {
   type AppError,
   type AppState,
   type AudioLevelUpdate,
+  type CallRecording,
   type DictationMode,
   type DictationStatus,
   IPC_CHANNELS,
@@ -1060,6 +1061,10 @@ export class WindowManager {
     timestamp = Date.now(),
   ): void {
     this.broadcast(IPC_CHANNELS.EVENT_RECORDING_STOP, { reason, timestamp });
+  }
+
+  public sendCallUpdated(call: CallRecording): void {
+    this.broadcast(IPC_CHANNELS.EVENT_CALL_UPDATED, call);
   }
 
   public sendToHub<C extends IpcEventChannel>(

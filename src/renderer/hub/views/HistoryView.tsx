@@ -124,6 +124,7 @@ export interface HistoryViewProps {
 type Unsubscribe = () => void;
 
 interface HistoryPreloadBridge {
+  isWebShim?: boolean;
   invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
   on?: (channel: string, listener: (payload: unknown) => void) => Unsubscribe | void;
   transcripts?: {
@@ -145,6 +146,9 @@ interface HistoryPreloadBridge {
   clipboard?: {
     writeText?: (text: string) => Promise<void>;
   };
+  events?: {
+    onTranscriptCreated?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+  };
   dictation?: {
     onTranscript?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   };
@@ -165,6 +169,7 @@ interface HistoryBridgeWindow {
    Constants & Pure Helpers
    ========================================================================== */
 
+const STORAGE_KEY = 'open-flow:history:v1';
 const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
 const MAX_DP_TOKEN_PRODUCT = 1_200_000;
 const ALLOWED_AUDIO_SCHEMES = ['blob:', 'http:', 'https:', 'file:'] as const;
@@ -181,6 +186,64 @@ function getBridge(): HistoryPreloadBridge | undefined {
   }
   const win = window as unknown as HistoryBridgeWindow;
   return win.openflow ?? win.openFlow ?? win.electronAPI ?? win.api ?? win.electron;
+}
+
+function hasBridgeHistoryIpc(bridge: HistoryPreloadBridge | undefined): boolean {
+  return Boolean(
+    bridge?.history?.list ||
+      bridge?.invoke ||
+      bridge?.transcripts?.list ||
+      bridge?.ipcRenderer?.invoke,
+  );
+}
+
+function isElectronEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = getBridge();
+  if (bridge !== undefined) {
+    return bridge.isWebShim !== true;
+  }
+  if (window.location?.protocol === 'file:') return true;
+  return typeof navigator !== 'undefined' && /electron/i.test(navigator.userAgent);
+}
+
+function isBrowserOnlyWebRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isElectronEnvironment()) return false;
+  const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+  if (isJsdom) return false;
+  return /^https?:$/i.test(window.location?.protocol ?? '');
+}
+
+function readLocalHistory(): HistoryRecord[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return normalizeHistoryList(parsed);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalHistory(items: HistoryRecord[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // If quota is exceeded (e.g. large inline data:audio/ URLs in Web Staging),
+    // retry keeping text history intact without inline audio blobs.
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const compact = items.map((item) =>
+        item.audioUrl?.startsWith('data:') ? { ...item, audioUrl: null } : item,
+      );
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota or private mode errors.
+    }
+  }
 }
 
 function readString(value: unknown): string | null {
@@ -601,6 +664,15 @@ async function writeToClipboard(
     }
   }
 
+  if (variant === 'formatted' && bridge?.transcripts?.copy) {
+    try {
+      const ok = await bridge.transcripts.copy(itemId);
+      if (ok === true) return true;
+    } catch {
+      // Fall through to direct clipboard methods.
+    }
+  }
+
   if (bridge?.clipboard?.writeText) {
     try {
       await bridge.clipboard.writeText(text);
@@ -619,16 +691,19 @@ async function writeToClipboard(
     }
   }
 
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && document.body) {
     const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
     textarea.style.opacity = '0';
     textarea.style.pointerEvents = 'none';
     document.body.appendChild(textarea);
     textarea.select();
     try {
+      textarea.setSelectionRange(0, text.length);
       const copied = document.execCommand('copy');
       return copied;
     } catch {
@@ -663,7 +738,7 @@ function downloadExportFile(format: 'txt' | 'json', items: HistoryRecord[]): voi
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /* ==========================================================================
@@ -825,8 +900,15 @@ export function HistoryView({
   onExport,
   className,
 }: HistoryViewProps): React.ReactElement {
-  const [internalItems, setInternalItems] = useState<HistoryRecord[]>([]);
-  const [internalLoading, setInternalLoading] = useState<boolean>(controlledItems === undefined);
+  const [internalItems, setInternalItems] = useState<HistoryRecord[]>(() => {
+    if (controlledItems !== undefined) return [];
+    const bridge = getBridge();
+    return hasBridgeHistoryIpc(bridge) ? [] : readLocalHistory();
+  });
+  const [internalLoading, setInternalLoading] = useState<boolean>(() => {
+    if (controlledItems !== undefined) return false;
+    return hasBridgeHistoryIpc(getBridge());
+  });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState<string>('');
 
@@ -849,6 +931,7 @@ export function HistoryView({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const loadSeqRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const [loadedAudioUrls, setLoadedAudioUrls] = useState<Record<string, string | null>>({});
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
@@ -876,36 +959,58 @@ export function HistoryView({
       return;
     }
 
+    const seq = ++loadSeqRef.current;
     const bridge = getBridge();
-    if (!bridge) {
-      setInternalLoading(false);
-      return;
-    }
+    const hasIpc = hasBridgeHistoryIpc(bridge);
 
     setInternalLoading(true);
     setErrorMessage(null);
 
     try {
+      if (onRefresh) {
+        const refreshed = await onRefresh();
+        if (Array.isArray(refreshed)) {
+          const next = normalizeHistoryList(refreshed);
+          if (isMountedRef.current && loadSeqRef.current === seq) {
+            setInternalItems(next);
+            if (!hasIpc) {
+              writeLocalHistory(next);
+            }
+          }
+          return;
+        }
+      }
+
+      if (!hasIpc) {
+        const localItems = readLocalHistory();
+        if (isMountedRef.current && loadSeqRef.current === seq) {
+          setInternalItems(localItems);
+        }
+        return;
+      }
+
       let raw: unknown = [];
-      if (bridge.history?.list) {
+      if (bridge?.history?.list) {
         raw = await bridge.history.list({ limit: 500, offset: 0 });
-      } else if (bridge.invoke) {
+      } else if (bridge?.invoke) {
         raw = await bridge.invoke('transcripts:list', { limit: 500, offset: 0 });
-      } else if (bridge.ipcRenderer?.invoke) {
+      } else if (bridge?.transcripts?.list) {
+        raw = await bridge.transcripts.list({ limit: 500, offset: 0 });
+      } else if (bridge?.ipcRenderer?.invoke) {
         raw = await bridge.ipcRenderer.invoke('transcripts:list', { limit: 500, offset: 0 });
       }
       const nextRaw = normalizeHistoryList(raw);
-      if (isMountedRef.current) {
+      if (isMountedRef.current && loadSeqRef.current === seq) {
         setInternalItems(nextRaw);
       }
     } catch (err) {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && loadSeqRef.current === seq) {
         setErrorMessage(
           err instanceof Error ? err.message : 'Unable to load transcription history.',
         );
       }
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && loadSeqRef.current === seq) {
         setInternalLoading(false);
       }
     }
@@ -917,6 +1022,7 @@ export function HistoryView({
     void loadHistory();
 
     const bridge = getBridge();
+    const hasIpc = hasBridgeHistoryIpc(bridge);
     const unsubs: Unsubscribe[] = [];
 
     const handleNewTranscript = (payload: unknown) => {
@@ -925,15 +1031,51 @@ export function HistoryView({
       if (isRecord(payload) && payload.isFinal === false) return;
       setInternalItems((prev) => {
         const filtered = prev.filter((item) => item.id !== normalized.id);
-        return [normalized, ...filtered];
+        const next = [normalized, ...filtered];
+        if (!hasIpc) {
+          writeLocalHistory(next);
+        }
+        return next;
       });
     };
 
     const unsub1 = bridge?.on?.('event:transcript-created', handleNewTranscript);
     if (typeof unsub1 === 'function') unsubs.push(unsub1);
 
-    const unsub2 = bridge?.dictation?.onTranscript?.(handleNewTranscript);
+    const unsub2 = bridge?.events?.onTranscriptCreated?.(handleNewTranscript);
     if (typeof unsub2 === 'function') unsubs.push(unsub2);
+
+    const unsub3 = bridge?.dictation?.onTranscript?.(handleNewTranscript);
+    if (typeof unsub3 === 'function') unsubs.push(unsub3);
+
+    if (typeof window !== 'undefined') {
+      const handleCustomTranscript = (event: Event) => {
+        const customEvent = event as CustomEvent<unknown>;
+        handleNewTranscript(customEvent.detail);
+      };
+      window.addEventListener('openflow:transcript-created', handleCustomTranscript);
+      unsubs.push(() =>
+        window.removeEventListener('openflow:transcript-created', handleCustomTranscript),
+      );
+
+      if (!hasIpc) {
+        const handleStorage = (event: StorageEvent) => {
+          if (event.key === STORAGE_KEY) {
+            setInternalItems(readLocalHistory());
+          }
+        };
+        window.addEventListener('storage', handleStorage);
+        unsubs.push(() => window.removeEventListener('storage', handleStorage));
+      } else if (bridge?.isWebShim) {
+        const handleStorage = (event: StorageEvent) => {
+          if (event.key === 'open-flow:transcripts:v1') {
+            void loadHistory();
+          }
+        };
+        window.addEventListener('storage', handleStorage);
+        unsubs.push(() => window.removeEventListener('storage', handleStorage));
+      }
+    }
 
     return () => {
       unsubs.forEach((fn) => fn());
@@ -951,7 +1093,13 @@ export function HistoryView({
     const bridge = getBridge();
     const canRemoteSearch =
       Boolean(onSearch) ||
-      (!isControlled && Boolean(bridge?.history?.search || bridge?.invoke));
+      (!isControlled &&
+        Boolean(
+          bridge?.history?.search ||
+            bridge?.invoke ||
+            bridge?.transcripts?.list ||
+            bridge?.ipcRenderer?.invoke,
+        ));
 
     if (!canRemoteSearch) {
       setRemoteSearchResults(null);
@@ -968,6 +1116,10 @@ export function HistoryView({
           raw = await bridge.history.search(trimmed);
         } else if (bridge?.invoke) {
           raw = await bridge.invoke('transcripts:list', { search: trimmed });
+        } else if (bridge?.transcripts?.list) {
+          raw = await bridge.transcripts.list({ search: trimmed });
+        } else if (bridge?.ipcRenderer?.invoke) {
+          raw = await bridge.ipcRenderer.invoke('transcripts:list', { search: trimmed });
         }
         if (!cancelled && raw !== undefined) {
           setRemoteSearchResults(normalizeHistoryList(raw));
@@ -1033,6 +1185,9 @@ export function HistoryView({
 
   // Keep selection valid as list or filters change
   useEffect(() => {
+    if (isLoading && baseItems.length === 0) {
+      return;
+    }
     if (filteredItems.length === 0) {
       setSelectedId(null);
       return;
@@ -1040,7 +1195,7 @@ export function HistoryView({
     if (!selectedId || !filteredItems.some((item) => item.id === selectedId)) {
       setSelectedId(filteredItems[0].id);
     }
-  }, [filteredItems, selectedId]);
+  }, [baseItems.length, filteredItems, isLoading, selectedId]);
 
   const selectedItem = useMemo<HistoryRecord | null>(
     () => filteredItems.find((item) => item.id === selectedId) ?? null,
@@ -1201,9 +1356,15 @@ export function HistoryView({
     return computeCleanupDiff(selectedItem.rawText, selectedItem.formattedText);
   }, [selectedItem]);
 
-  const selectedAudioUrl = selectedItem
+  const rawResolvedAudioUrl = selectedItem
     ? selectedItem.audioUrl ?? loadedAudioUrls[selectedItem.id] ?? null
     : null;
+  const isDesktopOnlyFileAudio = Boolean(
+    rawResolvedAudioUrl &&
+      rawResolvedAudioUrl.toLowerCase().startsWith('file:') &&
+      isBrowserOnlyWebRuntime(),
+  );
+  const selectedAudioUrl = isDesktopOnlyFileAudio ? null : rawResolvedAudioUrl;
 
   const selectedWaveform = useMemo(() => {
     if (!selectedItem) return [];
@@ -1259,18 +1420,23 @@ export function HistoryView({
       setErrorMessage(null);
 
       try {
+        const bridge = getBridge();
+        const hasIpc = hasBridgeHistoryIpc(bridge);
+
         if (onDelete) {
           const result = await onDelete(id);
           if (result === false) {
             throw new Error('Delete was rejected.');
           }
         } else {
-          const bridge = getBridge();
           if (bridge?.history?.delete) {
             const ok = await bridge.history.delete(id);
             if (!ok) throw new Error('Transcript could not be deleted.');
           } else if (bridge?.invoke) {
             const ok = await bridge.invoke('transcripts:delete', id);
+            if (ok === false) throw new Error('Transcript could not be deleted.');
+          } else if (bridge?.transcripts?.delete) {
+            const ok = await bridge.transcripts.delete(id);
             if (ok === false) throw new Error('Transcript could not be deleted.');
           } else if (bridge?.ipcRenderer?.invoke) {
             await bridge.ipcRenderer.invoke('transcripts:delete', id);
@@ -1278,8 +1444,15 @@ export function HistoryView({
         }
 
         if (!isMountedRef.current) return;
+        loadSeqRef.current += 1;
         if (!isControlled) {
-          setInternalItems((prev) => prev.filter((item) => item.id !== id));
+          setInternalItems((prev) => {
+            const next = prev.filter((item) => item.id !== id);
+            if (!onDelete && !hasIpc) {
+              writeLocalHistory(next);
+            }
+            return next;
+          });
         }
         setRemoteSearchResults((prev) => (prev ? prev.filter((item) => item.id !== id) : null));
         setConfirmDeleteId(null);
@@ -1302,22 +1475,30 @@ export function HistoryView({
     setErrorMessage(null);
 
     try {
+      const bridge = getBridge();
+      const hasIpc = hasBridgeHistoryIpc(bridge);
+
       if (onClearAll) {
         await onClearAll();
       } else {
-        const bridge = getBridge();
         if (bridge?.history?.clear) {
           await bridge.history.clear();
         } else if (bridge?.invoke) {
           await bridge.invoke('transcripts:clear');
+        } else if (bridge?.transcripts?.clear) {
+          await bridge.transcripts.clear();
         } else if (bridge?.ipcRenderer?.invoke) {
           await bridge.ipcRenderer.invoke('transcripts:clear');
         }
       }
 
       if (!isMountedRef.current) return;
+      loadSeqRef.current += 1;
       if (!isControlled) {
         setInternalItems([]);
+        if (!onClearAll && !hasIpc) {
+          writeLocalHistory([]);
+        }
       }
       setRemoteSearchResults(null);
       setSelectedId(null);
@@ -1347,9 +1528,11 @@ export function HistoryView({
 
       const hasActiveFilters = Boolean(searchQuery.trim()) || filterKind !== 'all' || appFilter !== 'all';
       const bridge = getBridge();
-      if (!hasActiveFilters && bridge?.invoke) {
+      if (!hasActiveFilters && (bridge?.invoke || bridge?.transcripts?.export)) {
         try {
-          const exported = await bridge.invoke('transcripts:export', format);
+          const exported = bridge.invoke
+            ? await bridge.invoke('transcripts:export', format)
+            : await bridge.transcripts!.export!(format);
           if (typeof exported === 'string' && exported.length > 0 && typeof document !== 'undefined') {
             const blob = new Blob([exported], {
               type:
@@ -1364,7 +1547,7 @@ export function HistoryView({
             document.body.appendChild(anchor);
             anchor.click();
             document.body.removeChild(anchor);
-            URL.revokeObjectURL(url);
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
             if (isMountedRef.current) {
               setStatusAnnouncement(`Exported history as ${format.toUpperCase()}`);
             }
@@ -1701,10 +1884,16 @@ export function HistoryView({
             <p className="hub-empty-desc">
               {searchQuery.trim() || filterKind !== 'all' || appFilter !== 'all' ? (
                 'Try clearing your search query or switching back to All.'
-              ) : (
+              ) : isElectronEnvironment() ? (
                 <>
                   Press and hold <kbd className="hub-kbd">{hotkeyLabel}</kbd> anywhere on macOS to
                   record speech. Audio transcripts and cleanup diffs will appear here.
+                </>
+              ) : (
+                <>
+                  Use Quick Test on Home or press and hold <kbd className="hub-kbd">{hotkeyLabel}</kbd>{' '}
+                  in the desktop app to record speech. Audio transcripts and cleanup diffs will
+                  appear here.
                 </>
               )}
             </p>
@@ -2095,6 +2284,10 @@ export function HistoryView({
                   <p className="of-audio-note">Loading audio recording…</p>
                 ) : audioError ? (
                   <p className="of-audio-note is-error">{audioError}</p>
+                ) : isDesktopOnlyFileAudio && !onPlayAudio ? (
+                  <p className="of-audio-note">
+                    Local desktop audio recording — playable in the Open Flow desktop app.
+                  </p>
                 ) : !selectedAudioUrl && !onPlayAudio ? (
                   <p className="of-audio-note">
                     Text-only history entry — raw audio recording was not retained on disk.

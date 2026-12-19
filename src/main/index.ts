@@ -1,4 +1,11 @@
 import { app, clipboard, ipcMain } from 'electron';
+import {
+  CallsManager,
+  createCallsManager,
+  toCallRecording,
+  toCallTranscript,
+  type CallExportFormat as CallsManagerExportFormat,
+} from './calls';
 import { HotkeyManager } from './hotkey';
 import { getActiveAppContext, injectText } from './injector';
 import {
@@ -14,28 +21,45 @@ import {
   type HistoryEntry,
   type LocalStore,
   type SnippetEntry as StoreSnippetEntry,
+  type StyleProfile as StoreStyleProfile,
   type TonePreset,
+  type TransformPreset as StoreTransformPreset,
 } from './store';
 import {
   Transcriber,
   type DictionaryEntry as TranscriberDictionaryEntry,
+  type ExternalStyleProfileLike,
   type ProviderPreference,
   type SnippetEntry as TranscriberSnippetEntry,
 } from './transcriber';
+import {
+  PromptTransformer,
+  createTransformerFromSettings,
+} from './transformer';
+import { type TransformPreset as TransformerPresetKey } from '../shared/transformer';
 import { createWindowManager, type WindowManager } from './windows';
 import {
   IPC_CHANNELS,
+  STYLE_CATEGORIES,
   type ActiveAppContext,
   type AppError,
   type AppState,
   type AudioChunk,
   type AudioDevice,
+  type CallExportFormat,
+  type CallListFilter,
+  type CallRecording,
+  type CallTranscript,
   type CreateDictionaryEntryInput,
+  type CreateKeywordRuleInput,
   type CreateSnippetEntryInput,
+  type CreateTransformPresetInput,
   type DictationMode,
   type DictationStartOptions,
   type DictionaryEntry,
+  type KeywordRule,
   type LlmProvider,
+  type OverlayPosition,
   type PartialSettings,
   type PermissionKind,
   type PermissionsState,
@@ -43,15 +67,32 @@ import {
   type ProviderTestResult,
   type Settings,
   type SnippetEntry,
+  type StartCallRecordingOptions,
   type SttProvider,
+  type StyleCategory,
+  type StyleProfile,
+  type T3NotePayload,
   type TranscriptExportFormat,
   type TranscriptItem,
   type TranscriptListFilter,
   type TranscriptStats,
+  type TransformActionKind,
+  type TransformExecutionInput,
+  type TransformExecutionResult,
+  type TransformPreset,
+  type UpdateCallRecordingInput,
   type UpdateDictionaryEntryInput,
+  type UpdateKeywordRuleInput,
   type UpdateSnippetEntryInput,
+  type UpdateStyleProfileInput,
+  type UpdateTranscriptInput,
+  type UpdateTransformPresetInput,
   type WritingStyle,
 } from '../shared/types';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function mapStoreSttToShared(provider: AppSettings['transcriptionProvider']): SttProvider {
   if (provider === 'local-whisper') {
@@ -68,9 +109,6 @@ function mapSharedSttToStore(provider: SttProvider): AppSettings['transcriptionP
 }
 
 function mapSharedLlmToStore(provider: LlmProvider): AppSettings['postProcessingProvider'] {
-  if (provider === 'groq') {
-    return 'custom';
-  }
   return provider;
 }
 
@@ -79,20 +117,51 @@ function mapToneToWritingStyle(tone: TonePreset): WritingStyle {
 }
 
 function mapWritingStyleToTone(style: WritingStyle): TonePreset {
-  if (style === 'casual' || style === 'formal' || style === 'concise' || style === 'natural') {
+  if (
+    style === 'casual' ||
+    style === 'formal' ||
+    style === 'concise' ||
+    style === 'natural' ||
+    style === 'technical' ||
+    style === 'email' ||
+    style === 'code'
+  ) {
     return style;
   }
   return 'natural';
 }
 
-function mapStoreSettingsToShared(raw: AppSettings): Settings {
+const VALID_STYLE_CATEGORY_SET = new Set<string>(STYLE_CATEGORIES);
+
+function asStyleCategory(value: unknown, fallback: StyleCategory = 'personal'): StyleCategory {
+  return typeof value === 'string' && VALID_STYLE_CATEGORY_SET.has(value)
+    ? (value as StyleCategory)
+    : fallback;
+}
+
+export function mapStoreSettingsToShared(raw: AppSettings): Settings {
   const apiKeys = raw.apiKeys ?? {};
-  return {
+  const ext = isRecord(raw.extensions) ? raw.extensions : {};
+  const extGeneral = isRecord(ext.general) ? ext.general : {};
+  const extHotkeys = isRecord(ext.hotkeys) ? ext.hotkeys : {};
+  const extAudio = isRecord(ext.audio) ? ext.audio : {};
+  const extTranscription = isRecord(ext.transcription) ? ext.transcription : {};
+  const extFormatting = isRecord(ext.formatting) ? ext.formatting : {};
+  const extPrivacy = isRecord(ext.privacy) ? ext.privacy : {};
+
+  const overlayPos = extGeneral.overlayPosition;
+  const sampleRate = extAudio.sampleRate;
+
+  const settings: Settings = {
     general: {
       launchAtLogin: raw.launchAtLogin,
       showDockIcon: raw.showDockIcon,
-      showInMenuBar: true,
-      overlayPosition: 'bottom',
+      showInMenuBar:
+        typeof extGeneral.showInMenuBar === 'boolean' ? extGeneral.showInMenuBar : true,
+      overlayPosition:
+        overlayPos === 'top' || overlayPos === 'bottom' || overlayPos === 'cursor'
+          ? (overlayPos as OverlayPosition)
+          : 'bottom',
       overlayAlwaysVisible: raw.showFloatingWidget,
       soundEffects: raw.soundEffectsEnabled,
       theme: raw.theme,
@@ -100,17 +169,37 @@ function mapStoreSettingsToShared(raw: AppSettings): Settings {
     hotkeys: {
       pushToTalk: raw.pushToTalkHotkey,
       toggleDictation: raw.handsFreeHotkey,
-      commandMode: '',
-      cancelKey: 'Escape',
+      commandMode: typeof extHotkeys.commandMode === 'string' ? extHotkeys.commandMode : '',
+      cancelKey: typeof extHotkeys.cancelKey === 'string' ? extHotkeys.cancelKey : 'Escape',
+      ...(typeof extHotkeys.callRecording === 'string'
+        ? { callRecording: extHotkeys.callRecording }
+        : {}),
+      ...(typeof extHotkeys.transformSelection === 'string'
+        ? { transformSelection: extHotkeys.transformSelection }
+        : {}),
+      ...(typeof extHotkeys.quickT3Note === 'string'
+        ? { quickT3Note: extHotkeys.quickT3Note }
+        : {}),
     },
     audio: {
       inputDeviceId: raw.microphoneId ?? '',
-      sampleRate: 16000,
-      noiseSuppression: true,
-      echoCancellation: true,
-      autoGainControl: true,
-      silenceTimeoutMs: 1500,
-      minSpeechDurationMs: 250,
+      sampleRate:
+        sampleRate === 16000 || sampleRate === 44100 || sampleRate === 48000 ? sampleRate : 16000,
+      noiseSuppression:
+        typeof extAudio.noiseSuppression === 'boolean' ? extAudio.noiseSuppression : true,
+      echoCancellation:
+        typeof extAudio.echoCancellation === 'boolean' ? extAudio.echoCancellation : true,
+      autoGainControl:
+        typeof extAudio.autoGainControl === 'boolean' ? extAudio.autoGainControl : true,
+      silenceTimeoutMs:
+        typeof extAudio.silenceTimeoutMs === 'number' && Number.isFinite(extAudio.silenceTimeoutMs)
+          ? Math.max(0, extAudio.silenceTimeoutMs)
+          : 1500,
+      minSpeechDurationMs:
+        typeof extAudio.minSpeechDurationMs === 'number' &&
+        Number.isFinite(extAudio.minSpeechDurationMs)
+          ? Math.max(0, extAudio.minSpeechDurationMs)
+          : 250,
       muteSystemAudioWhileRecording: raw.autoMuteMedia,
     },
     transcription: {
@@ -120,7 +209,10 @@ function mapStoreSettingsToShared(raw: AppSettings): Settings {
       openaiApiKey: apiKeys.openai ?? '',
       groqApiKey: apiKeys.groq ?? '',
       deepgramApiKey: apiKeys.deepgram ?? '',
-      localWhisperModelPath: '',
+      localWhisperModelPath:
+        typeof extTranscription.localWhisperModelPath === 'string'
+          ? extTranscription.localWhisperModelPath
+          : '',
       customEndpointUrl: raw.customEndpointUrl,
     },
     formatting: {
@@ -128,28 +220,82 @@ function mapStoreSettingsToShared(raw: AppSettings): Settings {
       llmProvider: raw.postProcessingProvider,
       llmModel: raw.postProcessingModel,
       anthropicApiKey: apiKeys.anthropic ?? '',
-      ollamaBaseUrl: 'http://127.0.0.1:11434',
-      customLlmEndpointUrl: raw.customEndpointUrl,
+      ollamaBaseUrl:
+        typeof extFormatting.ollamaBaseUrl === 'string' && extFormatting.ollamaBaseUrl
+          ? extFormatting.ollamaBaseUrl
+          : 'http://127.0.0.1:11434',
+      customLlmEndpointUrl:
+        typeof extFormatting.customLlmEndpointUrl === 'string'
+          ? extFormatting.customLlmEndpointUrl
+          : raw.customEndpointUrl,
       defaultStyle: mapToneToWritingStyle(raw.tone),
+      ...(typeof extFormatting.activeStyleCategory === 'string'
+        ? { activeStyleCategory: asStyleCategory(extFormatting.activeStyleCategory) }
+        : {}),
+      ...(typeof extFormatting.autoSwitchStyleByApp === 'boolean'
+        ? { autoSwitchStyleByApp: extFormatting.autoSwitchStyleByApp }
+        : {}),
       removeFillerWords: raw.removeFillerWords,
       autoPunctuation: raw.autoPunctuation,
       autoCapitalization: raw.autoCapitalization,
-      smartFormatting: raw.postProcessingEnabled,
-      appStyleOverrides: {},
+      smartFormatting:
+        typeof extFormatting.smartFormatting === 'boolean'
+          ? extFormatting.smartFormatting
+          : raw.postProcessingEnabled,
+      appStyleOverrides: isRecord(extFormatting.appStyleOverrides)
+        ? (extFormatting.appStyleOverrides as Record<string, WritingStyle>)
+        : {},
       customPrompt: raw.customPrompt,
     },
     privacy: {
       saveHistory: raw.saveHistory,
       historyRetentionDays: raw.historyRetentionDays,
-      sendAnalytics: false,
+      maxHistoryEntries: raw.maxHistoryEntries,
+      ...(typeof extPrivacy.storeAudioRecordings === 'boolean'
+        ? { storeAudioRecordings: extPrivacy.storeAudioRecordings }
+        : {}),
+      ...(typeof extPrivacy.callRetentionDays === 'number'
+        ? { callRetentionDays: extPrivacy.callRetentionDays }
+        : {}),
+      sendAnalytics:
+        typeof extPrivacy.sendAnalytics === 'boolean' ? extPrivacy.sendAnalytics : false,
     },
   };
+
+  if (isRecord(ext.calls)) {
+    settings.calls = ext.calls as unknown as Settings['calls'];
+  }
+  if (isRecord(ext.styles)) {
+    settings.styles = ext.styles as unknown as Settings['styles'];
+  }
+  if (isRecord(ext.transforms)) {
+    settings.transforms = ext.transforms as unknown as Settings['transforms'];
+  }
+  if (isRecord(ext.t3)) {
+    settings.t3 = ext.t3 as unknown as Settings['t3'];
+  }
+
+  return settings;
 }
 
-function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): Partial<AppSettings> {
+export function buildStoreSettingsPatch(
+  current: AppSettings,
+  rawPatch: PartialSettings | Record<string, unknown>,
+): Partial<AppSettings> {
+  const patch = rawPatch as PartialSettings & Record<string, unknown>;
   const next: Partial<AppSettings> = {};
   const nextApiKeys: Record<string, string> = { ...(current.apiKeys ?? {}) };
   let keysModified = false;
+
+  const currentExt = isRecord(current.extensions) ? current.extensions : {};
+  const nextExt: Record<string, unknown> = { ...currentExt };
+  let extModified = false;
+
+  const mergeExtSection = (section: string, values: Record<string, unknown>): void => {
+    const prev = isRecord(nextExt[section]) ? (nextExt[section] as Record<string, unknown>) : {};
+    nextExt[section] = { ...prev, ...values };
+    extModified = true;
+  };
 
   if (patch.general) {
     if (patch.general.launchAtLogin !== undefined) next.launchAtLogin = patch.general.launchAtLogin;
@@ -161,6 +307,14 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
       next.soundEffectsEnabled = patch.general.soundEffects;
     }
     if (patch.general.theme !== undefined) next.theme = patch.general.theme;
+    const extGen: Record<string, unknown> = {};
+    if (patch.general.showInMenuBar !== undefined) {
+      extGen.showInMenuBar = patch.general.showInMenuBar;
+    }
+    if (patch.general.overlayPosition !== undefined) {
+      extGen.overlayPosition = patch.general.overlayPosition;
+    }
+    if (Object.keys(extGen).length > 0) mergeExtSection('general', extGen);
   }
 
   if (patch.hotkeys) {
@@ -168,6 +322,17 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
     if (patch.hotkeys.toggleDictation !== undefined) {
       next.handsFreeHotkey = patch.hotkeys.toggleDictation;
     }
+    const extHk: Record<string, unknown> = {};
+    if (patch.hotkeys.commandMode !== undefined) extHk.commandMode = patch.hotkeys.commandMode;
+    if (patch.hotkeys.cancelKey !== undefined) extHk.cancelKey = patch.hotkeys.cancelKey;
+    if (patch.hotkeys.callRecording !== undefined) {
+      extHk.callRecording = patch.hotkeys.callRecording;
+    }
+    if (patch.hotkeys.transformSelection !== undefined) {
+      extHk.transformSelection = patch.hotkeys.transformSelection;
+    }
+    if (patch.hotkeys.quickT3Note !== undefined) extHk.quickT3Note = patch.hotkeys.quickT3Note;
+    if (Object.keys(extHk).length > 0) mergeExtSection('hotkeys', extHk);
   }
 
   if (patch.audio) {
@@ -177,6 +342,24 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
     if (patch.audio.muteSystemAudioWhileRecording !== undefined) {
       next.autoMuteMedia = patch.audio.muteSystemAudioWhileRecording;
     }
+    const extAud: Record<string, unknown> = {};
+    if (patch.audio.sampleRate !== undefined) extAud.sampleRate = patch.audio.sampleRate;
+    if (patch.audio.noiseSuppression !== undefined) {
+      extAud.noiseSuppression = patch.audio.noiseSuppression;
+    }
+    if (patch.audio.echoCancellation !== undefined) {
+      extAud.echoCancellation = patch.audio.echoCancellation;
+    }
+    if (patch.audio.autoGainControl !== undefined) {
+      extAud.autoGainControl = patch.audio.autoGainControl;
+    }
+    if (patch.audio.silenceTimeoutMs !== undefined) {
+      extAud.silenceTimeoutMs = patch.audio.silenceTimeoutMs;
+    }
+    if (patch.audio.minSpeechDurationMs !== undefined) {
+      extAud.minSpeechDurationMs = patch.audio.minSpeechDurationMs;
+    }
+    if (Object.keys(extAud).length > 0) mergeExtSection('audio', extAud);
   }
 
   if (patch.transcription) {
@@ -191,6 +374,11 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
     }
     if (patch.transcription.customEndpointUrl !== undefined) {
       next.customEndpointUrl = patch.transcription.customEndpointUrl;
+    }
+    if (patch.transcription.localWhisperModelPath !== undefined) {
+      mergeExtSection('transcription', {
+        localWhisperModelPath: patch.transcription.localWhisperModelPath,
+      });
     }
     if (patch.transcription.openaiApiKey !== undefined) {
       nextApiKeys.openai = patch.transcription.openaiApiKey;
@@ -235,6 +423,26 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
       nextApiKeys.anthropic = patch.formatting.anthropicApiKey;
       keysModified = true;
     }
+    const extFmt: Record<string, unknown> = {};
+    if (patch.formatting.ollamaBaseUrl !== undefined) {
+      extFmt.ollamaBaseUrl = patch.formatting.ollamaBaseUrl;
+    }
+    if (patch.formatting.customLlmEndpointUrl !== undefined) {
+      extFmt.customLlmEndpointUrl = patch.formatting.customLlmEndpointUrl;
+    }
+    if (patch.formatting.smartFormatting !== undefined) {
+      extFmt.smartFormatting = patch.formatting.smartFormatting;
+    }
+    if (patch.formatting.activeStyleCategory !== undefined) {
+      extFmt.activeStyleCategory = patch.formatting.activeStyleCategory;
+    }
+    if (patch.formatting.autoSwitchStyleByApp !== undefined) {
+      extFmt.autoSwitchStyleByApp = patch.formatting.autoSwitchStyleByApp;
+    }
+    if (patch.formatting.appStyleOverrides !== undefined) {
+      extFmt.appStyleOverrides = patch.formatting.appStyleOverrides;
+    }
+    if (Object.keys(extFmt).length > 0) mergeExtSection('formatting', extFmt);
   }
 
   if (patch.privacy) {
@@ -242,10 +450,51 @@ function buildStoreSettingsPatch(current: AppSettings, patch: PartialSettings): 
     if (patch.privacy.historyRetentionDays !== undefined) {
       next.historyRetentionDays = patch.privacy.historyRetentionDays;
     }
+    if (patch.privacy.maxHistoryEntries !== undefined) {
+      next.maxHistoryEntries = patch.privacy.maxHistoryEntries;
+    }
+    const extPriv: Record<string, unknown> = {};
+    if (patch.privacy.storeAudioRecordings !== undefined) {
+      extPriv.storeAudioRecordings = patch.privacy.storeAudioRecordings;
+    }
+    if (patch.privacy.callRetentionDays !== undefined) {
+      extPriv.callRetentionDays = patch.privacy.callRetentionDays;
+    }
+    if (patch.privacy.sendAnalytics !== undefined) {
+      extPriv.sendAnalytics = patch.privacy.sendAnalytics;
+    }
+    if (Object.keys(extPriv).length > 0) mergeExtSection('privacy', extPriv);
+  }
+
+  if (typeof patch.restoreClipboardAfterPaste === 'boolean') {
+    next.restoreClipboardAfterPaste = patch.restoreClipboardAfterPaste;
+  }
+  if (
+    patch.activationMode === 'push-to-talk' ||
+    patch.activationMode === 'hands-free' ||
+    patch.activationMode === 'both'
+  ) {
+    next.activationMode = patch.activationMode;
+  }
+
+  if (isRecord(patch.calls)) {
+    mergeExtSection('calls', patch.calls as Record<string, unknown>);
+  }
+  if (isRecord(patch.styles)) {
+    mergeExtSection('styles', patch.styles as Record<string, unknown>);
+  }
+  if (isRecord(patch.transforms)) {
+    mergeExtSection('transforms', patch.transforms as Record<string, unknown>);
+  }
+  if (isRecord(patch.t3)) {
+    mergeExtSection('t3', patch.t3 as Record<string, unknown>);
   }
 
   if (keysModified) {
     next.apiKeys = nextApiKeys;
+  }
+  if (extModified) {
+    next.extensions = nextExt;
   }
 
   return next;
@@ -261,12 +510,22 @@ function mapHistoryEntryToTranscriptItem(entry: HistoryEntry): TranscriptItem {
     entry.provider === 'custom'
       ? entry.provider
       : 'whisper-local';
+  const llmProvider: LlmProvider | null =
+    entry.llmProvider === 'none' ||
+    entry.llmProvider === 'openai' ||
+    entry.llmProvider === 'anthropic' ||
+    entry.llmProvider === 'groq' ||
+    entry.llmProvider === 'ollama' ||
+    entry.llmProvider === 'custom'
+      ? entry.llmProvider
+      : null;
 
   return {
     id: entry.id,
     rawText: entry.rawText,
     formattedText: entry.formattedText,
     createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
     durationMs: entry.durationMs,
     wordCount: entry.wordCount,
     wpm,
@@ -274,16 +533,113 @@ function mapHistoryEntryToTranscriptItem(entry: HistoryEntry): TranscriptItem {
     appName: entry.appName,
     appBundleId: entry.appBundleId,
     windowTitle: entry.windowTitle,
-    style: 'natural',
+    style: entry.style ?? 'natural',
+    ...(entry.styleCategory ? { styleCategory: entry.styleCategory } : {}),
     sttProvider: provider,
     sttModel: entry.model ?? 'base.en',
-    llmProvider: null,
-    llmModel: null,
+    llmProvider,
+    llmModel: entry.llmModel ?? null,
     appliedDictionaryIds: [],
     appliedSnippetIds: [],
+    ...(entry.t3NoteSent !== undefined ? { t3NoteSent: entry.t3NoteSent } : {}),
     injected: entry.error === null,
+    starred: entry.starred,
     error: entry.error,
   };
+}
+
+function mapStoreStyleToShared(profile: StoreStyleProfile): StyleProfile {
+  const category = asStyleCategory(profile.category === 'custom' ? profile.id : profile.category);
+  const formality: StyleProfile['formality'] =
+    profile.formality === 'very-casual' ? 'casual' : profile.formality;
+  return {
+    id: profile.id,
+    category,
+    name: profile.name,
+    description: profile.description,
+    tone: profile.tone,
+    formality,
+    lengthPreference: 'balanced',
+    systemPrompt: profile.customPrompt,
+    ...(profile.examples[0]?.input ? { exampleInput: profile.examples[0].input } : {}),
+    ...(profile.examples[0]?.output ? { exampleOutput: profile.examples[0].output } : {}),
+    formattingRules: {
+      removeFillerWords: profile.removeFillerWords,
+      autoPunctuation: profile.autoPunctuation,
+      autoCapitalization: profile.autoCapitalization,
+      smartFormatting: true,
+      useBulletPoints: profile.useLists,
+    },
+    appBundleIds: [...profile.appBundleIds],
+    appNames: [...profile.appNames],
+    urlPatterns: [...profile.urlPatterns],
+    enabled: profile.enabled,
+    isDefault: profile.isDefault,
+    priority: profile.isDefault ? 10 : 0,
+    createdAt: profile.createdAt,
+    updatedAt: profile.updatedAt,
+  };
+}
+
+function mapStoreTransformPresetToShared(preset: StoreTransformPreset): TransformPreset {
+  const outputToAction: Record<StoreTransformPreset['outputFormat'], TransformActionKind> = {
+    plain: 'cleanup',
+    markdown: 'summarize',
+    bullets: 'format-bullets',
+    email: 'format-email',
+    code: 'format-code',
+  };
+  return {
+    id: preset.id,
+    name: preset.name,
+    description: preset.description,
+    action: outputToAction[preset.outputFormat] ?? 'custom',
+    prompt: preset.prompt,
+    writingStyle: preset.tone ?? null,
+    icon: preset.icon ?? undefined,
+    isBuiltIn: preset.isBuiltIn,
+    enabled: true,
+    usageCount: preset.usageCount,
+    createdAt: preset.createdAt,
+    updatedAt: preset.updatedAt,
+  };
+}
+
+function mapActionToOutputFormat(action?: TransformActionKind): StoreTransformPreset['outputFormat'] {
+  switch (action) {
+    case 'format-bullets':
+    case 'extract-actions':
+      return 'bullets';
+    case 'format-email':
+      return 'email';
+    case 'format-code':
+      return 'code';
+    case 'summarize':
+      return 'markdown';
+    default:
+      return 'plain';
+  }
+}
+
+function mapActionToTransformerPreset(action: TransformActionKind): TransformerPresetKey {
+  switch (action) {
+    case 'summarize':
+      return 'summary';
+    case 'extract-actions':
+      return 'action-items';
+    case 'format-code':
+      return 'coding-task';
+    case 'cleanup':
+    case 'rewrite':
+    case 'expand':
+    case 'shorten':
+    case 'translate':
+    case 'format-email':
+    case 'format-bullets':
+    case 'custom':
+    default:
+      return 'custom';
+  }
 }
 
 function mapStoreDictionaryToShared(entry: StoreDictionaryEntry): DictionaryEntry {
@@ -378,6 +734,72 @@ function isWavBuffer(buf: Buffer): boolean {
   );
 }
 
+function convertPcmF32LeToS16Le(floatBuffer: Buffer): Buffer {
+  const sampleCount = Math.floor(floatBuffer.length / 4);
+  const out = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const sample = floatBuffer.readFloatLE(i * 4);
+    const clamped = Number.isFinite(sample) ? Math.max(-1, Math.min(1, sample)) : 0;
+    out.writeInt16LE(Math.round(clamped * 32767), i * 2);
+  }
+  return out;
+}
+
+function extractWavPcmPayload(buf: Buffer): Buffer | null {
+  if (!isWavBuffer(buf)) {
+    return null;
+  }
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    if (chunkId === 'data') {
+      const dataEnd = Math.min(buf.length, dataStart + chunkSize);
+      return buf.subarray(dataStart, dataEnd);
+    }
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+  return buf.length > 44 ? buf.subarray(44) : Buffer.alloc(0);
+}
+
+export function combineAudioChunksToWav(
+  chunks: readonly AudioChunk[],
+  fallbackSampleRate = 16000,
+): Buffer {
+  if (chunks.length === 0) {
+    return Buffer.alloc(0);
+  }
+  const firstChunk = chunks[0];
+  const sampleRate = firstChunk?.sampleRate || fallbackSampleRate || 16000;
+  const channels = firstChunk?.channels || 1;
+
+  const pcmParts: Buffer[] = [];
+  for (const chunk of chunks) {
+    const buf = chunkDataToBuffer(chunk.data);
+    if (buf.length === 0) continue;
+    if (chunk.format === 'pcm_f32le') {
+      pcmParts.push(convertPcmF32LeToS16Le(buf));
+    } else if (chunk.format === 'wav' || isWavBuffer(buf)) {
+      if (chunks.length === 1 && isWavBuffer(buf)) {
+        return buf;
+      }
+      const payload = extractWavPcmPayload(buf);
+      if (payload && payload.length > 0) {
+        pcmParts.push(payload);
+      }
+    } else {
+      pcmParts.push(buf);
+    }
+  }
+
+  const combinedPcm = Buffer.concat(pcmParts);
+  if (combinedPcm.length === 0) {
+    return Buffer.alloc(0);
+  }
+  return encodePcmS16LeToWav(combinedPcm, sampleRate, channels);
+}
+
 function toAppError(code: AppError['code'], error: unknown, recoverable = true): AppError {
   const message = error instanceof Error ? error.message : String(error);
   return {
@@ -388,25 +810,55 @@ function toAppError(code: AppError['code'], error: unknown, recoverable = true):
   };
 }
 
-class OpenFlowMainController {
+export interface OpenFlowMainControllerOptions {
+  userDataDir?: string;
+  fetchFn?: typeof fetch;
+  registerIpc?: boolean;
+  registerHotkeys?: boolean;
+  openHubOnStart?: boolean;
+}
+
+export class OpenFlowMainController {
   private readonly store: LocalStore;
   private readonly windows: WindowManager;
   private readonly transcriber: Transcriber;
+  private readonly callsManager: CallsManager;
+  private transformer: PromptTransformer;
+  private readonly fetchFn: typeof fetch;
+  private readonly options: OpenFlowMainControllerOptions;
   private pttHotkey: HotkeyManager | null = null;
   private toggleHotkey: HotkeyManager | null = null;
+  private callEventUnsubs: Array<() => void> = [];
 
   private appState: AppState;
   private recordedChunks: AudioChunk[] = [];
   private recordingStartedAt: number | null = null;
   private activeContext: ActiveAppContext | null = null;
   private ipcRegistered = false;
+  private started = false;
   private disposed = false;
 
-  constructor() {
-    this.store = createLocalStore({ electronApp: app });
+  constructor(options: OpenFlowMainControllerOptions = {}) {
+    this.options = options;
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    const storeOptions = options.userDataDir
+      ? { userDataDir: options.userDataDir }
+      : { electronApp: app };
+    this.store = createLocalStore(storeOptions);
     this.transcriber = new Transcriber({
       provider: 'auto',
       allowFallback: true,
+      fetchFn: this.fetchFn,
+    });
+    this.callsManager = createCallsManager({
+      ...storeOptions,
+      transcriber: this.transcriber,
+      summarizer: { fetchFn: this.fetchFn },
+    });
+    this.transformer = new PromptTransformer({
+      provider: 'auto',
+      allowFallback: true,
+      fetchFn: this.fetchFn,
     });
     this.windows = createWindowManager({
       devServerUrl: process.env.VITE_DEV_SERVER_URL,
@@ -447,21 +899,40 @@ class OpenFlowMainController {
     };
   }
 
+  public isDisposed(): boolean {
+    return this.disposed;
+  }
+
   public async start(): Promise<void> {
-    await this.store.init();
+    if (this.disposed) {
+      return;
+    }
+    await Promise.all([this.store.init(), this.callsManager.init()]);
     const rawSettings = await this.store.getSettings();
     const settings = mapStoreSettingsToShared(rawSettings);
 
-    await this.syncTranscriberFromStore(settings);
+    await this.syncTranscriberFromStore(settings, rawSettings);
+    this.applyLoginItemSetting(settings.general.launchAtLogin);
+    this.subscribeCallEvents();
     this.windows.init(settings);
     this.windows.updateAppState(this.appState);
-    this.registerHotkeys(settings);
-    this.registerIpcHandlers();
-    this.windows.openHub({ focus: true });
+    if (this.options.registerHotkeys !== false) {
+      this.registerHotkeys(settings);
+    }
+    if (this.options.registerIpc !== false) {
+      this.registerIpcHandlers();
+    }
+    this.started = true;
+    if (this.options.openHubOnStart !== false) {
+      this.windows.openHub({ focus: true });
+    }
   }
 
-  public openHub(): void {
-    this.windows.openHub({ focus: true });
+  public openHub(tab?: string): void {
+    if (!this.started || this.disposed) {
+      return;
+    }
+    this.windows.openHub({ focus: true, ...(tab ? { tab } : {}) });
   }
 
   public async dispose(): Promise<void> {
@@ -469,11 +940,46 @@ class OpenFlowMainController {
       return;
     }
     this.disposed = true;
+    for (const unsub of this.callEventUnsubs) {
+      unsub();
+    }
+    this.callEventUnsubs = [];
     this.pttHotkey?.dispose();
     this.toggleHotkey?.dispose();
     this.windows.setQuitting(true);
     this.windows.dispose();
-    await this.store.close();
+    await Promise.all([this.callsManager.close(), this.store.close()]);
+  }
+
+  private applyLoginItemSetting(openAtLogin: boolean): void {
+    try {
+      if (typeof app?.setLoginItemSettings === 'function') {
+        app.setLoginItemSettings({ openAtLogin });
+      }
+    } catch {
+      // Ignore login item failures in unsigned dev or test environments.
+    }
+  }
+
+  private subscribeCallEvents(): void {
+    if (this.callEventUnsubs.length > 0) {
+      return;
+    }
+    const forward = ({ call }: { call: Parameters<typeof toCallRecording>[0] }): void => {
+      if (!this.disposed) {
+        this.windows.sendCallUpdated(toCallRecording(call));
+      }
+    };
+    this.callEventUnsubs.push(
+      this.callsManager.on('call:started', forward),
+      this.callsManager.on('call:paused', forward),
+      this.callsManager.on('call:resumed', forward),
+      this.callsManager.on('call:stopped', forward),
+      this.callsManager.on('call:cancelled', forward),
+      this.callsManager.on('call:segment', forward),
+      this.callsManager.on('call:summary', forward),
+      this.callsManager.on('call:updated', forward),
+    );
   }
 
   private updateAppState(patch: Partial<AppState>): AppState {
@@ -486,10 +992,14 @@ class OpenFlowMainController {
     return this.appState;
   }
 
-  private async syncTranscriberFromStore(settings: Settings): Promise<void> {
-    const [dictEntries, snippetEntries] = await Promise.all([
+  private async syncTranscriberFromStore(
+    settings: Settings,
+    rawSettings?: AppSettings,
+  ): Promise<void> {
+    const [dictEntries, snippetEntries, storeStyleProfiles] = await Promise.all([
       this.store.listDictionary({ enabledOnly: true }),
       this.store.listSnippets({ enabledOnly: true }),
+      this.store.listStyleProfiles({ enabledOnly: true }),
     ]);
 
     const dictionary: TranscriberDictionaryEntry[] = dictEntries.map((entry) => ({
@@ -510,16 +1020,82 @@ class OpenFlowMainController {
       enabled: entry.enabled,
     }));
 
+    const styleProfilesByCategory = new Map<StyleCategory, ExternalStyleProfileLike>();
+    for (const profile of storeStyleProfiles) {
+      if (VALID_STYLE_CATEGORY_SET.has(profile.category)) {
+        const cat = profile.category as StyleCategory;
+        styleProfilesByCategory.set(cat, {
+          id: cat,
+          category: cat,
+          tone: profile.tone,
+          customPrompt: profile.customPrompt || undefined,
+          removeFillers: profile.removeFillerWords,
+          fixPunctuation: profile.autoPunctuation,
+          autoCapitalization: profile.autoCapitalization,
+          useLists: profile.useLists,
+          appNames: profile.appNames,
+          appBundleIds: profile.appBundleIds,
+          urlPatterns: profile.urlPatterns,
+        });
+      }
+    }
+    if (settings.styles?.profiles) {
+      for (const cat of STYLE_CATEGORIES) {
+        const override = settings.styles.profiles[cat];
+        if (override) {
+          styleProfilesByCategory.set(cat, override as ExternalStyleProfileLike);
+        }
+      }
+    }
+    const styleProfilesConfig = Array.from(styleProfilesByCategory.values());
+
+    const cleanupMode = !settings.formatting.enablePostProcessing
+      ? 'off'
+      : settings.formatting.llmProvider === 'none'
+        ? 'rules'
+        : 'hybrid';
+
+    const cleanupProvider: 'auto' | 'openai' | 'groq' =
+      settings.formatting.llmProvider === 'openai'
+        ? 'openai'
+        : settings.formatting.llmProvider === 'groq'
+          ? 'groq'
+          : 'auto';
+
+    const autoSwitchStyle =
+      settings.styles?.autoSwitchByApp ?? settings.formatting.autoSwitchStyleByApp ?? true;
+    const activeStyleCategory =
+      settings.styles?.activeCategory ?? settings.formatting.activeStyleCategory;
+
     this.transcriber.updateConfig({
       provider: mapTranscriberProvider(settings),
       allowFallback: true,
       openaiApiKey: settings.transcription.openaiApiKey || undefined,
       groqApiKey: settings.transcription.groqApiKey || undefined,
+      openaiWhisperModel:
+        settings.transcription.sttProvider === 'openai' && settings.transcription.sttModel
+          ? settings.transcription.sttModel
+          : undefined,
+      groqWhisperModel:
+        settings.transcription.sttProvider === 'groq' && settings.transcription.sttModel
+          ? settings.transcription.sttModel
+          : undefined,
+      openaiCleanupModel:
+        settings.formatting.llmProvider === 'openai' && settings.formatting.llmModel
+          ? settings.formatting.llmModel
+          : undefined,
+      groqCleanupModel:
+        settings.formatting.llmProvider === 'groq' && settings.formatting.llmModel
+          ? settings.formatting.llmModel
+          : undefined,
       localModelPath: settings.transcription.localWhisperModelPath || undefined,
       localEndpoint: settings.transcription.customEndpointUrl || undefined,
       language: settings.transcription.language,
-      cleanupMode: settings.formatting.enablePostProcessing ? 'hybrid' : 'off',
+      cleanupMode,
+      cleanupProvider,
       writingStyle: settings.formatting.defaultStyle,
+      styleProfile: !autoSwitchStyle && activeStyleCategory ? activeStyleCategory : undefined,
+      styleProfiles: styleProfilesConfig,
       removeFillers: settings.formatting.removeFillerWords,
       fixPunctuation: settings.formatting.autoPunctuation,
       autoCapitalization: settings.formatting.autoCapitalization,
@@ -527,6 +1103,15 @@ class OpenFlowMainController {
       customPrompt: settings.formatting.customPrompt || undefined,
       dictionary,
       snippets,
+    });
+
+    const resolvedRaw = rawSettings ?? (await this.store.getSettings());
+    this.callsManager.syncFromSettings(resolvedRaw);
+    this.callsManager.updateVocabulary({ dictionary, snippets });
+
+    this.transformer = createTransformerFromSettings(settings, {
+      dictionary,
+      fetchFn: this.fetchFn,
     });
   }
 
@@ -640,16 +1225,15 @@ class OpenFlowMainController {
     try {
       const rawSettings = await this.store.getSettings();
       const settings = mapStoreSettingsToShared(rawSettings);
-      await this.syncTranscriberFromStore(settings);
+      await this.syncTranscriberFromStore(settings, rawSettings);
 
-      const audioBuffers = chunks.map((c) => chunkDataToBuffer(c.data));
-      const combined = Buffer.concat(audioBuffers);
       const durationMs = Math.max(
         Date.now() - startedAt,
         chunks.reduce((acc, c) => acc + c.durationMs, 0),
       );
+      const wavBuffer = combineAudioChunksToWav(chunks, settings.audio.sampleRate);
 
-      if (combined.length === 0) {
+      if (wavBuffer.length === 0) {
         this.updateAppState({
           status: 'idle',
           isRecording: false,
@@ -659,14 +1243,6 @@ class OpenFlowMainController {
       }
 
       const firstChunk = chunks[0];
-      const wavBuffer = isWavBuffer(combined)
-        ? combined
-        : encodePcmS16LeToWav(
-            combined,
-            firstChunk?.sampleRate || settings.audio.sampleRate,
-            firstChunk?.channels || 1,
-          );
-
       const result = await this.transcriber.transcribe(
         {
           buffer: wavBuffer,
@@ -697,6 +1273,7 @@ class OpenFlowMainController {
         }
       }
 
+      const styleApplied = result.cleanupApplied.styleProfileApplied;
       const saved = await this.store.addHistoryEntry({
         rawText: result.rawText,
         formattedText: result.text,
@@ -708,6 +1285,15 @@ class OpenFlowMainController {
         provider: result.providerUsed,
         model: result.modelUsed,
         mode: this.appState.mode === 'hold' ? 'push-to-talk' : 'hands-free',
+        style: mapWritingStyleToTone(settings.formatting.defaultStyle),
+        ...(styleApplied && VALID_STYLE_CATEGORY_SET.has(styleApplied)
+          ? { styleCategory: styleApplied as StyleCategory }
+          : {}),
+        llmProvider: settings.formatting.enablePostProcessing ? settings.formatting.llmProvider : null,
+        llmModel:
+          settings.formatting.enablePostProcessing && settings.formatting.llmModel
+            ? settings.formatting.llmModel
+            : null,
         error: injectionError,
         respectSaveHistorySetting: true,
       });
@@ -794,41 +1380,112 @@ class OpenFlowMainController {
     }
   }
 
-  private async testProvider(input: ProviderTestInput): Promise<ProviderTestResult> {
+  public async testProvider(input: ProviderTestInput): Promise<ProviderTestResult> {
     const start = Date.now();
     try {
-      if (input.kind === 'stt') {
-        if (input.provider === 'whisper-local') {
-          const caps = this.transcriber.getCapabilities();
-          return {
-            ok: caps.localConfigured,
-            latencyMs: Date.now() - start,
-            error: caps.localConfigured ? undefined : 'Local Whisper binary/endpoint not configured.',
-          };
-        }
-        const key = input.apiKey?.trim();
-        if (!key) {
-          return { ok: false, error: 'API key is required.' };
-        }
+      if (input.kind === 'stt' && input.provider === 'whisper-local') {
+        const caps = this.transcriber.getCapabilities();
+        return {
+          ok: caps.localConfigured,
+          latencyMs: Date.now() - start,
+          error: caps.localConfigured ? undefined : 'Local Whisper binary/endpoint not configured.',
+        };
+      }
+
+      if (input.kind === 'llm' && input.provider === 'none') {
         return { ok: true, latencyMs: Date.now() - start };
       }
 
-      const llmProvider = input.provider as LlmProvider;
-      if (llmProvider === 'none') {
-        return { ok: true, latencyMs: Date.now() - start };
-      }
-      if (llmProvider === 'ollama') {
+      if (input.provider === 'ollama') {
         const baseUrl = (input.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-        const res = await fetch(`${baseUrl}/api/tags`);
+        const res = await this.fetchFn(`${baseUrl}/api/tags`, {
+          signal: AbortSignal.timeout(8000),
+        });
         return {
           ok: res.ok,
           latencyMs: Date.now() - start,
           error: res.ok ? undefined : `Ollama returned HTTP ${res.status}`,
         };
       }
-      if (!input.apiKey?.trim()) {
-        return { ok: false, error: 'API key is required.' };
+
+      if (input.provider === 'custom') {
+        const baseUrl = input.baseUrl?.trim();
+        if (!baseUrl) {
+          return { ok: false, latencyMs: Date.now() - start, error: 'Endpoint URL is required.' };
+        }
+        const headers: Record<string, string> = {};
+        if (input.apiKey?.trim()) {
+          headers.Authorization = `Bearer ${input.apiKey.trim()}`;
+        }
+        const res = await this.fetchFn(baseUrl, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(8000),
+        });
+        return {
+          ok: res.ok,
+          latencyMs: Date.now() - start,
+          error: res.ok ? undefined : `Custom endpoint returned HTTP ${res.status}`,
+        };
       }
+
+      const key = input.apiKey?.trim();
+      if (!key) {
+        return { ok: false, latencyMs: Date.now() - start, error: 'API key is required.' };
+      }
+
+      if (input.provider === 'openai') {
+        const res = await this.fetchFn('https://api.openai.com/v1/models', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        return {
+          ok: res.ok,
+          latencyMs: Date.now() - start,
+          error: res.ok ? undefined : `OpenAI returned HTTP ${res.status}`,
+        };
+      }
+
+      if (input.provider === 'groq') {
+        const res = await this.fetchFn('https://api.groq.com/openai/v1/models', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        return {
+          ok: res.ok,
+          latencyMs: Date.now() - start,
+          error: res.ok ? undefined : `Groq returned HTTP ${res.status}`,
+        };
+      }
+
+      if (input.provider === 'deepgram') {
+        const res = await this.fetchFn('https://api.deepgram.com/v1/projects', {
+          method: 'GET',
+          headers: { Authorization: `Token ${key}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        return {
+          ok: res.ok,
+          latencyMs: Date.now() - start,
+          error: res.ok ? undefined : `Deepgram returned HTTP ${res.status}`,
+        };
+      }
+
+      if (input.provider === 'anthropic') {
+        const res = await this.fetchFn('https://api.anthropic.com/v1/models', {
+          method: 'GET',
+          headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+          signal: AbortSignal.timeout(8000),
+        });
+        return {
+          ok: res.ok,
+          latencyMs: Date.now() - start,
+          error: res.ok ? undefined : `Anthropic returned HTTP ${res.status}`,
+        };
+      }
+
       return { ok: true, latencyMs: Date.now() - start };
     } catch (error) {
       return {
@@ -902,20 +1559,52 @@ class OpenFlowMainController {
     ipcMain.handle(IPC_CHANNELS.AUDIO_DEVICES, (): AudioDevice[] => []);
 
     ipcMain.handle(IPC_CHANNELS.TRANSCRIPTS_LIST, async (_event, filter?: TranscriptListFilter) => {
+      const needExtraFilter = Boolean(filter?.hasError !== undefined || filter?.styleCategory);
       const res = await this.store.listHistory({
         query: filter?.search,
         appName: filter?.appName,
-        limit: filter?.limit,
-        offset: filter?.offset,
+        starredOnly: filter?.starredOnly,
+        limit: needExtraFilter ? 100_000 : filter?.limit,
+        offset: needExtraFilter ? 0 : filter?.offset,
         fromTimestamp: filter?.fromTimestamp,
         toTimestamp: filter?.toTimestamp,
       });
-      return res.items.map(mapHistoryEntryToTranscriptItem);
+      let items = res.items.map(mapHistoryEntryToTranscriptItem);
+      if (filter?.hasError !== undefined) {
+        items = items.filter((item) => Boolean(item.error) === filter.hasError);
+      }
+      if (filter?.styleCategory) {
+        items = items.filter((item) => item.styleCategory === filter.styleCategory);
+      }
+      if (needExtraFilter) {
+        const offset = typeof filter?.offset === 'number' && filter.offset > 0 ? filter.offset : 0;
+        const limit = typeof filter?.limit === 'number' && filter.limit >= 0 ? filter.limit : undefined;
+        items = limit !== undefined ? items.slice(offset, offset + limit) : items.slice(offset);
+      }
+      return items;
     });
     ipcMain.handle(IPC_CHANNELS.TRANSCRIPTS_GET, async (_event, id: string) => {
       const entry = await this.store.getHistoryEntry(id);
       return entry ? mapHistoryEntryToTranscriptItem(entry) : null;
     });
+    ipcMain.handle(
+      IPC_CHANNELS.TRANSCRIPTS_UPDATE,
+      async (_event, input: UpdateTranscriptInput) => {
+        const updated = await this.store.updateHistoryEntry(input.id, {
+          rawText: input.rawText,
+          formattedText: input.formattedText,
+          starred: input.starred,
+          error: input.error,
+          style: input.style ? mapWritingStyleToTone(input.style) : undefined,
+          styleCategory: input.styleCategory,
+          t3NoteSent: input.t3NoteSent,
+        });
+        if (!updated) {
+          throw new Error(`Transcript not found: ${input.id}`);
+        }
+        return mapHistoryEntryToTranscriptItem(updated);
+      },
+    );
     ipcMain.handle(IPC_CHANNELS.TRANSCRIPTS_DELETE, async (_event, id: string) =>
       this.store.deleteHistoryEntry(id),
     );
@@ -1067,18 +1756,297 @@ class OpenFlowMainController {
       const storePatch = buildStoreSettingsPatch(current, patch);
       const updatedRaw = await this.store.updateSettings(storePatch);
       const updated = mapStoreSettingsToShared(updatedRaw);
+      this.applyLoginItemSetting(updated.general.launchAtLogin);
       this.windows.applySettings(updated);
-      this.registerHotkeys(updated);
-      await this.syncTranscriberFromStore(updated);
+      if (this.options.registerHotkeys !== false) {
+        this.registerHotkeys(updated);
+      }
+      await this.syncTranscriberFromStore(updated, updatedRaw);
       return updated;
     });
     ipcMain.handle(IPC_CHANNELS.SETTINGS_RESET, async () => {
       const resetRaw = await this.store.resetSettings();
       const reset = mapStoreSettingsToShared(resetRaw);
+      this.applyLoginItemSetting(reset.general.launchAtLogin);
       this.windows.applySettings(reset);
-      this.registerHotkeys(reset);
-      await this.syncTranscriberFromStore(reset);
+      if (this.options.registerHotkeys !== false) {
+        this.registerHotkeys(reset);
+      }
+      await this.syncTranscriberFromStore(reset, resetRaw);
       return reset;
+    });
+
+    // Calls
+    ipcMain.handle(IPC_CHANNELS.CALLS_LIST, async (_event, filter?: CallListFilter) => {
+      const res = await this.callsManager.listCalls({
+        query: filter?.search,
+        platform: filter?.platform,
+        status:
+          filter?.status === 'idle' || filter?.status === 'failed'
+            ? filter.status === 'failed'
+              ? 'error'
+              : undefined
+            : filter?.status,
+        starredOnly: filter?.starredOnly,
+        tag: filter?.tag,
+        fromTimestamp: filter?.fromTimestamp,
+        toTimestamp: filter?.toTimestamp,
+        limit: filter?.limit,
+        offset: filter?.offset,
+      });
+      return res.items.map(toCallRecording);
+    });
+    ipcMain.handle(IPC_CHANNELS.CALLS_GET, async (_event, id: string) => {
+      const call = await this.callsManager.getCall(id);
+      return call ? toCallRecording(call) : null;
+    });
+    ipcMain.handle(
+      IPC_CHANNELS.CALLS_START,
+      async (_event, options?: StartCallRecordingOptions) => {
+        const call = await this.callsManager.startCall({
+          title: options?.title,
+          platform: options?.platform,
+          participants: options?.participants?.map((p) => p.name || p.speakerLabel),
+          tags: options?.tags,
+          replaceActive: true,
+        });
+        return toCallRecording(call);
+      },
+    );
+    ipcMain.handle(IPC_CHANNELS.CALLS_STOP, async (_event, id?: string) => {
+      const active = id ? await this.callsManager.getCall(id) : this.callsManager.getActiveCall();
+      if (!active) {
+        return null;
+      }
+      const stopped = await this.callsManager.stopCall(active.id);
+      return toCallRecording(stopped);
+    });
+    ipcMain.handle(IPC_CHANNELS.CALLS_UPDATE, async (_event, input: UpdateCallRecordingInput) => {
+      const updated = await this.callsManager.updateCall(input.id, {
+        title: input.title,
+        platform: input.platform,
+        participants: input.participants?.map((p) => p.name || p.speakerLabel),
+        tags: input.tags,
+        starred: input.starred,
+      });
+      if (!updated) {
+        throw new Error(`Call recording not found: ${input.id}`);
+      }
+      return toCallRecording(updated);
+    });
+    ipcMain.handle(IPC_CHANNELS.CALLS_DELETE, async (_event, id: string) =>
+      this.callsManager.deleteCall(id),
+    );
+    ipcMain.handle(
+      IPC_CHANNELS.CALLS_EXPORT,
+      async (_event, id: string, format: CallExportFormat = 'md') => {
+        const mappedFormat: CallsManagerExportFormat = format === 'md' ? 'markdown' : format;
+        return this.callsManager.exportCall(id, mappedFormat);
+      },
+    );
+    ipcMain.handle(IPC_CHANNELS.CALLS_GET_TRANSCRIPT, async (_event, callId: string) => {
+      const call = await this.callsManager.getCall(callId);
+      return call ? toCallTranscript(call) : null;
+    });
+    ipcMain.handle(IPC_CHANNELS.CALLS_SUMMARIZE, async (_event, callId: string) => {
+      const existing = await this.callsManager.getCall(callId);
+      if (!existing) {
+        return null;
+      }
+      await this.callsManager.generateSummary(callId);
+      const updated = await this.callsManager.getCall(callId);
+      return updated ? toCallTranscript(updated) : null;
+    });
+
+    // Style Profiles
+    ipcMain.handle(IPC_CHANNELS.STYLE_LIST, async () => {
+      const profiles = await this.store.listStyleProfiles();
+      return profiles
+        .filter((p) => VALID_STYLE_CATEGORY_SET.has(p.category === 'custom' ? p.id : p.category))
+        .map(mapStoreStyleToShared);
+    });
+    ipcMain.handle(IPC_CHANNELS.STYLE_GET, async (_event, category: StyleCategory) => {
+      const profile = await this.store.getStyleProfileByCategory(category);
+      return profile ? mapStoreStyleToShared(profile) : null;
+    });
+    ipcMain.handle(IPC_CHANNELS.STYLE_UPDATE, async (_event, input: UpdateStyleProfileInput) => {
+      const updated = await this.store.updateStyleProfile(input.id, {
+        name: input.name,
+        description: input.description,
+        enabled: input.enabled,
+        isDefault: input.isDefault,
+        tone: input.tone ? mapWritingStyleToTone(input.tone) : undefined,
+        formality: input.formality,
+        removeFillerWords: input.formattingRules?.removeFillerWords,
+        autoPunctuation: input.formattingRules?.autoPunctuation,
+        autoCapitalization: input.formattingRules?.autoCapitalization,
+        useLists: input.formattingRules?.useBulletPoints,
+        appBundleIds: input.appBundleIds,
+        appNames: input.appNames,
+        urlPatterns: input.urlPatterns,
+        customPrompt: input.systemPrompt,
+        examples:
+          input.exampleInput !== undefined && input.exampleOutput !== undefined
+            ? [{ input: input.exampleInput, output: input.exampleOutput }]
+            : undefined,
+      });
+      if (!updated) {
+        throw new Error(`Style profile not found: ${input.id}`);
+      }
+      const rawSettings = await this.store.getSettings();
+      const settings = mapStoreSettingsToShared(rawSettings);
+      await this.syncTranscriberFromStore(settings, rawSettings);
+      return mapStoreStyleToShared(updated);
+    });
+    ipcMain.handle(IPC_CHANNELS.STYLE_SET_ACTIVE, async (_event, category: StyleCategory) => {
+      const current = await this.store.getSettings();
+      const prevStyles = isRecord(current.extensions?.styles)
+        ? (current.extensions.styles as Record<string, unknown>)
+        : {};
+      const storePatch = buildStoreSettingsPatch(current, {
+        formatting: { activeStyleCategory: category },
+        styles: {
+          ...prevStyles,
+          activeCategory: category,
+        } as PartialSettings['styles'],
+      });
+      const updatedRaw = await this.store.updateSettings(storePatch);
+      const updated = mapStoreSettingsToShared(updatedRaw);
+      this.windows.applySettings(updated);
+      await this.syncTranscriberFromStore(updated, updatedRaw);
+      return updated;
+    });
+    ipcMain.handle(
+      IPC_CHANNELS.STYLE_RESOLVE_FOR_APP,
+      async (_event, context?: ActiveAppContext | null) => {
+        const resolved = await this.store.resolveStyleProfileForContext({
+          appBundleId: context?.bundleId ?? undefined,
+          appName: context?.appName ?? undefined,
+          url: context?.url ?? undefined,
+        });
+        return resolved ? mapStoreStyleToShared(resolved) : null;
+      },
+    );
+
+    // Transform Presets & Execution
+    ipcMain.handle(IPC_CHANNELS.TRANSFORM_LIST_PRESETS, async () => {
+      const presets = await this.store.listTransformPresets();
+      return presets.map(mapStoreTransformPresetToShared);
+    });
+    ipcMain.handle(
+      IPC_CHANNELS.TRANSFORM_ADD_PRESET,
+      async (_event, input: CreateTransformPresetInput) => {
+        const created = await this.store.addTransformPreset({
+          name: input.name,
+          description: input.description,
+          prompt: input.prompt,
+          icon: input.icon ?? null,
+          tone: input.writingStyle ? mapWritingStyleToTone(input.writingStyle) : null,
+          outputFormat: mapActionToOutputFormat(input.action),
+          isBuiltIn: input.isBuiltIn,
+        });
+        return mapStoreTransformPresetToShared(created);
+      },
+    );
+    ipcMain.handle(
+      IPC_CHANNELS.TRANSFORM_UPDATE_PRESET,
+      async (_event, input: UpdateTransformPresetInput) => {
+        const updated = await this.store.updateTransformPreset(input.id, {
+          name: input.name,
+          description: input.description,
+          prompt: input.prompt,
+          icon: input.icon ?? undefined,
+          tone:
+            input.writingStyle !== undefined
+              ? input.writingStyle
+                ? mapWritingStyleToTone(input.writingStyle)
+                : null
+              : undefined,
+          outputFormat: input.action ? mapActionToOutputFormat(input.action) : undefined,
+        });
+        if (!updated) {
+          throw new Error(`Transform preset not found: ${input.id}`);
+        }
+        return mapStoreTransformPresetToShared(updated);
+      },
+    );
+    ipcMain.handle(IPC_CHANNELS.TRANSFORM_DELETE_PRESET, async (_event, id: string) =>
+      this.store.deleteTransformPreset(id),
+    );
+    ipcMain.handle(IPC_CHANNELS.TRANSFORM_RUN, async (_event, input: TransformExecutionInput) => {
+      const storedPreset = await this.store.getTransformPreset(input.presetId);
+      const sharedPreset = storedPreset ? mapStoreTransformPresetToShared(storedPreset) : null;
+      const presetKey: TransformerPresetKey = sharedPreset
+        ? mapActionToTransformerPreset(sharedPreset.action)
+        : (input.presetId as TransformerPresetKey);
+      const customInstructions = [
+        storedPreset?.prompt ?? '',
+        input.targetLanguage ? `Translate/output in ${input.targetLanguage}.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const result = await this.transformer.transform({
+        transcript: input.text,
+        preset: presetKey,
+        customInstructions: customInstructions || undefined,
+        context: input.context ?? undefined,
+      });
+      if (storedPreset) {
+        await this.store.recordTransformPresetUsage(storedPreset.id);
+      }
+      await this.store.addTransformHistoryEntry({
+        presetId: storedPreset?.id ?? null,
+        presetName: storedPreset?.name ?? input.presetId,
+        prompt: storedPreset?.prompt ?? '',
+        inputText: input.text,
+        outputText: result.structuredPrompt,
+        provider: result.providerUsed,
+        model: result.modelUsed,
+        durationMs: result.durationMs,
+      });
+      const llmProvider: LlmProvider | null =
+        result.providerUsed === 'heuristic' ? 'none' : result.providerUsed;
+      return {
+        presetId: input.presetId,
+        inputText: input.text,
+        outputText: result.structuredPrompt,
+        llmProvider,
+        llmModel: result.modelUsed || null,
+        durationMs: result.durationMs,
+        timestamp: Date.now(),
+      } satisfies TransformExecutionResult;
+    });
+
+    // Keyword Rules
+    ipcMain.handle(IPC_CHANNELS.KEYWORD_RULES_LIST, async () => this.store.listKeywordRules());
+    ipcMain.handle(
+      IPC_CHANNELS.KEYWORD_RULES_ADD,
+      async (_event, input: CreateKeywordRuleInput) => this.store.addKeywordRule(input),
+    );
+    ipcMain.handle(
+      IPC_CHANNELS.KEYWORD_RULES_UPDATE,
+      async (_event, input: UpdateKeywordRuleInput) => {
+        const updated = await this.store.updateKeywordRule(input.id, input);
+        if (!updated) {
+          throw new Error(`Keyword rule not found: ${input.id}`);
+        }
+        return updated;
+      },
+    );
+    ipcMain.handle(IPC_CHANNELS.KEYWORD_RULES_DELETE, async (_event, id: string) =>
+      this.store.deleteKeywordRule(id),
+    );
+
+    // T3 Note Delivery
+    ipcMain.handle(IPC_CHANNELS.T3_NOTE_SEND, async (_event, payload: T3NotePayload) => {
+      const rawSettings = await this.store.getSettings();
+      const settings = mapStoreSettingsToShared(rawSettings);
+      return this.transformer.sendT3NotePayload(payload, {
+        enabled: true,
+        endpointUrl: settings.t3?.endpointUrl || undefined,
+        authToken: settings.t3?.apiKey || undefined,
+        project: payload.project ?? settings.t3?.defaultProject ?? undefined,
+      });
     });
 
     ipcMain.handle(IPC_CHANNELS.PROVIDER_TEST, async (_event, input: ProviderTestInput) =>
@@ -1093,31 +2061,41 @@ class OpenFlowMainController {
 }
 
 let controller: OpenFlowMainController | null = null;
+let startPromise: Promise<void> | null = null;
+let quitDisposeDone = false;
 
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
-if (!hasSingleInstanceLock) {
-  app.quit();
-} else {
-  app.on('second-instance', () => {
-    controller?.openHub();
-  });
+if (typeof app?.requestSingleInstanceLock === 'function' && !process.env.VITEST) {
+  const hasSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      void startPromise?.then(() => controller?.openHub());
+    });
 
-  app.on('activate', () => {
-    controller?.openHub();
-  });
+    app.on('activate', () => {
+      void startPromise?.then(() => controller?.openHub());
+    });
 
-  app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-      app.quit();
-    }
-  });
+    app.on('window-all-closed', () => {
+      if (process.platform !== 'darwin') {
+        app.quit();
+      }
+    });
 
-  app.on('before-quit', () => {
-    void controller?.dispose();
-  });
+    app.on('will-quit', (event) => {
+      if (controller && !controller.isDisposed() && !quitDisposeDone) {
+        event.preventDefault();
+        quitDisposeDone = true;
+        void controller.dispose().finally(() => {
+          app.quit();
+        });
+      }
+    });
 
-  void app.whenReady().then(async () => {
-    controller = new OpenFlowMainController();
-    await controller.start();
-  });
+    startPromise = app.whenReady().then(async () => {
+      controller = new OpenFlowMainController();
+      await controller.start();
+    });
+  }
 }

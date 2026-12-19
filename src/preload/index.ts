@@ -7,8 +7,14 @@ import {
   type AudioChunk,
   type AudioDevice,
   type AudioLevelUpdate,
+  type CallExportFormat,
+  type CallListFilter,
+  type CallRecording,
+  type CallTranscript,
   type CreateDictionaryEntryInput,
+  type CreateKeywordRuleInput,
   type CreateSnippetEntryInput,
+  type CreateTransformPresetInput,
   type DictationStartOptions,
   type DictionaryEntry,
   type IpcEventChannel,
@@ -17,6 +23,7 @@ import {
   type IpcInvokeMap,
   type IpcSendChannel,
   type IpcSendMap,
+  type KeywordRule,
   type OpenFlowApi,
   type PartialSettings,
   type PartialTranscriptUpdate,
@@ -26,13 +33,26 @@ import {
   type ProviderTestResult,
   type Settings,
   type SnippetEntry,
+  type StartCallRecordingOptions,
+  type StyleCategory,
+  type StyleProfile,
+  type T3NotePayload,
+  type T3NoteSendResult,
   type TranscriptExportFormat,
   type TranscriptItem,
   type TranscriptListFilter,
   type TranscriptStats,
+  type TransformExecutionInput,
+  type TransformExecutionResult,
+  type TransformPreset,
   type Unsubscribe,
+  type UpdateCallRecordingInput,
   type UpdateDictionaryEntryInput,
+  type UpdateKeywordRuleInput,
   type UpdateSnippetEntryInput,
+  type UpdateStyleProfileInput,
+  type UpdateTranscriptInput,
+  type UpdateTransformPresetInput,
 } from '../shared/types';
 
 // Exhaustive compile-time channel allowlists prevent exposing arbitrary IPC channels.
@@ -52,11 +72,36 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.AUDIO_DEVICES]: true,
   [IPC_CHANNELS.TRANSCRIPTS_LIST]: true,
   [IPC_CHANNELS.TRANSCRIPTS_GET]: true,
+  [IPC_CHANNELS.TRANSCRIPTS_UPDATE]: true,
   [IPC_CHANNELS.TRANSCRIPTS_DELETE]: true,
   [IPC_CHANNELS.TRANSCRIPTS_CLEAR]: true,
   [IPC_CHANNELS.TRANSCRIPTS_COPY]: true,
   [IPC_CHANNELS.TRANSCRIPTS_EXPORT]: true,
   [IPC_CHANNELS.TRANSCRIPTS_STATS]: true,
+  [IPC_CHANNELS.CALLS_LIST]: true,
+  [IPC_CHANNELS.CALLS_GET]: true,
+  [IPC_CHANNELS.CALLS_START]: true,
+  [IPC_CHANNELS.CALLS_STOP]: true,
+  [IPC_CHANNELS.CALLS_UPDATE]: true,
+  [IPC_CHANNELS.CALLS_DELETE]: true,
+  [IPC_CHANNELS.CALLS_EXPORT]: true,
+  [IPC_CHANNELS.CALLS_GET_TRANSCRIPT]: true,
+  [IPC_CHANNELS.CALLS_SUMMARIZE]: true,
+  [IPC_CHANNELS.STYLE_LIST]: true,
+  [IPC_CHANNELS.STYLE_GET]: true,
+  [IPC_CHANNELS.STYLE_UPDATE]: true,
+  [IPC_CHANNELS.STYLE_SET_ACTIVE]: true,
+  [IPC_CHANNELS.STYLE_RESOLVE_FOR_APP]: true,
+  [IPC_CHANNELS.TRANSFORM_LIST_PRESETS]: true,
+  [IPC_CHANNELS.TRANSFORM_ADD_PRESET]: true,
+  [IPC_CHANNELS.TRANSFORM_UPDATE_PRESET]: true,
+  [IPC_CHANNELS.TRANSFORM_DELETE_PRESET]: true,
+  [IPC_CHANNELS.TRANSFORM_RUN]: true,
+  [IPC_CHANNELS.KEYWORD_RULES_LIST]: true,
+  [IPC_CHANNELS.KEYWORD_RULES_ADD]: true,
+  [IPC_CHANNELS.KEYWORD_RULES_UPDATE]: true,
+  [IPC_CHANNELS.KEYWORD_RULES_DELETE]: true,
+  [IPC_CHANNELS.T3_NOTE_SEND]: true,
   [IPC_CHANNELS.DICTIONARY_LIST]: true,
   [IPC_CHANNELS.DICTIONARY_ADD]: true,
   [IPC_CHANNELS.DICTIONARY_UPDATE]: true,
@@ -86,6 +131,7 @@ const EVENT_CHANNEL_ALLOWLIST: Record<IpcEventChannel, true> = {
   [IPC_CHANNELS.EVENT_ERROR]: true,
   [IPC_CHANNELS.EVENT_RECORDING_START]: true,
   [IPC_CHANNELS.EVENT_RECORDING_STOP]: true,
+  [IPC_CHANNELS.EVENT_CALL_UPDATED]: true,
 };
 
 const ALLOWED_INVOKE_CHANNELS = new Set<string>(Object.keys(INVOKE_CHANNEL_ALLOWLIST));
@@ -172,11 +218,51 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
   transcripts: {
     list: (filter?: TranscriptListFilter) => Promise<TranscriptItem[]>;
     get: (id: string) => Promise<TranscriptItem | null>;
+    update: (input: UpdateTranscriptInput) => Promise<TranscriptItem>;
     delete: (id: string) => Promise<boolean>;
     clear: () => Promise<void>;
     copy: (id: string) => Promise<boolean>;
     export: (format?: TranscriptExportFormat) => Promise<string>;
     stats: () => Promise<TranscriptStats>;
+  };
+
+  calls: {
+    list: (filter?: CallListFilter) => Promise<CallRecording[]>;
+    get: (id: string) => Promise<CallRecording | null>;
+    start: (options?: StartCallRecordingOptions) => Promise<CallRecording>;
+    stop: (id?: string) => Promise<CallRecording | null>;
+    update: (input: UpdateCallRecordingInput) => Promise<CallRecording>;
+    delete: (id: string) => Promise<boolean>;
+    export: (id: string, format?: CallExportFormat) => Promise<string>;
+    getTranscript: (callId: string) => Promise<CallTranscript | null>;
+    summarize: (callId: string) => Promise<CallTranscript | null>;
+  };
+
+  styles: {
+    list: () => Promise<StyleProfile[]>;
+    get: (category: StyleCategory) => Promise<StyleProfile | null>;
+    update: (input: UpdateStyleProfileInput) => Promise<StyleProfile>;
+    setActive: (category: StyleCategory) => Promise<Settings>;
+    resolveForApp: (context?: ActiveAppContext | null) => Promise<StyleProfile | null>;
+  };
+
+  transforms: {
+    listPresets: () => Promise<TransformPreset[]>;
+    addPreset: (input: CreateTransformPresetInput) => Promise<TransformPreset>;
+    updatePreset: (input: UpdateTransformPresetInput) => Promise<TransformPreset>;
+    deletePreset: (id: string) => Promise<boolean>;
+    run: (input: TransformExecutionInput) => Promise<TransformExecutionResult>;
+  };
+
+  keywordRules: {
+    list: () => Promise<KeywordRule[]>;
+    add: (input: CreateKeywordRuleInput) => Promise<KeywordRule>;
+    update: (input: UpdateKeywordRuleInput) => Promise<KeywordRule>;
+    delete: (id: string) => Promise<boolean>;
+  };
+
+  t3: {
+    sendNote: (payload: T3NotePayload) => Promise<T3NoteSendResult>;
   };
 
   dictionary: {
@@ -224,6 +310,7 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     onRecordingStop: (
       listener: (payload: IpcEventMap[typeof IPC_CHANNELS.EVENT_RECORDING_STOP]) => void,
     ) => Unsubscribe;
+    onCallUpdated: (listener: (call: CallRecording) => void) => Unsubscribe;
   };
 }
 
@@ -259,11 +346,51 @@ export const openflowApi: WindowOpenFlowApi = {
   transcripts: {
     list: (filter) => invoke(IPC_CHANNELS.TRANSCRIPTS_LIST, filter),
     get: (id) => invoke(IPC_CHANNELS.TRANSCRIPTS_GET, id),
+    update: (input) => invoke(IPC_CHANNELS.TRANSCRIPTS_UPDATE, input),
     delete: (id) => invoke(IPC_CHANNELS.TRANSCRIPTS_DELETE, id),
     clear: () => invoke(IPC_CHANNELS.TRANSCRIPTS_CLEAR),
     copy: (id) => invoke(IPC_CHANNELS.TRANSCRIPTS_COPY, id),
     export: (format) => invoke(IPC_CHANNELS.TRANSCRIPTS_EXPORT, format),
     stats: () => invoke(IPC_CHANNELS.TRANSCRIPTS_STATS),
+  },
+
+  calls: {
+    list: (filter) => invoke(IPC_CHANNELS.CALLS_LIST, filter),
+    get: (id) => invoke(IPC_CHANNELS.CALLS_GET, id),
+    start: (options) => invoke(IPC_CHANNELS.CALLS_START, options),
+    stop: (id) => invoke(IPC_CHANNELS.CALLS_STOP, id),
+    update: (input) => invoke(IPC_CHANNELS.CALLS_UPDATE, input),
+    delete: (id) => invoke(IPC_CHANNELS.CALLS_DELETE, id),
+    export: (id, format) => invoke(IPC_CHANNELS.CALLS_EXPORT, id, format),
+    getTranscript: (callId) => invoke(IPC_CHANNELS.CALLS_GET_TRANSCRIPT, callId),
+    summarize: (callId) => invoke(IPC_CHANNELS.CALLS_SUMMARIZE, callId),
+  },
+
+  styles: {
+    list: () => invoke(IPC_CHANNELS.STYLE_LIST),
+    get: (category) => invoke(IPC_CHANNELS.STYLE_GET, category),
+    update: (input) => invoke(IPC_CHANNELS.STYLE_UPDATE, input),
+    setActive: (category) => invoke(IPC_CHANNELS.STYLE_SET_ACTIVE, category),
+    resolveForApp: (context) => invoke(IPC_CHANNELS.STYLE_RESOLVE_FOR_APP, context),
+  },
+
+  transforms: {
+    listPresets: () => invoke(IPC_CHANNELS.TRANSFORM_LIST_PRESETS),
+    addPreset: (input) => invoke(IPC_CHANNELS.TRANSFORM_ADD_PRESET, input),
+    updatePreset: (input) => invoke(IPC_CHANNELS.TRANSFORM_UPDATE_PRESET, input),
+    deletePreset: (id) => invoke(IPC_CHANNELS.TRANSFORM_DELETE_PRESET, id),
+    run: (input) => invoke(IPC_CHANNELS.TRANSFORM_RUN, input),
+  },
+
+  keywordRules: {
+    list: () => invoke(IPC_CHANNELS.KEYWORD_RULES_LIST),
+    add: (input) => invoke(IPC_CHANNELS.KEYWORD_RULES_ADD, input),
+    update: (input) => invoke(IPC_CHANNELS.KEYWORD_RULES_UPDATE, input),
+    delete: (id) => invoke(IPC_CHANNELS.KEYWORD_RULES_DELETE, id),
+  },
+
+  t3: {
+    sendNote: (payload) => invoke(IPC_CHANNELS.T3_NOTE_SEND, payload),
   },
 
   dictionary: {
@@ -307,6 +434,7 @@ export const openflowApi: WindowOpenFlowApi = {
     onError: (listener) => on(IPC_CHANNELS.EVENT_ERROR, listener),
     onRecordingStart: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_START, listener),
     onRecordingStop: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_STOP, listener),
+    onCallUpdated: (listener) => on(IPC_CHANNELS.EVENT_CALL_UPDATED, listener),
   },
 };
 

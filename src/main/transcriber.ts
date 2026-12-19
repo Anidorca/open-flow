@@ -21,6 +21,126 @@ export type WritingStyle =
   | 'email'
   | 'code';
 
+export type StyleProfileCategory =
+  | 'personal_message'
+  | 'work'
+  | 'email'
+  | 'orders'
+  | 'ais';
+
+export type StyleProfileName =
+  | 'Personal Message'
+  | 'Work'
+  | 'Email'
+  | 'Orders'
+  | 'AIs';
+
+export type StyleProfileInput =
+  | StyleProfileCategory
+  | StyleProfileName
+  | 'personal'
+  | 'personal-message'
+  | 'personal_messaging'
+  | 'work_messages'
+  | 'order'
+  | 'other'
+  | 'others'
+  | 'ai';
+
+export type StyleTone =
+  | 'formal'
+  | 'casual'
+  | 'very_casual'
+  | 'excited'
+  | 'natural'
+  | 'concise'
+  | 'technical'
+  | 'email'
+  | 'code';
+
+export interface StyleProfile {
+  id: StyleProfileCategory;
+  name: StyleProfileName;
+  description: string;
+  enabled: boolean;
+  writingStyle: WritingStyle;
+  tone: StyleTone;
+  removeFillers: boolean;
+  fixPunctuation: boolean;
+  autoCapitalization: boolean;
+  smartFormatting: boolean;
+  spokenPunctuation: SpokenPunctuationMode;
+  appendTrailingPeriod: boolean;
+  lowercaseOnly?: boolean;
+  formatEmailStructure?: boolean;
+  formatOrderItems?: boolean;
+  preserveCodeTokens?: boolean;
+  promptInstructions: string;
+  appNames?: string[];
+  bundleIds?: string[];
+  domains?: string[];
+}
+
+export interface ExternalStyleFormattingRules {
+  removeFillerWords?: boolean;
+  autoPunctuation?: boolean;
+  autoCapitalization?: boolean;
+  smartFormatting?: boolean;
+  preserveTechnicalTerms?: boolean;
+  useBulletPoints?: boolean;
+  includeGreeting?: boolean;
+  includeSignOff?: boolean;
+}
+
+export interface ExternalStyleProfileLike {
+  id?: string;
+  category?: string;
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  isDefault?: boolean;
+  priority?: number;
+  writingStyle?: WritingStyle;
+  tone?: WritingStyle | StyleTone;
+  formality?: 'very-casual' | 'very_casual' | 'casual' | 'neutral' | 'formal' | 'excited';
+  lengthPreference?: 'brief' | 'balanced' | 'detailed';
+  systemPrompt?: string;
+  customPrompt?: string;
+  promptInstructions?: string;
+  examples?: Array<{ input: string; output: string }>;
+  exampleInput?: string;
+  exampleOutput?: string;
+  formattingRules?: ExternalStyleFormattingRules;
+  removeFillers?: boolean;
+  removeFillerWords?: boolean;
+  fixPunctuation?: boolean;
+  autoPunctuation?: boolean;
+  autoCapitalization?: boolean;
+  smartFormatting?: boolean;
+  spokenPunctuation?: SpokenPunctuationMode;
+  appendTrailingPeriod?: boolean;
+  useLists?: boolean;
+  preserveLineBreaks?: boolean;
+  lowercaseOnly?: boolean;
+  formatEmailStructure?: boolean;
+  formatOrderItems?: boolean;
+  preserveCodeTokens?: boolean;
+  appNames?: string[];
+  bundleIds?: string[];
+  appBundleIds?: string[];
+  domains?: string[];
+  urlPatterns?: string[];
+}
+
+export type StyleProfileOverride = Partial<Omit<StyleProfile, 'id' | 'name'>> &
+  ExternalStyleProfileLike & {
+    id?: StyleProfileCategory | string;
+  };
+
+export type StyleProfilesConfig =
+  | Partial<Record<StyleProfileCategory | 'personal' | 'ai' | 'custom', StyleProfileOverride>>
+  | ReadonlyArray<ExternalStyleProfileLike>;
+
 export type TranscriberErrorCode =
   | 'EMPTY_AUDIO'
   | 'MISSING_API_KEY'
@@ -157,6 +277,8 @@ export interface TranscriberConfig {
   cleanupMode?: CleanupMode;
   cleanupProvider?: 'auto' | 'openai' | 'groq';
   writingStyle?: WritingStyle;
+  styleProfile?: StyleProfileInput | StyleProfile | ExternalStyleProfileLike;
+  styleProfiles?: StyleProfilesConfig;
   removeFillers?: boolean;
   fixPunctuation?: boolean;
   autoCapitalization?: boolean;
@@ -180,6 +302,8 @@ export interface TranscribeOptions {
   prompt?: string;
   cleanupMode?: CleanupMode;
   writingStyle?: WritingStyle;
+  styleProfile?: StyleProfileInput | StyleProfile | ExternalStyleProfileLike;
+  styleProfiles?: StyleProfilesConfig;
   removeFillers?: boolean;
   fixPunctuation?: boolean;
   autoCapitalization?: boolean;
@@ -202,9 +326,14 @@ export interface CleanupStats {
   punctuationFixed: boolean;
   appliedDictionaryIds: string[];
   appliedSnippetIds: string[];
+  styleProfileApplied?: StyleProfileCategory;
 }
 
 export interface CleanupOptions {
+  writingStyle?: WritingStyle;
+  styleProfile?: StyleProfileInput | StyleProfile | ExternalStyleProfileLike;
+  styleProfiles?: StyleProfilesConfig;
+  appContext?: AppContext;
   removeFillers?: boolean;
   fixPunctuation?: boolean;
   autoCapitalization?: boolean;
@@ -343,6 +472,765 @@ const STUTTER_WORDS = new Set([
   'could',
   'should',
 ]);
+
+const STYLE_PROFILE_CATEGORIES: readonly StyleProfileCategory[] = [
+  'personal_message',
+  'work',
+  'email',
+  'orders',
+  'ais',
+];
+
+const STYLE_PROFILE_DETECTION_ORDER: readonly StyleProfileCategory[] = [
+  'ais',
+  'email',
+  'work',
+  'personal_message',
+  'orders',
+];
+
+const STYLE_PROFILE_ALIASES: Record<string, StyleProfileCategory> = {
+  personal_message: 'personal_message',
+  'personal-message': 'personal_message',
+  'personal message': 'personal_message',
+  personal_messaging: 'personal_message',
+  'personal messages': 'personal_message',
+  personal: 'personal_message',
+  messages: 'personal_message',
+  work: 'work',
+  work_message: 'work',
+  work_messages: 'work',
+  'work messages': 'work',
+  'work message': 'work',
+  email: 'email',
+  'e-mail': 'email',
+  mail: 'email',
+  orders: 'orders',
+  order: 'orders',
+  others: 'orders',
+  other: 'orders',
+  ais: 'ais',
+  ai: 'ais',
+  ai_prompts: 'ais',
+  'ai prompts': 'ais',
+};
+
+const EMAIL_NON_NAME_WORDS = new Set([
+  'i',
+  'we',
+  'you',
+  'it',
+  'that',
+  'this',
+  'they',
+  'he',
+  'she',
+  'there',
+  'here',
+  'please',
+  'if',
+  'when',
+  'so',
+  'but',
+  'and',
+  'for',
+  'to',
+  'let',
+  'lets',
+  "let's",
+  'just',
+  'could',
+  'would',
+  'can',
+  'will',
+  'have',
+  'see',
+  'talk',
+  'call',
+]);
+
+export const DEFAULT_STYLE_PROFILES: Readonly<Record<StyleProfileCategory, Readonly<StyleProfile>>> = {
+  personal_message: {
+    id: 'personal_message',
+    name: 'Personal Message',
+    description: 'Warm, conversational phrasing with light punctuation for personal messaging apps.',
+    enabled: true,
+    writingStyle: 'casual',
+    tone: 'casual',
+    removeFillers: true,
+    fixPunctuation: true,
+    autoCapitalization: true,
+    smartFormatting: true,
+    spokenPunctuation: 'safe',
+    appendTrailingPeriod: false,
+    promptInstructions:
+      'Format as a warm, natural personal message. Keep contractions and conversational flow, use light punctuation, and avoid stiff trailing periods on casual messages.',
+    bundleIds: [
+      'com.apple.MobileSMS',
+      'net.whatsapp.WhatsApp',
+      'ru.keepcoder.Telegram',
+      'com.tdesktop.Telegram',
+      'org.whispersystems.signal-desktop',
+      'com.facebook.archon',
+      'im.beeper',
+      'com.discordapp.Discord',
+      'com.hnc.Discord',
+      'com.tencent.xinWeChat',
+      'com.kishanbagaria.jack',
+    ],
+    appNames: [
+      'messages',
+      'imessage',
+      'whatsapp',
+      'telegram',
+      'signal',
+      'messenger',
+      'wechat',
+      'beeper',
+      'discord',
+      'texts',
+      'viber',
+      'line',
+      'kakao',
+      'nachrichten',
+    ],
+    domains: [
+      'web.whatsapp.com',
+      'messages.google.com',
+      'messages.android.com',
+      'web.telegram.org',
+      'messenger.com',
+      'discord.com',
+      'chat.beeper.com',
+      'instagram.com',
+      'x.com',
+      'twitter.com',
+      'facebook.com',
+      'reddit.com',
+      'voice.google.com',
+    ],
+  },
+  work: {
+    id: 'work',
+    name: 'Work',
+    description: 'Clear, concise, collegial formatting for workplace chat and collaboration tools.',
+    enabled: true,
+    writingStyle: 'natural',
+    tone: 'natural',
+    removeFillers: true,
+    fixPunctuation: true,
+    autoCapitalization: true,
+    smartFormatting: true,
+    spokenPunctuation: 'safe',
+    appendTrailingPeriod: true,
+    promptInstructions:
+      'Format cleanly for workplace messaging and collaboration tools. Keep phrasing concise, clear, and collegial, preserving @mentions, #channels, and technical terms.',
+    bundleIds: [
+      'com.tinyspeck.slackmacgap',
+      'com.slack.Slack',
+      'com.microsoft.teams',
+      'com.microsoft.teams2',
+      'us.zoom.xos',
+      'com.cisco.webexmeetingsapp',
+      'com.linear',
+      'notion.id',
+      'com.notion.id',
+    ],
+    appNames: [
+      'slack',
+      'microsoft teams',
+      'teams',
+      'msteams',
+      'zoom',
+      'webex',
+      'google meet',
+      'google chat',
+      'ringcentral',
+      'dialpad',
+      'mattermost',
+      'zulip',
+      'rocketchat',
+      'lark',
+      'linear',
+      'jira',
+      'asana',
+      'monday',
+      'clickup',
+      'notion',
+    ],
+    domains: [
+      'app.slack.com',
+      'slack.com',
+      'teams.microsoft.com',
+      'chat.google.com',
+      'meet.google.com',
+      'app.zoom.us',
+      'linear.app',
+      'notion.so',
+      'atlassian.net',
+      'intercom.com',
+    ],
+  },
+  email: {
+    id: 'email',
+    name: 'Email',
+    description: 'Polished prose with clean greeting, paragraph structure, and sign-off formatting.',
+    enabled: true,
+    writingStyle: 'email',
+    tone: 'formal',
+    removeFillers: true,
+    fixPunctuation: true,
+    autoCapitalization: true,
+    smartFormatting: true,
+    spokenPunctuation: 'safe',
+    appendTrailingPeriod: true,
+    formatEmailStructure: true,
+    promptInstructions:
+      'Format as a well-structured email with proper capitalization, punctuation, greeting separation, clean body paragraphs, and sign-off formatting. Never invent recipients or extra content.',
+    bundleIds: [
+      'com.apple.mail',
+      'com.microsoft.Outlook',
+      'com.google.Gmail',
+      'com.superhuman.electron',
+      'com.mimestream.Mimestream',
+      'org.mozilla.thunderbird',
+      'com.readdle.SparkDesktop',
+      'com.readdle.smartemail-Mac',
+      'com.frontapp.Front',
+      'com.hey.app.desktop',
+      'com.mailspring.mailspring',
+      'io.canarymail.mac',
+    ],
+    appNames: [
+      'mail',
+      'apple mail',
+      'outlook',
+      'microsoft outlook',
+      'gmail',
+      'superhuman',
+      'mimestream',
+      'thunderbird',
+      'spark',
+      'front',
+      'hey',
+      'fastmail',
+      'proton mail',
+      'canary mail',
+    ],
+    domains: [
+      'mail.google.com',
+      'mail.superhuman.com',
+      'outlook.live.com',
+      'outlook.office.com',
+      'outlook.office365.com',
+      'mail.yahoo.com',
+      'mail.proton.me',
+      'app.fastmail.com',
+      'app.hey.com',
+      'app.frontapp.com',
+      'app.shortwave.com',
+    ],
+  },
+  orders: {
+    id: 'orders',
+    name: 'Orders',
+    description: 'Structured, concise accuracy for order entries, line items, and operational notes.',
+    enabled: true,
+    writingStyle: 'concise',
+    tone: 'concise',
+    removeFillers: true,
+    fixPunctuation: true,
+    autoCapitalization: true,
+    smartFormatting: true,
+    spokenPunctuation: 'safe',
+    appendTrailingPeriod: true,
+    formatOrderItems: true,
+    promptInstructions:
+      'Format concisely and accurately for order entries, tickets, and operational notes. Preserve exact quantities, prices, SKUs, order numbers, dates, and addresses, using clean line breaks or bullet items for multi-item lists.',
+    bundleIds: [
+      'com.shopify.pos',
+      'com.squareup.Square',
+      'com.salesforce.Salesforce',
+      'com.zendesk.Zendesk',
+      'com.amazon.Amazon',
+      'com.doordash.DoorDash',
+    ],
+    appNames: [
+      'shopify',
+      'square',
+      'toast',
+      'salesforce',
+      'zendesk',
+      'shipstation',
+      'netsuite',
+      'sap',
+      'woocommerce',
+      'orders',
+      'amazon',
+      'doordash',
+      'uber eats',
+      'ubereats',
+      'instacart',
+    ],
+    domains: [
+      'admin.shopify.com',
+      'shopify.com',
+      'squareup.com',
+      'salesforce.com',
+      'zendesk.com',
+      'shipstation.com',
+      'sellercentral.amazon.com',
+      'amazon.com',
+      'doordash.com',
+      'ubereats.com',
+      'instacart.com',
+    ],
+  },
+  ais: {
+    id: 'ais',
+    name: 'AIs',
+    description: 'Technical, prompt-ready clarity preserving code identifiers, paths, and CLI flags.',
+    enabled: true,
+    writingStyle: 'technical',
+    tone: 'technical',
+    removeFillers: true,
+    fixPunctuation: true,
+    autoCapitalization: true,
+    smartFormatting: true,
+    spokenPunctuation: 'safe',
+    appendTrailingPeriod: true,
+    preserveCodeTokens: true,
+    promptInstructions:
+      'Format as a clear, direct AI prompt or technical note. Preserve exact file paths, code identifiers (camelCase/snake_case), CLI flags, and structured instructions. Never answer the prompt.',
+    bundleIds: [
+      'com.openai.chat',
+      'com.openai.codex',
+      'com.anthropic.claudefordesktop',
+      'com.todesktop.230313mzl4w4u92',
+      'com.exafunction.windsurf',
+      'com.microsoft.VSCode',
+      'ai.perplexity.perplexity-mac',
+      'dev.warp.Warp-Stable',
+      'com.mitchellh.ghostty',
+      'com.apple.Terminal',
+      'com.googlecode.iterm2',
+      'net.kovidgoyal.kitty',
+      'io.alacritty',
+      'com.github.wez.wezterm',
+    ],
+    appNames: [
+      'chatgpt',
+      'claude',
+      'cursor',
+      'windsurf',
+      'copilot',
+      'gemini',
+      'perplexity',
+      'codex',
+      'devin',
+      'antigravity',
+      't3 chat',
+      't3 code',
+      'zed',
+      'terminal',
+      'iterm',
+      'iterm2',
+      'warp',
+      'ghostty',
+      'kitty',
+      'alacritty',
+      'wezterm',
+      'vs code',
+      'vscode',
+      'visual studio code',
+      'code',
+      'ollama',
+      'lm studio',
+      'typingmind',
+    ],
+    domains: [
+      'chatgpt.com',
+      'chat.openai.com',
+      'claude.ai',
+      'console.anthropic.com',
+      'platform.claude.com',
+      'platform.openai.com',
+      'gemini.google.com',
+      'aistudio.google.com',
+      'perplexity.ai',
+      'perplexity.com',
+      'cursor.com',
+      'v0.dev',
+      'v0.app',
+      'bolt.new',
+      'lovable.dev',
+      'replit.com',
+      't3.chat',
+      'chat.deepseek.com',
+      'openrouter.ai',
+      'notebooklm.google.com',
+      'copilot.microsoft.com',
+    ],
+  },
+};
+
+export function normalizeStyleProfileId(
+  value?: string | null,
+): StyleProfileCategory | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized) return undefined;
+  return STYLE_PROFILE_ALIASES[normalized];
+}
+
+function extractUrlHost(url?: string | null): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).hostname.toLowerCase();
+  } catch {
+    const cleaned = trimmed.replace(/^https?:\/\//i, '').split('/')[0]?.split(':')[0]?.toLowerCase();
+    return cleaned || null;
+  }
+}
+
+function matchesTokenBoundary(haystack: string, needle: string): boolean {
+  const lowerHaystack = haystack.toLowerCase().trim();
+  const lowerNeedle = needle.toLowerCase().trim();
+  if (!lowerHaystack || !lowerNeedle) return false;
+  if (lowerHaystack === lowerNeedle) return true;
+  const regex = buildBoundaryRegex(lowerNeedle, { wholeWord: true, flags: 'iu' });
+  return regex.test(lowerHaystack);
+}
+
+function matchesDomain(host: string, domain: string): boolean {
+  const lowerDomain = domain.toLowerCase().trim();
+  if (!lowerDomain) return false;
+  return host === lowerDomain || host.endsWith(`.${lowerDomain}`);
+}
+
+function matchesProfileContext(
+  profile: { bundleIds?: string[]; domains?: string[]; appNames?: string[] },
+  context: {
+    bundleId: string;
+    appName: string;
+    processName: string;
+    windowTitle: string;
+    urlHost: string | null;
+  },
+): boolean {
+  if (context.bundleId && profile.bundleIds) {
+    for (const candidate of profile.bundleIds) {
+      const norm = candidate.trim().toLowerCase();
+      if (norm && (context.bundleId === norm || context.bundleId.startsWith(`${norm}.`))) {
+        return true;
+      }
+    }
+  }
+
+  if (context.urlHost && profile.domains) {
+    for (const domain of profile.domains) {
+      if (matchesDomain(context.urlHost, domain)) {
+        return true;
+      }
+    }
+  }
+
+  if (profile.appNames) {
+    for (const name of profile.appNames) {
+      if (
+        (context.appName && matchesTokenBoundary(context.appName, name)) ||
+        (context.processName && matchesTokenBoundary(context.processName, name))
+      ) {
+        return true;
+      }
+      if (context.windowTitle && name.trim().length >= 3 && matchesTokenBoundary(context.windowTitle, name)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Detect which built-in StyleProfile category best matches the active application context.
+ */
+export function detectStyleProfileFromContext(
+  appContext?: AppContext | null,
+  styleProfiles?: StyleProfilesConfig,
+): StyleProfileCategory | undefined {
+  if (!appContext) return undefined;
+
+  const normalizedContext = {
+    bundleId: (appContext.bundleId ?? '').trim().toLowerCase(),
+    appName: (appContext.appName ?? '').trim().toLowerCase(),
+    processName: (appContext.processName ?? '').trim().toLowerCase(),
+    windowTitle: (appContext.windowTitle ?? '').trim().toLowerCase(),
+    urlHost: extractUrlHost(appContext.url),
+  };
+
+  if (
+    !normalizedContext.bundleId &&
+    !normalizedContext.appName &&
+    !normalizedContext.processName &&
+    !normalizedContext.windowTitle &&
+    !normalizedContext.urlHost
+  ) {
+    return undefined;
+  }
+
+  // 1. Check user-configured app/domain/bundle overrides first.
+  if (styleProfiles) {
+    const entries = normalizeStyleProfilesEntries(styleProfiles);
+    for (const { category, override } of entries) {
+      if (override.enabled === false) continue;
+      const bundleIds = override.bundleIds ?? override.appBundleIds;
+      const domains = override.domains ?? override.urlPatterns;
+      if (
+        matchesProfileContext(
+          {
+            bundleIds,
+            domains,
+            appNames: override.appNames,
+          },
+          normalizedContext,
+        )
+      ) {
+        return category;
+      }
+    }
+  }
+
+  // 2. Fall back to built-in app/domain/title rules.
+  const disabledSet = new Set<StyleProfileCategory>();
+  if (styleProfiles) {
+    for (const { category, override } of normalizeStyleProfilesEntries(styleProfiles)) {
+      if (override.enabled === false) {
+        disabledSet.add(category);
+      }
+    }
+  }
+
+  for (const category of STYLE_PROFILE_DETECTION_ORDER) {
+    if (disabledSet.has(category)) continue;
+    const base = DEFAULT_STYLE_PROFILES[category];
+    if (matchesProfileContext(base, normalizedContext)) {
+      return category;
+    }
+  }
+
+  return undefined;
+}
+
+function normalizeStyleProfilesEntries(
+  styleProfiles: StyleProfilesConfig,
+): Array<{ category: StyleProfileCategory; override: StyleProfileOverride }> {
+  if (Array.isArray(styleProfiles)) {
+    const out: Array<{ category: StyleProfileCategory; override: StyleProfileOverride }> = [];
+    const sorted = [...styleProfiles].sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+    for (const item of sorted) {
+      if (!item || typeof item !== 'object') continue;
+      const category =
+        normalizeStyleProfileId(item.category) ??
+        normalizeStyleProfileId(item.id) ??
+        normalizeStyleProfileId(item.name);
+      if (category) {
+        out.push({ category, override: item });
+      }
+    }
+    return out;
+  }
+
+  const out: Array<{ category: StyleProfileCategory; override: StyleProfileOverride }> = [];
+  for (const [key, value] of Object.entries(styleProfiles)) {
+    if (!value || typeof value !== 'object') continue;
+    const category =
+      normalizeStyleProfileId(key) ??
+      normalizeStyleProfileId(value.category) ??
+      normalizeStyleProfileId(value.id);
+    if (category) {
+      out.push({ category, override: value });
+    }
+  }
+  return out;
+}
+
+function findOverrideForCategory(
+  styleProfiles: StyleProfilesConfig | undefined,
+  category: StyleProfileCategory,
+): StyleProfileOverride | undefined {
+  if (!styleProfiles) return undefined;
+  for (const entry of normalizeStyleProfilesEntries(styleProfiles)) {
+    if (entry.category === category) {
+      return entry.override;
+    }
+  }
+  return undefined;
+}
+
+function adaptExternalStyleProfile(
+  base: Readonly<StyleProfile>,
+  raw: StyleProfileOverride | ExternalStyleProfileLike,
+): StyleProfile {
+  const rules = raw.formattingRules;
+  const rawTone = raw.tone;
+  const rawFormality = raw.formality;
+
+  let resolvedTone: StyleTone = base.tone;
+  if (rawFormality === 'very-casual' || rawFormality === 'very_casual') {
+    resolvedTone = 'very_casual';
+  } else if (rawFormality === 'excited') {
+    resolvedTone = 'excited';
+  } else if (rawTone) {
+    resolvedTone = rawTone;
+  } else if (rawFormality === 'casual') {
+    resolvedTone = 'casual';
+  } else if (rawFormality === 'formal') {
+    resolvedTone = 'formal';
+  }
+
+  let resolvedWritingStyle: WritingStyle = base.writingStyle;
+  if (raw.writingStyle) {
+    resolvedWritingStyle = raw.writingStyle;
+  } else if (
+    rawTone === 'natural' ||
+    rawTone === 'formal' ||
+    rawTone === 'casual' ||
+    rawTone === 'concise' ||
+    rawTone === 'technical' ||
+    rawTone === 'email' ||
+    rawTone === 'code'
+  ) {
+    resolvedWritingStyle = rawTone;
+  }
+
+  const promptParts: string[] = [];
+  if (raw.promptInstructions?.trim()) {
+    promptParts.push(raw.promptInstructions.trim());
+  } else {
+    promptParts.push(base.promptInstructions);
+  }
+  if (raw.systemPrompt?.trim()) {
+    promptParts.push(raw.systemPrompt.trim());
+  }
+  if (raw.customPrompt?.trim()) {
+    promptParts.push(raw.customPrompt.trim());
+  }
+  if (raw.lengthPreference === 'brief') {
+    promptParts.push('Keep the output brief and concise.');
+  } else if (raw.lengthPreference === 'detailed') {
+    promptParts.push('Preserve full detail and nuance.');
+  }
+  if (raw.exampleInput && raw.exampleOutput) {
+    promptParts.push(`Example input: "${raw.exampleInput}" -> Example output: "${raw.exampleOutput}".`);
+  } else if (Array.isArray(raw.examples) && raw.examples.length > 0) {
+    const sample = raw.examples[0];
+    if (sample?.input && sample?.output) {
+      promptParts.push(`Example input: "${sample.input}" -> Example output: "${sample.output}".`);
+    }
+  }
+
+  const removeFillers =
+    raw.removeFillers ?? raw.removeFillerWords ?? rules?.removeFillerWords ?? base.removeFillers;
+  const fixPunctuation =
+    raw.fixPunctuation ?? raw.autoPunctuation ?? rules?.autoPunctuation ?? base.fixPunctuation;
+  const autoCapitalization =
+    raw.autoCapitalization ?? rules?.autoCapitalization ?? base.autoCapitalization;
+  const smartFormatting =
+    raw.smartFormatting ?? rules?.smartFormatting ?? base.smartFormatting;
+  const appendTrailingPeriod =
+    raw.appendTrailingPeriod ??
+    (resolvedTone === 'casual' || resolvedTone === 'very_casual' ? false : base.appendTrailingPeriod);
+
+  return {
+    ...base,
+    id: base.id,
+    name: (raw.name as StyleProfileName) ?? base.name,
+    description: raw.description ?? base.description,
+    enabled: raw.enabled ?? base.enabled,
+    writingStyle: resolvedWritingStyle,
+    tone: resolvedTone,
+    removeFillers,
+    fixPunctuation,
+    autoCapitalization,
+    smartFormatting,
+    spokenPunctuation: raw.spokenPunctuation ?? base.spokenPunctuation,
+    appendTrailingPeriod,
+    lowercaseOnly: raw.lowercaseOnly ?? base.lowercaseOnly,
+    formatEmailStructure:
+      raw.formatEmailStructure ??
+      (rules?.includeGreeting !== undefined || rules?.includeSignOff !== undefined
+        ? Boolean(rules.includeGreeting || rules.includeSignOff)
+        : base.formatEmailStructure),
+    formatOrderItems:
+      raw.formatOrderItems ?? raw.useLists ?? rules?.useBulletPoints ?? base.formatOrderItems,
+    preserveCodeTokens:
+      raw.preserveCodeTokens ?? rules?.preserveTechnicalTerms ?? base.preserveCodeTokens,
+    promptInstructions: promptParts.join(' '),
+    appNames: raw.appNames ?? (base.appNames ? [...base.appNames] : undefined),
+    bundleIds: raw.bundleIds ?? raw.appBundleIds ?? (base.bundleIds ? [...base.bundleIds] : undefined),
+    domains: raw.domains ?? raw.urlPatterns ?? (base.domains ? [...base.domains] : undefined),
+  };
+}
+
+function mergeStyleProfile(
+  base: Readonly<StyleProfile>,
+  override?: StyleProfileOverride | ExternalStyleProfileLike,
+): StyleProfile {
+  if (!override) {
+    return {
+      ...base,
+      appNames: base.appNames ? [...base.appNames] : undefined,
+      bundleIds: base.bundleIds ? [...base.bundleIds] : undefined,
+      domains: base.domains ? [...base.domains] : undefined,
+    };
+  }
+  return adaptExternalStyleProfile(base, override);
+}
+
+/**
+ * Resolve the active StyleProfile from explicit profile input, overrides, or AppContext.
+ */
+export function resolveStyleProfile(options?: {
+  styleProfile?: StyleProfileInput | StyleProfile | ExternalStyleProfileLike;
+  styleProfiles?: StyleProfilesConfig;
+  appContext?: AppContext | null;
+}): StyleProfile | undefined {
+  if (!options) return undefined;
+
+  const { styleProfile, styleProfiles, appContext } = options;
+
+  if (styleProfile && typeof styleProfile === 'object') {
+    const rawCategory = 'category' in styleProfile ? styleProfile.category : undefined;
+    const id =
+      normalizeStyleProfileId(rawCategory) ??
+      normalizeStyleProfileId(styleProfile.id) ??
+      normalizeStyleProfileId(styleProfile.name) ??
+      'orders';
+    const base = DEFAULT_STYLE_PROFILES[id];
+    const override = findOverrideForCategory(styleProfiles, id);
+    const step1 = override ? mergeStyleProfile(base, override) : mergeStyleProfile(base);
+    const merged = mergeStyleProfile(step1, styleProfile);
+    return merged.enabled === false ? undefined : merged;
+  }
+
+  let category: StyleProfileCategory | undefined;
+  if (typeof styleProfile === 'string') {
+    category = normalizeStyleProfileId(styleProfile);
+    if (!category) return undefined;
+  } else {
+    category = detectStyleProfileFromContext(appContext, styleProfiles);
+  }
+
+  if (!category) return undefined;
+
+  const merged = mergeStyleProfile(
+    DEFAULT_STYLE_PROFILES[category],
+    findOverrideForCategory(styleProfiles, category),
+  );
+  return merged.enabled === false ? undefined : merged;
+}
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1089,13 +1977,38 @@ function endsWithProtectedTokenOrUrl(text: string): boolean {
   return false;
 }
 
+function isProtectedCapitalizationToken(word: string, preserveCodeTokens: boolean): boolean {
+  if (
+    word.startsWith(SNIPPET_SENTINEL_PREFIX) ||
+    /^https?:\/\//i.test(word) ||
+    /^[\w.+-]+@[\w.-]+/.test(word)
+  ) {
+    return true;
+  }
+  if (!preserveCodeTokens) {
+    return false;
+  }
+  return (
+    word.startsWith('`') ||
+    word.startsWith('--') ||
+    /^\.{0,2}\//.test(word) ||
+    /[\\/]/.test(word) ||
+    /^[a-z0-9]+_[a-z0-9_]+/i.test(word) ||
+    /^[a-z]+[A-Z]/.test(word)
+  );
+}
+
 /**
  * Fix punctuation spacing, pronoun casing, sentence capitalization, and optional trailing period.
  * Avoids mutating URLs, email addresses, decimals, abbreviations, and protected snippet tokens.
  */
 export function fixTextPunctuation(
   text: string,
-  options?: { appendTrailingPeriod?: boolean; autoCapitalization?: boolean },
+  options?: {
+    appendTrailingPeriod?: boolean;
+    autoCapitalization?: boolean;
+    preserveCodeTokens?: boolean;
+  },
 ): { text: string; changed: boolean } {
   const original = text;
   if (!text.trim()) {
@@ -1103,6 +2016,7 @@ export function fixTextPunctuation(
   }
 
   const autoCapitalization = options?.autoCapitalization ?? true;
+  const preserveCodeTokens = options?.preserveCodeTokens ?? false;
   let result = normalizeWhitespace(text);
 
   // Remove space before punctuation.
@@ -1125,16 +2039,12 @@ export function fixTextPunctuation(
 
   if (autoCapitalization) {
     // Capitalize standalone "i" pronouns ("i", "i'm", "i've", "i'll", "i'd").
-    result = result.replace(/(?<![A-Za-z0-9_/.@-])\bi(?=(?:'(?:m|ve|ll|d))?\b)/g, 'I');
+    result = result.replace(/(?<![A-Za-z0-9_/.@`-])\bi(?=(?:'(?:m|ve|ll|d))?\b)(?![A-Za-z0-9_/.@`(\[])/g, 'I');
 
-    // Capitalize start of text and start of lines (unless it starts with a protected snippet sentinel, URL, or email).
+    // Capitalize start of text and start of lines (unless it starts with a protected token, URL, email, or code symbol).
     result = result.replace(/(^|\n)([a-z])(\S*)/g, (full, prefix: string, first: string, rest: string) => {
       const word = first + rest;
-      if (
-        word.startsWith(SNIPPET_SENTINEL_PREFIX) ||
-        /^https?:\/\//i.test(word) ||
-        /^[\w.+-]+@[\w.-]+/.test(word)
-      ) {
+      if (isProtectedCapitalizationToken(word, preserveCodeTokens)) {
         return full;
       }
       return `${prefix}${first.toUpperCase()}${rest}`;
@@ -1161,11 +2071,7 @@ export function fixTextPunctuation(
           tokenEnd += 1;
         }
         const nextToken = result.slice(tokenStart, tokenEnd);
-        if (
-          nextToken.startsWith(SNIPPET_SENTINEL_PREFIX) ||
-          /^https?:\/\//i.test(nextToken) ||
-          /^[\w.+-]+@[\w.-]+/.test(nextToken)
-        ) {
+        if (isProtectedCapitalizationToken(nextToken, preserveCodeTokens)) {
           return full;
         }
         return `${punct}${space}${nextFirst.toUpperCase()}`;
@@ -1192,18 +2098,336 @@ export function fixTextPunctuation(
   };
 }
 
+function stripTrailingPeriodIfSafe(text: string): string {
+  const trimmed = text.trimEnd();
+  if (!trimmed.endsWith('.') || trimmed.endsWith('..')) {
+    return text;
+  }
+  const withoutDot = trimmed.slice(0, -1);
+  if (!withoutDot || endsWithProtectedTokenOrUrl(withoutDot)) {
+    return text;
+  }
+  const lastWs = Math.max(
+    withoutDot.lastIndexOf(' '),
+    withoutDot.lastIndexOf('\n'),
+    withoutDot.lastIndexOf('\t'),
+  );
+  const lastWord = withoutDot.slice(lastWs + 1);
+  if (!lastWord || lastWord.length === 1 || /\.[A-Za-z]$/.test(lastWord) || ABBREVIATIONS.has(lastWord.toLowerCase())) {
+    return text;
+  }
+  if (/^(?:https?:\/\/|[\w.+-]+@[\w-]+\.)/i.test(lastWord)) {
+    return text;
+  }
+  return withoutDot;
+}
+
+function replaceTrailingPeriodWithExclamation(text: string): string {
+  const stripped = stripTrailingPeriodIfSafe(text);
+  if (stripped !== text) {
+    return `${stripped}!`;
+  }
+  return text;
+}
+
+function applyLowercasePreservingProtected(text: string): string {
+  return text.replace(/\S+/g, (token) => {
+    if (
+      token.includes(SNIPPET_SENTINEL_PREFIX) ||
+      /^https?:\/\//i.test(token) ||
+      /^[\w.+-]+@[\w.-]+/.test(token)
+    ) {
+      return token;
+    }
+    return token.toLowerCase();
+  });
+}
+
+function applyVeryCasualCasing(text: string): string {
+  let result = text.replace(/(^|\n)([A-Z])(\S*)/g, (full, prefix: string, first: string, rest: string) => {
+    const word = first + rest;
+    if (
+      word.startsWith(SNIPPET_SENTINEL_PREFIX) ||
+      /^https?:\/\//i.test(word) ||
+      /^[\w.+-]+@[\w.-]+/.test(word) ||
+      /^[A-Z]{2,}$/.test(word.replace(/[.,!?;:]+$/, ''))
+    ) {
+      return full;
+    }
+    return `${prefix}${first.toLowerCase()}${rest}`;
+  });
+
+  result = result.replace(/([.!?])(\s+)([A-Z])(\S*)/g, (full, punct: string, space: string, first: string, rest: string) => {
+    const word = first + rest;
+    if (
+      word.startsWith(SNIPPET_SENTINEL_PREFIX) ||
+      /^https?:\/\//i.test(word) ||
+      /^[\w.+-]+@[\w.-]+/.test(word) ||
+      /^[A-Z]{2,}$/.test(word.replace(/[.,!?;:]+$/, ''))
+    ) {
+      return full;
+    }
+    return `${punct}${space}${first.toLowerCase()}${rest}`;
+  });
+
+  return result;
+}
+
+function formatEmailGreetingAndSignoff(text: string, autoCapitalization: boolean): string {
+  let result = text;
+
+  // 1. Separate opening greeting from email body (O(1) slice on the leading greeting).
+  const head = result.slice(0, 80);
+  const greetingMatch = /^(Hi|Hello|Hey|Dear|Good\s+(?:morning|afternoon|evening))(\s+[^,\n.!?:]{1,40})?,\s+/i.exec(
+    head,
+  );
+  if (greetingMatch) {
+    const salutationWord = greetingMatch[1];
+    const hasRecipientName = Boolean(greetingMatch[2]?.trim());
+    const body = result.slice(greetingMatch[0].length);
+    const wordCount = body.trim().split(/\s+/).filter(Boolean).length;
+    const hasMultipleSentences = /[.!?]\s+\S/.test(body);
+    const shouldSplitGreeting =
+      body.length > 0 &&
+      !body.startsWith('\n') &&
+      (hasRecipientName || !/^hey$/i.test(salutationWord)) &&
+      (hasMultipleSentences || wordCount >= 6);
+
+    if (shouldSplitGreeting) {
+      const normalizedGreeting = autoCapitalization
+        ? `${salutationWord[0].toUpperCase()}${salutationWord.slice(1)}${greetingMatch[2] ?? ''},`
+        : `${salutationWord}${greetingMatch[2] ?? ''},`;
+      const formattedBody = autoCapitalization
+        ? body.replace(/^([a-z])(\S*)/, (full, first: string, rest: string) => {
+            const word = first + rest;
+            return isProtectedCapitalizationToken(word, false)
+              ? full
+              : `${first.toUpperCase()}${rest}`;
+          })
+        : body;
+      result = `${normalizedGreeting}\n\n${formattedBody}`;
+    }
+  }
+
+  // 2. Separate closing sign-off from email body (O(1) inspection on last ~160 chars).
+  const tailStart = Math.max(0, result.length - 160);
+  const tail = result.slice(tailStart);
+  const signoffMatch = /([.!?])\s+((?:Best(?:\s+regards)?|Kind\s+regards|Warm\s+regards|Regards|Thanks(?:\s+again)?|Thank\s+you|Sincerely|Cheers|Cordially|Yours\s+truly|Respectfully),)(?:\s+([^\n]{1,80}))?$/i.exec(
+    tail,
+  );
+  if (signoffMatch && signoffMatch.index !== undefined) {
+    const signoffPhrase = signoffMatch[2];
+    const rawName = (signoffMatch[3] ?? '').trim().replace(/\.$/, '');
+    const nameWords = rawName ? rawName.split(/\s+/) : [];
+    const firstNameWord = nameWords[0]?.toLowerCase().replace(/[^a-z']/g, '') ?? '';
+    const isLikelyClause =
+      nameWords.length > 3 ||
+      (firstNameWord.length > 0 && EMAIL_NON_NAME_WORDS.has(firstNameWord));
+
+    if (!isLikelyClause) {
+      const prefixEnd = tailStart + signoffMatch.index + signoffMatch[1].length;
+      const normalizedSignoff = autoCapitalization
+        ? `${signoffPhrase[0].toUpperCase()}${signoffPhrase.slice(1)}`
+        : signoffPhrase;
+      const normalizedName =
+        rawName && autoCapitalization && !rawName.includes(SNIPPET_SENTINEL_PREFIX)
+          ? nameWords
+              .map((w) => (/^[a-z]/.test(w) ? `${w[0].toUpperCase()}${w.slice(1)}` : w))
+              .join(' ')
+          : rawName;
+      const signoffBlock = normalizedName
+        ? `${normalizedSignoff}\n${normalizedName}`
+        : normalizedSignoff;
+      result = `${result.slice(0, prefixEnd)}\n\n${signoffBlock}`;
+    }
+  }
+
+  return result;
+}
+
+function preprocessOrderItems(text: string): string {
+  if (!/\b(?:next|new|add)\s+item\b/i.test(text)) {
+    return text;
+  }
+  return text.replace(/\s*\b(?:next|new|add)\s+item\b[,:]?\s*/gi, '\n- ');
+}
+
+function formatOrderBulletLines(text: string, autoCapitalization: boolean): string {
+  if (!text.includes('\n- ')) {
+    return text;
+  }
+  return text
+    .split('\n')
+    .map((line) => {
+      if (!line.startsWith('- ')) return line;
+      const body = line.slice(2).trim();
+      if (!body) return line;
+      const capitalized = autoCapitalization
+        ? body.replace(/^([a-z])(\S*)/, (full, first: string, rest: string) =>
+            isProtectedCapitalizationToken(first + rest, false)
+              ? full
+              : `${first.toUpperCase()}${rest}`,
+          )
+        : body;
+      return `- ${capitalized}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Apply StyleProfile formatting rules (Personal Message, Work, Email, Orders, AIs)
+ * deterministically while preserving protected snippet tokens, URLs, and email addresses.
+ */
+export function applyStyleProfileTransform(
+  text: string,
+  profile: StyleProfile,
+  options?: {
+    appendTrailingPeriod?: boolean;
+    autoCapitalization?: boolean;
+    smartFormatting?: boolean;
+  },
+): { text: string; changed: boolean } {
+  const original = text;
+  if (!text.trim() || profile.enabled === false) {
+    return { text, changed: false };
+  }
+
+  let result = text;
+  const effectiveAutoCap =
+    options?.autoCapitalization ??
+    (profile.lowercaseOnly || profile.tone === 'very_casual' ? false : profile.autoCapitalization);
+  const effectiveAppendPeriod = options?.appendTrailingPeriod ?? profile.appendTrailingPeriod;
+  const effectiveSmartFormatting = options?.smartFormatting ?? profile.smartFormatting;
+
+  if (profile.id === 'email' && profile.formatEmailStructure !== false && !profile.lowercaseOnly && profile.tone !== 'very_casual') {
+    result = formatEmailGreetingAndSignoff(result, effectiveAutoCap);
+  }
+
+  if (profile.id === 'orders' && profile.formatOrderItems !== false && effectiveSmartFormatting) {
+    result = formatOrderBulletLines(result, effectiveAutoCap);
+  }
+
+  if (profile.tone === 'excited') {
+    result = replaceTrailingPeriodWithExclamation(result);
+  } else if (!effectiveAppendPeriod) {
+    result = stripTrailingPeriodIfSafe(result);
+  }
+
+  if (profile.lowercaseOnly) {
+    result = applyLowercasePreservingProtected(result);
+  } else if (profile.tone === 'very_casual') {
+    result = applyVeryCasualCasing(result);
+  }
+
+  return {
+    text: result,
+    changed: result !== original,
+  };
+}
+
+interface EffectiveCleanupSettings {
+  profile?: StyleProfile;
+  removeFillers: boolean;
+  fixPunctuation: boolean;
+  autoCapitalization: boolean;
+  smartFormatting: boolean;
+  spokenPunctuation: SpokenPunctuationMode;
+  appendTrailingPeriod: boolean;
+  writingStyle?: WritingStyle;
+  preserveCodeTokens: boolean;
+}
+
+function resolveEffectiveCleanupSettings(params: {
+  profile?: StyleProfile;
+  profileOverride?: StyleProfileOverride;
+  config?: {
+    removeFillers?: boolean;
+    fixPunctuation?: boolean;
+    autoCapitalization?: boolean;
+    smartFormatting?: boolean;
+    spokenPunctuation?: SpokenPunctuationMode;
+    appendTrailingPeriod?: boolean;
+    writingStyle?: WritingStyle;
+  };
+  options?: {
+    removeFillers?: boolean;
+    fixPunctuation?: boolean;
+    autoCapitalization?: boolean;
+    smartFormatting?: boolean;
+    spokenPunctuation?: SpokenPunctuationMode;
+    appendTrailingPeriod?: boolean;
+    writingStyle?: WritingStyle;
+  };
+}): EffectiveCleanupSettings {
+  const { profile, profileOverride, config, options } = params;
+  const isVeryCasual = profile?.lowercaseOnly === true || profile?.tone === 'very_casual';
+
+  const removeFillers =
+    options?.removeFillers ?? profileOverride?.removeFillers ?? config?.removeFillers ?? profile?.removeFillers ?? true;
+  const fixPunctuation =
+    options?.fixPunctuation ?? profileOverride?.fixPunctuation ?? config?.fixPunctuation ?? profile?.fixPunctuation ?? true;
+  const autoCapitalization =
+    options?.autoCapitalization ??
+    profileOverride?.autoCapitalization ??
+    (isVeryCasual ? false : undefined) ??
+    config?.autoCapitalization ??
+    profile?.autoCapitalization ??
+    true;
+  const smartFormatting =
+    options?.smartFormatting ??
+    profileOverride?.smartFormatting ??
+    config?.smartFormatting ??
+    profile?.smartFormatting ??
+    true;
+  const spokenPunctuation: SpokenPunctuationMode =
+    options?.spokenPunctuation ??
+    profileOverride?.spokenPunctuation ??
+    config?.spokenPunctuation ??
+    profile?.spokenPunctuation ??
+    (smartFormatting ? 'safe' : 'off');
+  const appendTrailingPeriod =
+    options?.appendTrailingPeriod ??
+    profile?.appendTrailingPeriod ??
+    config?.appendTrailingPeriod ??
+    true;
+  const writingStyle = options?.writingStyle ?? profile?.writingStyle ?? config?.writingStyle;
+  const preserveCodeTokens =
+    profile?.preserveCodeTokens === true ||
+    profile?.id === 'ais' ||
+    writingStyle === 'technical' ||
+    writingStyle === 'code';
+
+  return {
+    profile,
+    removeFillers,
+    fixPunctuation,
+    autoCapitalization,
+    smartFormatting,
+    spokenPunctuation,
+    appendTrailingPeriod,
+    writingStyle,
+    preserveCodeTokens,
+  };
+}
+
 /**
  * Deterministic rule-based cleanup pipeline:
- * spoken formatting -> filler/stutter removal -> dictionary -> snippets -> punctuation -> restore snippets.
+ * spoken formatting -> filler/stutter removal -> dictionary -> snippets -> punctuation -> style profile -> restore snippets.
  */
 export function cleanupTranscript(rawText: string, options?: CleanupOptions): CleanupResult {
-  const removeFillers = options?.removeFillers ?? true;
-  const fixPunctuation = options?.fixPunctuation ?? true;
-  const autoCapitalization = options?.autoCapitalization ?? true;
-  const smartFormatting = options?.smartFormatting ?? true;
-  const spokenPunctuation: SpokenPunctuationMode =
-    options?.spokenPunctuation ?? (smartFormatting ? 'safe' : 'off');
-  const appendTrailingPeriod = options?.appendTrailingPeriod ?? true;
+  const profile = resolveStyleProfile({
+    styleProfile: options?.styleProfile,
+    styleProfiles: options?.styleProfiles,
+    appContext: options?.appContext,
+  });
+  const profileOverride = profile
+    ? findOverrideForCategory(options?.styleProfiles, profile.id)
+    : undefined;
+  const effective = resolveEffectiveCleanupSettings({
+    profile,
+    profileOverride,
+    options,
+  });
 
   let working = normalizeWhitespace(rawText);
   if (!working) {
@@ -1219,17 +2443,18 @@ export function cleanupTranscript(rawText: string, options?: CleanupOptions): Cl
         punctuationFixed: false,
         appliedDictionaryIds: [],
         appliedSnippetIds: [],
+        ...(profile ? { styleProfileApplied: profile.id } : {}),
       },
     };
   }
 
-  if (smartFormatting && spokenPunctuation !== 'off') {
-    working = applySpokenFormatting(working, spokenPunctuation);
+  if (effective.smartFormatting && effective.spokenPunctuation !== 'off') {
+    working = applySpokenFormatting(working, effective.spokenPunctuation);
   }
 
   let fillersRemoved = 0;
   let stuttersRemoved = 0;
-  if (removeFillers) {
+  if (effective.removeFillers) {
     const fillerRes = removeFillerWords(working);
     working = fillerRes.text;
     fillersRemoved = fillerRes.count;
@@ -1242,19 +2467,34 @@ export function cleanupTranscript(rawText: string, options?: CleanupOptions): Cl
   const snippetRes = applySnippets(working, options?.snippets);
   working = snippetRes.text;
 
+  const trimmedBeforePunct = working.trim();
+  const isSingleSnippet =
+    snippetRes.tokens.size === 1 && snippetRes.tokens.has(trimmedBeforePunct);
+
+  if (!isSingleSnippet && profile?.id === 'orders' && profile.formatOrderItems !== false && effective.smartFormatting) {
+    working = preprocessOrderItems(working);
+  }
+
   let punctuationFixed = false;
-  if ((fixPunctuation || autoCapitalization) && working) {
-    // If the entire text is a single standalone snippet token, preserve it verbatim.
-    const trimmed = working.trim();
-    const isSingleSnippet =
-      snippetRes.tokens.size === 1 && snippetRes.tokens.has(trimmed);
-    if (!isSingleSnippet) {
-      const punctRes = fixTextPunctuation(working, {
-        appendTrailingPeriod: fixPunctuation ? appendTrailingPeriod : false,
-        autoCapitalization,
-      });
-      working = punctRes.text;
-      punctuationFixed = punctRes.changed;
+  if ((effective.fixPunctuation || effective.autoCapitalization) && working && !isSingleSnippet) {
+    const punctRes = fixTextPunctuation(working, {
+      appendTrailingPeriod: effective.fixPunctuation ? effective.appendTrailingPeriod : false,
+      autoCapitalization: effective.autoCapitalization,
+      preserveCodeTokens: effective.preserveCodeTokens,
+    });
+    working = punctRes.text;
+    punctuationFixed = punctRes.changed;
+  }
+
+  if (profile && !isSingleSnippet && working) {
+    const styleRes = applyStyleProfileTransform(working, profile, {
+      appendTrailingPeriod: options?.appendTrailingPeriod,
+      autoCapitalization: options?.autoCapitalization,
+      smartFormatting: effective.smartFormatting,
+    });
+    working = styleRes.text;
+    if (styleRes.changed) {
+      punctuationFixed = true;
     }
   }
 
@@ -1272,6 +2512,7 @@ export function cleanupTranscript(rawText: string, options?: CleanupOptions): Cl
       punctuationFixed,
       appliedDictionaryIds: dictRes.appliedIds,
       appliedSnippetIds: snippetRes.appliedIds,
+      ...(profile ? { styleProfileApplied: profile.id } : {}),
     },
   };
 }
@@ -1443,6 +2684,8 @@ export class Transcriber {
     const cleanupResult = await this.cleanupText(sttOutput.rawText, {
       cleanupMode: options.cleanupMode,
       writingStyle: options.writingStyle,
+      styleProfile: options.styleProfile,
+      styleProfiles: options.styleProfiles,
       removeFillers: options.removeFillers,
       fixPunctuation: options.fixPunctuation,
       autoCapitalization: options.autoCapitalization,
@@ -1481,6 +2724,8 @@ export class Transcriber {
     options: {
       cleanupMode?: CleanupMode;
       writingStyle?: WritingStyle;
+      styleProfile?: StyleProfileInput | StyleProfile | ExternalStyleProfileLike;
+      styleProfiles?: StyleProfilesConfig;
       removeFillers?: boolean;
       fixPunctuation?: boolean;
       autoCapitalization?: boolean;
@@ -1499,19 +2744,20 @@ export class Transcriber {
     const mode = options.cleanupMode ?? this.config.cleanupMode ?? 'hybrid';
     const dictionary = options.dictionary ?? this.config.dictionary ?? [];
     const snippets = options.snippets ?? this.config.snippets ?? [];
-    const removeFillers = options.removeFillers ?? this.config.removeFillers ?? true;
-    const fixPunctuation = options.fixPunctuation ?? this.config.fixPunctuation ?? true;
-    const autoCapitalization =
-      options.autoCapitalization ?? this.config.autoCapitalization ?? true;
-    const smartFormatting = options.smartFormatting ?? this.config.smartFormatting ?? true;
-    const writingStyle = options.writingStyle ?? this.config.writingStyle;
+    const styleProfiles = options.styleProfiles ?? this.config.styleProfiles;
+    const profile = resolveStyleProfile({
+      styleProfile: options.styleProfile ?? this.config.styleProfile,
+      styleProfiles,
+      appContext: options.appContext,
+    });
+    const profileOverride = profile ? findOverrideForCategory(styleProfiles, profile.id) : undefined;
+    const effective = resolveEffectiveCleanupSettings({
+      profile,
+      profileOverride,
+      config: this.config,
+      options,
+    });
     const customPrompt = options.customPrompt ?? this.config.customPrompt;
-    const spokenPunctuation =
-      options.spokenPunctuation ??
-      this.config.spokenPunctuation ??
-      (smartFormatting ? 'safe' : 'off');
-    const appendTrailingPeriod =
-      options.appendTrailingPeriod ?? this.config.appendTrailingPeriod ?? true;
 
     const normalizedRaw = normalizeWhitespace(rawText);
     if (!normalizedRaw) {
@@ -1527,6 +2773,7 @@ export class Transcriber {
           punctuationFixed: false,
           appliedDictionaryIds: [],
           appliedSnippetIds: [],
+          ...(profile ? { styleProfileApplied: profile.id } : {}),
         },
       };
     }
@@ -1552,7 +2799,7 @@ export class Transcriber {
 
     // Fast path: if the filler-cleaned utterance is an exact snippet trigger, expand immediately
     // without paying an LLM round-trip.
-    const preFillerRes = removeFillers
+    const preFillerRes = effective.removeFillers
       ? removeFillerWords(normalizedRaw)
       : { text: normalizedRaw, count: 0, stuttersRemoved: 0 };
     const exactMatchCheck = applySnippets(
@@ -1572,6 +2819,7 @@ export class Transcriber {
           punctuationFixed: false,
           appliedDictionaryIds: [],
           appliedSnippetIds: exactMatchCheck.appliedIds,
+          ...(profile ? { styleProfileApplied: profile.id } : {}),
         },
       };
     }
@@ -1583,11 +2831,12 @@ export class Transcriber {
       try {
         const llmCleaned = await this.runLlmCleanup(normalizedRaw, {
           target: llmTarget,
-          removeFillers,
-          fixPunctuation,
-          autoCapitalization,
-          smartFormatting,
-          writingStyle,
+          removeFillers: effective.removeFillers,
+          fixPunctuation: effective.fixPunctuation,
+          autoCapitalization: effective.autoCapitalization,
+          smartFormatting: effective.smartFormatting,
+          writingStyle: effective.writingStyle,
+          styleProfile: profile,
           customPrompt,
           dictionary,
           appContext: options.appContext,
@@ -1602,12 +2851,30 @@ export class Transcriber {
         // If the entire output reduced to a single snippet with an LLM-added trailing period,
         // strip that stray period so emails/URLs/signatures stay clean.
         let finalText = snippetRes.text.trim();
+        const isSingleSnippet =
+          snippetRes.tokens.size === 1 &&
+          snippetRes.tokens.has(finalText.replace(/\.$/, ''));
         if (snippetRes.tokens.size === 1) {
           const onlyToken = Array.from(snippetRes.tokens.keys())[0];
           if (finalText === `${onlyToken}.` && !normalizedRaw.endsWith('.')) {
             finalText = onlyToken;
           }
         }
+
+        // Enforce deterministic casing / trailing-period style profile constraints after LLM cleanup.
+        if (profile && !isSingleSnippet) {
+          if (profile.lowercaseOnly) {
+            finalText = applyLowercasePreservingProtected(finalText);
+          } else if (profile.tone === 'very_casual') {
+            finalText = applyVeryCasualCasing(finalText);
+          }
+          if (!effective.appendTrailingPeriod && options.appendTrailingPeriod !== true) {
+            finalText = stripTrailingPeriodIfSafe(finalText);
+          } else if (profile.tone === 'excited') {
+            finalText = replaceTrailingPeriodWithExclamation(finalText);
+          }
+        }
+
         finalText = restoreSnippetTokens(finalText, snippetRes.tokens);
 
         return {
@@ -1619,9 +2886,10 @@ export class Transcriber {
             stuttersRemoved: 0,
             dictionaryReplacements: dictRes.count,
             snippetExpansions: snippetRes.count,
-            punctuationFixed: fixPunctuation,
+            punctuationFixed: effective.fixPunctuation,
             appliedDictionaryIds: dictRes.appliedIds,
             appliedSnippetIds: snippetRes.appliedIds,
+            ...(profile ? { styleProfileApplied: profile.id } : {}),
           },
         };
       } catch (err) {
@@ -1634,12 +2902,16 @@ export class Transcriber {
     }
 
     return cleanupTranscript(rawText, {
-      removeFillers,
-      fixPunctuation,
-      autoCapitalization,
-      smartFormatting,
-      spokenPunctuation,
-      appendTrailingPeriod,
+      writingStyle: effective.writingStyle,
+      styleProfile: profile,
+      styleProfiles,
+      appContext: options.appContext,
+      removeFillers: effective.removeFillers,
+      fixPunctuation: effective.fixPunctuation,
+      autoCapitalization: effective.autoCapitalization,
+      smartFormatting: effective.smartFormatting,
+      spokenPunctuation: effective.spokenPunctuation,
+      appendTrailingPeriod: effective.appendTrailingPeriod,
       dictionary,
       snippets,
     });
@@ -1971,6 +3243,7 @@ export class Transcriber {
       autoCapitalization: boolean;
       smartFormatting: boolean;
       writingStyle?: WritingStyle;
+      styleProfile?: StyleProfile;
       customPrompt?: string;
       dictionary: DictionaryEntry[];
       appContext?: AppContext;
@@ -1995,6 +3268,14 @@ export class Transcriber {
     }
     if (params.smartFormatting) {
       instructions.push('Apply natural formatting such as line breaks or bullet lists only when clearly dictated.');
+    }
+    if (params.styleProfile) {
+      instructions.push(
+        `Style profile "${params.styleProfile.name}": ${params.styleProfile.promptInstructions}`,
+      );
+      if (params.styleProfile.tone) {
+        instructions.push(`Profile tone: ${params.styleProfile.tone}.`);
+      }
     }
     if (params.writingStyle) {
       instructions.push(`Writing style: ${params.writingStyle}.`);
@@ -2183,16 +3464,23 @@ export function createTranscriberFromSettings(settings: {
     llmProvider?: string;
     llmModel?: string;
     defaultStyle?: WritingStyle;
+    activeStyleCategory?: string;
+    autoSwitchStyleByApp?: boolean;
     removeFillerWords?: boolean;
     autoPunctuation?: boolean;
     autoCapitalization?: boolean;
     smartFormatting?: boolean;
     customPrompt?: string;
   };
+  styles?: {
+    activeCategory?: string;
+    autoSwitchByApp?: boolean;
+    profiles?: StyleProfilesConfig;
+  };
   dictionary?: DictionaryEntry[];
   snippets?: SnippetEntry[];
 }): Transcriber {
-  const { transcription, formatting } = settings;
+  const { transcription, formatting, styles } = settings;
 
   let provider: ProviderPreference = 'auto';
   if (transcription.sttProvider === 'openai') provider = 'openai';
@@ -2214,6 +3502,15 @@ export function createTranscriberFromSettings(settings: {
       : formatting.llmProvider === 'groq'
         ? 'groq'
         : 'auto';
+
+  const autoSwitchStyle =
+    styles?.autoSwitchByApp ?? formatting.autoSwitchStyleByApp ?? true;
+  const activeStyleInput =
+    styles?.activeCategory ?? formatting.activeStyleCategory;
+  const configuredStyleProfile =
+    !autoSwitchStyle && activeStyleInput
+      ? normalizeStyleProfileId(activeStyleInput)
+      : undefined;
 
   return new Transcriber({
     provider,
@@ -2241,6 +3538,8 @@ export function createTranscriberFromSettings(settings: {
     cleanupMode,
     cleanupProvider,
     writingStyle: formatting.defaultStyle,
+    styleProfile: configuredStyleProfile,
+    styleProfiles: styles?.profiles,
     removeFillers: formatting.removeFillerWords ?? true,
     fixPunctuation: formatting.autoPunctuation ?? true,
     autoCapitalization: formatting.autoCapitalization ?? true,

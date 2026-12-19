@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 
 export type ApiProvider = 'openai' | 'groq';
+export type ExtendedKeyId = ApiProvider | 'anthropic' | 'deepgram';
 export type ToneStyle =
   | 'natural'
   | 'casual'
@@ -11,12 +12,40 @@ export type ToneStyle =
   | 'code'
   | 'custom';
 export type HotkeyActivationMode = 'hold' | 'toggle';
+export type T3NoteBotSendMode = 'always' | 'trigger';
+export type T3NoteKind = 'note' | 'task' | 'idea' | 'bug' | 'meeting-note' | 'command';
+export type HotkeyRecordingTarget =
+  | 'primary'
+  | 'toggle'
+  | 'cancel'
+  | 'quickT3Note'
+  | 'callRecording'
+  | 'transformSelection'
+  | 'commandMode';
 
 export interface OpenFlowSettings {
   provider: ApiProvider;
   openaiApiKey: string;
   groqApiKey: string;
+  anthropicApiKey: string;
+  deepgramApiKey: string;
+  customEndpointUrl: string;
+  t3NoteBotEnabled: boolean;
+  t3NoteBotWebhookUrl: string;
+  t3NoteBotToken: string;
+  t3NoteBotProject: string;
+  t3NoteBotKind: T3NoteKind;
+  t3NoteBotTags: string;
+  t3NoteBotSendMode: T3NoteBotSendMode;
+  t3NoteBotTriggerPrefix: string;
+  t3NoteBotIncludeMetadata: boolean;
   hotkey: string;
+  toggleHotkey: string;
+  cancelHotkey: string;
+  quickT3NoteHotkey: string;
+  callRecordingHotkey: string;
+  transformSelectionHotkey: string;
+  commandModeHotkey: string;
   hotkeyMode: HotkeyActivationMode;
   autoPaste: boolean;
   restoreClipboard: boolean;
@@ -38,6 +67,8 @@ export interface SettingsViewProps {
   onChange?: (settings: OpenFlowSettings) => void;
   /** Optional handler to test an API key via main process. */
   onTestConnection?: (provider: ApiProvider, apiKey: string) => Promise<ConnectionTestResult>;
+  /** Optional handler to test the T3 Note Bot webhook URL. */
+  onTestWebhook?: (url: string, token?: string) => Promise<ConnectionTestResult>;
   /** Optional extra CSS class on the root container. */
   className?: string;
 }
@@ -51,7 +82,17 @@ interface BridgeSettingsNamespace {
 
 interface BridgeShortcutsNamespace {
   getAll?: () => Promise<Record<string, string> | null | undefined>;
-  set?: (action: 'pushToTalk' | 'toggleDictation', accelerator: string) => Promise<unknown>;
+  set?: (
+    action:
+      | 'pushToTalk'
+      | 'toggleDictation'
+      | 'cancelKey'
+      | 'quickT3Note'
+      | 'callRecording'
+      | 'transformSelection'
+      | 'commandMode',
+    accelerator: string,
+  ) => Promise<unknown>;
 }
 
 interface GenericSettingsBridge {
@@ -59,6 +100,7 @@ interface GenericSettingsBridge {
   saveSettings?: (settings: OpenFlowSettings) => Promise<void>;
   updateSettings?: (settings: Record<string, unknown>) => Promise<void>;
   testApiKey?: (provider: ApiProvider, apiKey: string) => Promise<ConnectionTestResult>;
+  testWebhook?: (url: string, token?: string) => Promise<ConnectionTestResult>;
   invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
   settings?: BridgeSettingsNamespace;
   shortcuts?: BridgeShortcutsNamespace;
@@ -78,7 +120,25 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   provider: 'groq',
   openaiApiKey: '',
   groqApiKey: '',
+  anthropicApiKey: '',
+  deepgramApiKey: '',
+  customEndpointUrl: '',
+  t3NoteBotEnabled: false,
+  t3NoteBotWebhookUrl: '',
+  t3NoteBotToken: '',
+  t3NoteBotProject: '',
+  t3NoteBotKind: 'note',
+  t3NoteBotTags: '',
+  t3NoteBotSendMode: 'always',
+  t3NoteBotTriggerPrefix: 'note:',
+  t3NoteBotIncludeMetadata: true,
   hotkey: 'RightOption',
+  toggleHotkey: '',
+  cancelHotkey: 'Escape',
+  quickT3NoteHotkey: '',
+  callRecordingHotkey: '',
+  transformSelectionHotkey: '',
+  commandModeHotkey: '',
   hotkeyMode: 'hold',
   autoPaste: true,
   restoreClipboard: true,
@@ -117,6 +177,42 @@ const PROVIDERS: readonly ProviderMeta[] = [
   },
 ] as const;
 
+interface SecondaryKeyMeta {
+  id: 'anthropic' | 'deepgram';
+  field: 'anthropicApiKey' | 'deepgramApiKey';
+  kind: 'llm' | 'stt';
+  name: string;
+  badge: string;
+  description: string;
+  placeholder: string;
+  prefixHint?: string;
+  verifyAriaLabel: string;
+}
+
+const SECONDARY_KEYS: readonly SecondaryKeyMeta[] = [
+  {
+    id: 'anthropic',
+    field: 'anthropicApiKey',
+    kind: 'llm',
+    name: 'Anthropic',
+    badge: 'LLM cleanup',
+    description: 'Optional Claude key for nuanced transcript formatting and tone rewrite.',
+    placeholder: 'sk-ant-••••••••••••••••••••••••••••',
+    prefixHint: 'sk-ant-',
+    verifyAriaLabel: 'Verify Anthropic API key',
+  },
+  {
+    id: 'deepgram',
+    field: 'deepgramApiKey',
+    kind: 'stt',
+    name: 'Deepgram',
+    badge: 'Nova STT',
+    description: 'Optional Deepgram key for Nova-2 / Nova-3 cloud speech recognition.',
+    placeholder: 'dg_••••••••••••••••••••••••••••••••',
+    verifyAriaLabel: 'Verify Deepgram API key',
+  },
+] as const;
+
 interface HotkeyPreset {
   value: string;
   label: string;
@@ -130,6 +226,80 @@ const HOTKEY_PRESETS: readonly HotkeyPreset[] = [
   { value: 'Alt+Space', label: 'Option + Space', hint: 'Cross-app chord' },
   { value: 'CommandOrControl+Shift+Space', label: '⌘/Ctrl + Shift + Space', hint: 'Global shortcut' },
   { value: 'Control+Space', label: 'Ctrl + Space', hint: 'Classic trigger' },
+] as const;
+
+const CANCEL_KEY_PRESETS: readonly { value: string; label: string }[] = [
+  { value: 'Escape', label: 'Esc' },
+  { value: 'CommandOrControl+.', label: '⌘/Ctrl + .' },
+  { value: 'CommandOrControl+Escape', label: '⌘/Ctrl + Esc' },
+];
+
+const T3_NOTE_KINDS: readonly { value: T3NoteKind; label: string }[] = [
+  { value: 'note', label: 'Note' },
+  { value: 'task', label: 'Task' },
+  { value: 'idea', label: 'Idea' },
+  { value: 'bug', label: 'Bug' },
+  { value: 'meeting-note', label: 'Meeting Note' },
+  { value: 'command', label: 'Command' },
+];
+
+const VALID_T3_KINDS = new Set<T3NoteKind>(T3_NOTE_KINDS.map((item) => item.value));
+
+interface SecondaryHotkeyMeta {
+  target: Exclude<HotkeyRecordingTarget, 'primary' | 'cancel'>;
+  field:
+    | 'toggleHotkey'
+    | 'quickT3NoteHotkey'
+    | 'callRecordingHotkey'
+    | 'transformSelectionHotkey'
+    | 'commandModeHotkey';
+  label: string;
+  description: string;
+  buttonLabel: string;
+  recommendedHint: string;
+}
+
+const SECONDARY_HOTKEYS: readonly SecondaryHotkeyMeta[] = [
+  {
+    target: 'toggle',
+    field: 'toggleHotkey',
+    label: 'Hands-Free Toggle Hotkey',
+    description: 'Start/stop long-form dictation with a single tap without holding a key.',
+    buttonLabel: 'Set Toggle Key',
+    recommendedHint: 'CommandOrControl+Shift+Space',
+  },
+  {
+    target: 'quickT3Note',
+    field: 'quickT3NoteHotkey',
+    label: 'Quick T3 Note Bot Hotkey',
+    description: 'Capture a voice note and dispatch it directly to your T3 Note Bot webhook.',
+    buttonLabel: 'Set Quick Note Key',
+    recommendedHint: 'CommandOrControl+Shift+N',
+  },
+  {
+    target: 'transformSelection',
+    field: 'transformSelectionHotkey',
+    label: 'Transform Selection Hotkey',
+    description: 'Rewrite or transform currently selected text using AI presets.',
+    buttonLabel: 'Set Transform Key',
+    recommendedHint: 'CommandOrControl+Shift+T',
+  },
+  {
+    target: 'callRecording',
+    field: 'callRecordingHotkey',
+    label: 'Call Recording Hotkey',
+    description: 'Start or stop recording and summarizing an active meeting or call.',
+    buttonLabel: 'Set Call Key',
+    recommendedHint: 'CommandOrControl+Shift+M',
+  },
+  {
+    target: 'commandMode',
+    field: 'commandModeHotkey',
+    label: 'Command Mode Hotkey',
+    description: 'Issue a spoken instruction instead of inserting literal dictation.',
+    buttonLabel: 'Set Command Key',
+    recommendedHint: 'CommandOrControl+Shift+K',
+  },
 ] as const;
 
 interface ToneOption {
@@ -222,6 +392,32 @@ function normalizeTone(value: unknown): ToneStyle | undefined {
   return VALID_TONES.has(value as ToneStyle) ? (value as ToneStyle) : undefined;
 }
 
+function normalizeT3Kind(value: unknown): T3NoteKind | undefined {
+  if (typeof value !== 'string') return undefined;
+  return VALID_T3_KINDS.has(value as T3NoteKind) ? (value as T3NoteKind) : undefined;
+}
+
+function parseTagsString(value: string): string[] {
+  return value
+    .split(',')
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+function validateHttpUrl(value: string): { valid: boolean; error?: string } {
+  const trimmed = value.trim();
+  if (!trimmed) return { valid: true };
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { valid: false, error: 'URL must start with http:// or https://' };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, error: 'Enter a valid http:// or https:// URL.' };
+  }
+}
+
 /**
  * Extracts OpenFlowSettings from flat, nested `shared/types.ts` (`Settings`),
  * or `main/store.ts` (`AppSettings`) payloads.
@@ -236,6 +432,8 @@ function extractSettingsPayload(
   const formatting = isRecord(raw.formatting) ? raw.formatting : undefined;
   const hotkeys = isRecord(raw.hotkeys) ? raw.hotkeys : undefined;
   const apiKeys = isRecord(raw.apiKeys) ? raw.apiKeys : undefined;
+  const t3 = isRecord(raw.t3) ? raw.t3 : undefined;
+  const t3NoteBot = isRecord(raw.t3NoteBot) ? raw.t3NoteBot : undefined;
 
   const rawProvider =
     raw.provider ?? transcription?.sttProvider ?? raw.transcriptionProvider;
@@ -260,6 +458,105 @@ function extractSettingsPayload(
           ? apiKeys.groq
           : undefined;
 
+  const anthropicApiKey =
+    typeof raw.anthropicApiKey === 'string'
+      ? raw.anthropicApiKey
+      : typeof formatting?.anthropicApiKey === 'string'
+        ? formatting.anthropicApiKey
+        : typeof apiKeys?.anthropic === 'string'
+          ? apiKeys.anthropic
+          : undefined;
+
+  const deepgramApiKey =
+    typeof raw.deepgramApiKey === 'string'
+      ? raw.deepgramApiKey
+      : typeof transcription?.deepgramApiKey === 'string'
+        ? transcription.deepgramApiKey
+        : typeof apiKeys?.deepgram === 'string'
+          ? apiKeys.deepgram
+          : undefined;
+
+  const customEndpointUrl =
+    typeof raw.customEndpointUrl === 'string'
+      ? raw.customEndpointUrl
+      : typeof transcription?.customEndpointUrl === 'string'
+        ? transcription.customEndpointUrl
+        : typeof formatting?.customLlmEndpointUrl === 'string'
+          ? formatting.customLlmEndpointUrl
+          : undefined;
+
+  const t3NoteBotEnabled =
+    typeof raw.t3NoteBotEnabled === 'boolean'
+      ? raw.t3NoteBotEnabled
+      : typeof t3?.enabled === 'boolean'
+        ? t3.enabled
+        : typeof t3NoteBot?.enabled === 'boolean'
+          ? t3NoteBot.enabled
+          : undefined;
+
+  const t3NoteBotWebhookUrl =
+    typeof raw.t3NoteBotWebhookUrl === 'string'
+      ? raw.t3NoteBotWebhookUrl
+      : typeof t3?.endpointUrl === 'string'
+        ? t3.endpointUrl
+        : typeof t3NoteBot?.webhookUrl === 'string'
+          ? t3NoteBot.webhookUrl
+          : typeof t3NoteBot?.url === 'string'
+            ? t3NoteBot.url
+            : undefined;
+
+  const t3NoteBotToken =
+    typeof raw.t3NoteBotToken === 'string'
+      ? raw.t3NoteBotToken
+      : typeof t3?.apiKey === 'string'
+        ? t3.apiKey
+        : typeof t3NoteBot?.token === 'string'
+          ? t3NoteBot.token
+          : typeof t3NoteBot?.secret === 'string'
+            ? t3NoteBot.secret
+            : undefined;
+
+  const t3NoteBotProject =
+    typeof raw.t3NoteBotProject === 'string'
+      ? raw.t3NoteBotProject
+      : typeof t3?.defaultProject === 'string'
+        ? t3.defaultProject
+        : typeof t3NoteBot?.defaultProject === 'string'
+          ? t3NoteBot.defaultProject
+          : undefined;
+
+  const t3NoteBotKind = normalizeT3Kind(
+    raw.t3NoteBotKind ?? t3?.defaultKind ?? t3NoteBot?.defaultKind,
+  );
+
+  const rawTags = raw.t3NoteBotTags ?? t3?.defaultTags ?? t3NoteBot?.defaultTags;
+  const t3NoteBotTags =
+    typeof rawTags === 'string'
+      ? rawTags
+      : Array.isArray(rawTags)
+        ? rawTags.filter((item): item is string => typeof item === 'string').join(', ')
+        : undefined;
+
+  const rawSendMode = raw.t3NoteBotSendMode ?? t3NoteBot?.sendMode;
+  const t3NoteBotSendMode: T3NoteBotSendMode | undefined =
+    rawSendMode === 'always' || rawSendMode === 'trigger' ? rawSendMode : undefined;
+
+  const t3NoteBotTriggerPrefix =
+    typeof raw.t3NoteBotTriggerPrefix === 'string'
+      ? raw.t3NoteBotTriggerPrefix
+      : typeof t3NoteBot?.triggerPrefix === 'string'
+        ? t3NoteBot.triggerPrefix
+        : undefined;
+
+  const t3NoteBotIncludeMetadata =
+    typeof raw.t3NoteBotIncludeMetadata === 'boolean'
+      ? raw.t3NoteBotIncludeMetadata
+      : typeof t3?.autoAttachContext === 'boolean'
+        ? t3.autoAttachContext
+        : typeof t3NoteBot?.includeMetadata === 'boolean'
+          ? t3NoteBot.includeMetadata
+          : undefined;
+
   const rawHotkeyMode = raw.hotkeyMode ?? raw.activationMode;
   const hotkeyMode: HotkeyActivationMode | undefined =
     rawHotkeyMode === 'toggle' || rawHotkeyMode === 'hands-free'
@@ -275,6 +572,65 @@ function extractSettingsPayload(
       : (shortcuts?.pushToTalk || hotkeys?.pushToTalk || raw.pushToTalkHotkey || shortcuts?.toggleDictation || hotkeys?.toggleDictation || raw.handsFreeHotkey));
 
   const hotkey = typeof rawHotkey === 'string' && rawHotkey.trim() ? rawHotkey.trim() : undefined;
+
+  const rawToggleHotkey =
+    typeof raw.toggleHotkey === 'string'
+      ? raw.toggleHotkey
+      : typeof shortcuts?.toggleDictation === 'string'
+        ? shortcuts.toggleDictation
+        : typeof hotkeys?.toggleDictation === 'string'
+          ? hotkeys.toggleDictation
+          : typeof raw.handsFreeHotkey === 'string'
+            ? raw.handsFreeHotkey
+            : undefined;
+  const toggleHotkey = rawToggleHotkey !== undefined ? rawToggleHotkey.trim() : undefined;
+
+  const rawCancelHotkey =
+    typeof raw.cancelHotkey === 'string'
+      ? raw.cancelHotkey
+      : typeof shortcuts?.cancelKey === 'string'
+        ? shortcuts.cancelKey
+        : typeof hotkeys?.cancelKey === 'string'
+          ? hotkeys.cancelKey
+          : undefined;
+  const cancelHotkey =
+    rawCancelHotkey !== undefined && rawCancelHotkey.trim() ? rawCancelHotkey.trim() : undefined;
+
+  const quickT3NoteHotkey =
+    typeof raw.quickT3NoteHotkey === 'string'
+      ? raw.quickT3NoteHotkey.trim()
+      : typeof shortcuts?.quickT3Note === 'string'
+        ? shortcuts.quickT3Note.trim()
+        : typeof hotkeys?.quickT3Note === 'string'
+          ? hotkeys.quickT3Note.trim()
+          : undefined;
+
+  const callRecordingHotkey =
+    typeof raw.callRecordingHotkey === 'string'
+      ? raw.callRecordingHotkey.trim()
+      : typeof shortcuts?.callRecording === 'string'
+        ? shortcuts.callRecording.trim()
+        : typeof hotkeys?.callRecording === 'string'
+          ? hotkeys.callRecording.trim()
+          : undefined;
+
+  const transformSelectionHotkey =
+    typeof raw.transformSelectionHotkey === 'string'
+      ? raw.transformSelectionHotkey.trim()
+      : typeof shortcuts?.transformSelection === 'string'
+        ? shortcuts.transformSelection.trim()
+        : typeof hotkeys?.transformSelection === 'string'
+          ? hotkeys.transformSelection.trim()
+          : undefined;
+
+  const commandModeHotkey =
+    typeof raw.commandModeHotkey === 'string'
+      ? raw.commandModeHotkey.trim()
+      : typeof shortcuts?.commandMode === 'string'
+        ? shortcuts.commandMode.trim()
+        : typeof hotkeys?.commandMode === 'string'
+          ? hotkeys.commandMode.trim()
+          : undefined;
 
   const autoPaste = typeof raw.autoPaste === 'boolean' ? raw.autoPaste : undefined;
   const restoreClipboard =
@@ -306,7 +662,25 @@ function extractSettingsPayload(
     ...(provider !== undefined ? { provider } : {}),
     ...(openaiApiKey !== undefined ? { openaiApiKey } : {}),
     ...(groqApiKey !== undefined ? { groqApiKey } : {}),
+    ...(anthropicApiKey !== undefined ? { anthropicApiKey } : {}),
+    ...(deepgramApiKey !== undefined ? { deepgramApiKey } : {}),
+    ...(customEndpointUrl !== undefined ? { customEndpointUrl } : {}),
+    ...(t3NoteBotEnabled !== undefined ? { t3NoteBotEnabled } : {}),
+    ...(t3NoteBotWebhookUrl !== undefined ? { t3NoteBotWebhookUrl } : {}),
+    ...(t3NoteBotToken !== undefined ? { t3NoteBotToken } : {}),
+    ...(t3NoteBotProject !== undefined ? { t3NoteBotProject } : {}),
+    ...(t3NoteBotKind !== undefined ? { t3NoteBotKind } : {}),
+    ...(t3NoteBotTags !== undefined ? { t3NoteBotTags } : {}),
+    ...(t3NoteBotSendMode !== undefined ? { t3NoteBotSendMode } : {}),
+    ...(t3NoteBotTriggerPrefix !== undefined ? { t3NoteBotTriggerPrefix } : {}),
+    ...(t3NoteBotIncludeMetadata !== undefined ? { t3NoteBotIncludeMetadata } : {}),
     ...(hotkey !== undefined ? { hotkey } : {}),
+    ...(toggleHotkey !== undefined ? { toggleHotkey } : {}),
+    ...(cancelHotkey !== undefined ? { cancelHotkey } : {}),
+    ...(quickT3NoteHotkey !== undefined ? { quickT3NoteHotkey } : {}),
+    ...(callRecordingHotkey !== undefined ? { callRecordingHotkey } : {}),
+    ...(transformSelectionHotkey !== undefined ? { transformSelectionHotkey } : {}),
+    ...(commandModeHotkey !== undefined ? { commandModeHotkey } : {}),
     ...(hotkeyMode !== undefined ? { hotkeyMode } : {}),
     ...(autoPaste !== undefined ? { autoPaste } : {}),
     ...(restoreClipboard !== undefined ? { restoreClipboard } : {}),
@@ -324,7 +698,61 @@ function mergeSettings(
     provider: incoming.provider === 'openai' || incoming.provider === 'groq' ? incoming.provider : base.provider,
     openaiApiKey: typeof incoming.openaiApiKey === 'string' ? incoming.openaiApiKey : base.openaiApiKey,
     groqApiKey: typeof incoming.groqApiKey === 'string' ? incoming.groqApiKey : base.groqApiKey,
+    anthropicApiKey:
+      typeof incoming.anthropicApiKey === 'string' ? incoming.anthropicApiKey : base.anthropicApiKey,
+    deepgramApiKey:
+      typeof incoming.deepgramApiKey === 'string' ? incoming.deepgramApiKey : base.deepgramApiKey,
+    customEndpointUrl:
+      typeof incoming.customEndpointUrl === 'string' ? incoming.customEndpointUrl : base.customEndpointUrl,
+    t3NoteBotEnabled:
+      typeof incoming.t3NoteBotEnabled === 'boolean' ? incoming.t3NoteBotEnabled : base.t3NoteBotEnabled,
+    t3NoteBotWebhookUrl:
+      typeof incoming.t3NoteBotWebhookUrl === 'string'
+        ? incoming.t3NoteBotWebhookUrl
+        : base.t3NoteBotWebhookUrl,
+    t3NoteBotToken:
+      typeof incoming.t3NoteBotToken === 'string' ? incoming.t3NoteBotToken : base.t3NoteBotToken,
+    t3NoteBotProject:
+      typeof incoming.t3NoteBotProject === 'string'
+        ? incoming.t3NoteBotProject
+        : base.t3NoteBotProject,
+    t3NoteBotKind: normalizeT3Kind(incoming.t3NoteBotKind) ?? base.t3NoteBotKind,
+    t3NoteBotTags:
+      typeof incoming.t3NoteBotTags === 'string' ? incoming.t3NoteBotTags : base.t3NoteBotTags,
+    t3NoteBotSendMode:
+      incoming.t3NoteBotSendMode === 'always' || incoming.t3NoteBotSendMode === 'trigger'
+        ? incoming.t3NoteBotSendMode
+        : base.t3NoteBotSendMode,
+    t3NoteBotTriggerPrefix:
+      typeof incoming.t3NoteBotTriggerPrefix === 'string'
+        ? incoming.t3NoteBotTriggerPrefix
+        : base.t3NoteBotTriggerPrefix,
+    t3NoteBotIncludeMetadata:
+      typeof incoming.t3NoteBotIncludeMetadata === 'boolean'
+        ? incoming.t3NoteBotIncludeMetadata
+        : base.t3NoteBotIncludeMetadata,
     hotkey: typeof incoming.hotkey === 'string' && incoming.hotkey.trim() ? incoming.hotkey : base.hotkey,
+    toggleHotkey: typeof incoming.toggleHotkey === 'string' ? incoming.toggleHotkey : base.toggleHotkey,
+    cancelHotkey:
+      typeof incoming.cancelHotkey === 'string' && incoming.cancelHotkey.trim()
+        ? incoming.cancelHotkey
+        : base.cancelHotkey,
+    quickT3NoteHotkey:
+      typeof incoming.quickT3NoteHotkey === 'string'
+        ? incoming.quickT3NoteHotkey
+        : base.quickT3NoteHotkey,
+    callRecordingHotkey:
+      typeof incoming.callRecordingHotkey === 'string'
+        ? incoming.callRecordingHotkey
+        : base.callRecordingHotkey,
+    transformSelectionHotkey:
+      typeof incoming.transformSelectionHotkey === 'string'
+        ? incoming.transformSelectionHotkey
+        : base.transformSelectionHotkey,
+    commandModeHotkey:
+      typeof incoming.commandModeHotkey === 'string'
+        ? incoming.commandModeHotkey
+        : base.commandModeHotkey,
     hotkeyMode: incoming.hotkeyMode === 'toggle' || incoming.hotkeyMode === 'hold' ? incoming.hotkeyMode : base.hotkeyMode,
     autoPaste: typeof incoming.autoPaste === 'boolean' ? incoming.autoPaste : base.autoPaste,
     restoreClipboard:
@@ -337,33 +765,67 @@ function mergeSettings(
 
 function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
   const effectiveStyle = next.tone === 'custom' ? 'natural' : next.tone;
+  const pushToTalk = next.hotkeyMode === 'hold' ? next.hotkey : undefined;
+  const toggleDictation = next.hotkeyMode === 'toggle' ? next.hotkey : next.toggleHotkey;
+  const defaultTags = parseTagsString(next.t3NoteBotTags);
+
   return {
     ...next,
     autoPaste: next.autoPaste,
     restoreClipboardAfterPaste: next.restoreClipboard,
     transcriptionProvider: next.provider,
-    ...(next.hotkeyMode === 'hold'
-      ? { pushToTalkHotkey: next.hotkey }
-      : { handsFreeHotkey: next.hotkey }),
+    ...(pushToTalk !== undefined ? { pushToTalkHotkey: pushToTalk } : {}),
+    handsFreeHotkey: toggleDictation,
     activationMode: next.hotkeyMode === 'toggle' ? 'hands-free' : 'push-to-talk',
     customPrompt: next.customTonePrompt,
     apiKeys: {
       openai: next.openaiApiKey,
       groq: next.groqApiKey,
+      anthropic: next.anthropicApiKey,
+      deepgram: next.deepgramApiKey,
     },
-    hotkeys:
-      next.hotkeyMode === 'hold'
-        ? { pushToTalk: next.hotkey }
-        : { toggleDictation: next.hotkey },
+    hotkeys: {
+      ...(pushToTalk !== undefined ? { pushToTalk } : {}),
+      toggleDictation,
+      cancelKey: next.cancelHotkey,
+      commandMode: next.commandModeHotkey,
+      callRecording: next.callRecordingHotkey,
+      transformSelection: next.transformSelectionHotkey,
+      quickT3Note: next.quickT3NoteHotkey,
+    },
     transcription: {
       sttProvider: next.provider,
       openaiApiKey: next.openaiApiKey,
       groqApiKey: next.groqApiKey,
+      deepgramApiKey: next.deepgramApiKey,
+      customEndpointUrl: next.customEndpointUrl,
     },
     formatting: {
       llmProvider: next.provider,
+      anthropicApiKey: next.anthropicApiKey,
+      customLlmEndpointUrl: next.customEndpointUrl,
       defaultStyle: effectiveStyle,
       customPrompt: next.tone === 'custom' ? next.customTonePrompt : '',
+    },
+    t3: {
+      enabled: next.t3NoteBotEnabled,
+      endpointUrl: next.t3NoteBotWebhookUrl,
+      apiKey: next.t3NoteBotToken || undefined,
+      defaultProject: next.t3NoteBotProject || undefined,
+      defaultKind: next.t3NoteBotKind,
+      defaultTags,
+      autoAttachContext: next.t3NoteBotIncludeMetadata,
+    },
+    t3NoteBot: {
+      enabled: next.t3NoteBotEnabled,
+      webhookUrl: next.t3NoteBotWebhookUrl,
+      token: next.t3NoteBotToken,
+      defaultProject: next.t3NoteBotProject,
+      defaultKind: next.t3NoteBotKind,
+      defaultTags,
+      sendMode: next.t3NoteBotSendMode,
+      triggerPrefix: next.t3NoteBotTriggerPrefix,
+      includeMetadata: next.t3NoteBotIncludeMetadata,
     },
   };
 }
@@ -423,6 +885,15 @@ const CODE_KEY_MAP: Record<string, string> = {
   PageUp: 'PageUp',
   PageDown: 'PageDown',
   Insert: 'Insert',
+  Period: '.',
+  Comma: ',',
+  Slash: '/',
+  Backslash: '\\',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Semicolon: ';',
+  Quote: "'",
+  Backquote: '`',
 };
 
 /**
@@ -477,7 +948,25 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
     a.provider === b.provider &&
     a.openaiApiKey === b.openaiApiKey &&
     a.groqApiKey === b.groqApiKey &&
+    a.anthropicApiKey === b.anthropicApiKey &&
+    a.deepgramApiKey === b.deepgramApiKey &&
+    a.customEndpointUrl === b.customEndpointUrl &&
+    a.t3NoteBotEnabled === b.t3NoteBotEnabled &&
+    a.t3NoteBotWebhookUrl === b.t3NoteBotWebhookUrl &&
+    a.t3NoteBotToken === b.t3NoteBotToken &&
+    a.t3NoteBotProject === b.t3NoteBotProject &&
+    a.t3NoteBotKind === b.t3NoteBotKind &&
+    a.t3NoteBotTags === b.t3NoteBotTags &&
+    a.t3NoteBotSendMode === b.t3NoteBotSendMode &&
+    a.t3NoteBotTriggerPrefix === b.t3NoteBotTriggerPrefix &&
+    a.t3NoteBotIncludeMetadata === b.t3NoteBotIncludeMetadata &&
     a.hotkey === b.hotkey &&
+    a.toggleHotkey === b.toggleHotkey &&
+    a.cancelHotkey === b.cancelHotkey &&
+    a.quickT3NoteHotkey === b.quickT3NoteHotkey &&
+    a.callRecordingHotkey === b.callRecordingHotkey &&
+    a.transformSelectionHotkey === b.transformSelectionHotkey &&
+    a.commandModeHotkey === b.commandModeHotkey &&
     a.hotkeyMode === b.hotkeyMode &&
     a.autoPaste === b.autoPaste &&
     a.restoreClipboard === b.restoreClipboard &&
@@ -490,6 +979,14 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
 const IconKey = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+  </svg>
+);
+
+const IconWebhook = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2" />
+    <path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06" />
+    <path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8" />
   </svg>
 );
 
@@ -572,11 +1069,19 @@ interface KeyTestState {
   message?: string;
 }
 
+const INITIAL_KEY_TESTS: Record<ExtendedKeyId, KeyTestState> = {
+  openai: { status: 'idle' },
+  groq: { status: 'idle' },
+  anthropic: { status: 'idle' },
+  deepgram: { status: 'idle' },
+};
+
 export function SettingsView({
   settings: controlledSettings,
   onSave,
   onChange,
   onTestConnection,
+  onTestWebhook,
   className = '',
 }: SettingsViewProps) {
   const baseId = useId();
@@ -589,22 +1094,29 @@ export function SettingsView({
 
   const [form, setForm] = useState<OpenFlowSettings>(initialMerged);
   const [savedSnapshot, setSavedSnapshot] = useState<OpenFlowSettings>(initialMerged);
-  const [revealedKeys, setRevealedKeys] = useState<Record<ApiProvider, boolean>>({
+  const [revealedKeys, setRevealedKeys] = useState<Record<ExtendedKeyId | 't3NoteBotToken', boolean>>({
     openai: false,
     groq: false,
+    anthropic: false,
+    deepgram: false,
+    t3NoteBotToken: false,
   });
-  const [keyTests, setKeyTests] = useState<Record<ApiProvider, KeyTestState>>({
-    openai: { status: 'idle' },
-    groq: { status: 'idle' },
-  });
-  const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
+  const [keyTests, setKeyTests] = useState<Record<ExtendedKeyId, KeyTestState>>(INITIAL_KEY_TESTS);
+  const [webhookTest, setWebhookTest] = useState<KeyTestState>({ status: 'idle' });
+  const [recordingTarget, setRecordingTarget] = useState<HotkeyRecordingTarget | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveBanner, setSaveBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   const formRef = useRef(form);
   formRef.current = form;
   const isMountedRef = useRef(true);
-  const testReqSeqRef = useRef<Record<ApiProvider, number>>({ openai: 0, groq: 0 });
+  const testReqSeqRef = useRef<Record<ExtendedKeyId, number>>({
+    openai: 0,
+    groq: 0,
+    anthropic: 0,
+    deepgram: 0,
+  });
+  const webhookTestSeqRef = useRef(0);
   const lastControlledSerializedRef = useRef<string | null>(
     controlledSettings ? JSON.stringify(controlledSettings) : null,
   );
@@ -652,8 +1164,9 @@ export function SettingsView({
         ]);
 
         if (cancelled || (!rawSettings && !rawShortcuts)) return;
+        const localBase = mergeSettings(DEFAULT_SETTINGS, readLocalSettings());
         const extracted = extractSettingsPayload(rawSettings, rawShortcuts);
-        const merged = mergeSettings(DEFAULT_SETTINGS, extracted);
+        const merged = mergeSettings(localBase, extracted);
         setForm(merged);
         setSavedSnapshot(merged);
       } catch {
@@ -681,27 +1194,49 @@ export function SettingsView({
     [onChange],
   );
 
-  // Global key capture while recording a custom dictation shortcut.
+  // Global key capture while recording any custom shortcut.
   useEffect(() => {
-    if (!isRecordingHotkey) return;
+    if (!recordingTarget) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
 
       if (event.key === 'Escape') {
-        setIsRecordingHotkey(false);
+        setRecordingTarget(null);
         return;
       }
 
       const formatted = formatKeyEventToShortcut(event);
-      if (formatted) {
-        updateForm({ hotkey: formatted });
-        setIsRecordingHotkey(false);
+      if (!formatted) return;
+
+      switch (recordingTarget) {
+        case 'primary':
+          updateForm({ hotkey: formatted });
+          break;
+        case 'toggle':
+          updateForm({ toggleHotkey: formatted });
+          break;
+        case 'cancel':
+          updateForm({ cancelHotkey: formatted });
+          break;
+        case 'quickT3Note':
+          updateForm({ quickT3NoteHotkey: formatted });
+          break;
+        case 'callRecording':
+          updateForm({ callRecordingHotkey: formatted });
+          break;
+        case 'transformSelection':
+          updateForm({ transformSelectionHotkey: formatted });
+          break;
+        case 'commandMode':
+          updateForm({ commandModeHotkey: formatted });
+          break;
       }
+      setRecordingTarget(null);
     };
 
-    const handleBlur = () => setIsRecordingHotkey(false);
+    const handleBlur = () => setRecordingTarget(null);
 
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleBlur);
@@ -709,7 +1244,52 @@ export function SettingsView({
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [isRecordingHotkey, updateForm]);
+  }, [recordingTarget, updateForm]);
+
+  const customEndpointValidation = useMemo(
+    () => validateHttpUrl(form.customEndpointUrl),
+    [form.customEndpointUrl],
+  );
+
+  const webhookUrlValidation = useMemo(
+    () => validateHttpUrl(form.t3NoteBotWebhookUrl),
+    [form.t3NoteBotWebhookUrl],
+  );
+
+  const hotkeyConflicts = useMemo(() => {
+    const entries: Array<{ label: string; value: string }> = [
+      { label: 'Primary dictation', value: form.hotkey.trim() },
+      { label: 'Hands-free toggle', value: form.toggleHotkey.trim() },
+      { label: 'Cancel dictation', value: form.cancelHotkey.trim() },
+      { label: 'Quick T3 Note', value: form.quickT3NoteHotkey.trim() },
+      { label: 'Call recording', value: form.callRecordingHotkey.trim() },
+      { label: 'Transform selection', value: form.transformSelectionHotkey.trim() },
+      { label: 'Command mode', value: form.commandModeHotkey.trim() },
+    ].filter((entry) => entry.value.length > 0);
+
+    const byShortcut = new Map<string, string[]>();
+    for (const entry of entries) {
+      const list = byShortcut.get(entry.value) ?? [];
+      list.push(entry.label);
+      byShortcut.set(entry.value, list);
+    }
+
+    const conflicts: string[] = [];
+    for (const [shortcut, labels] of byShortcut.entries()) {
+      if (labels.length > 1) {
+        conflicts.push(`${labels.join(' and ')} share the same shortcut (${formatHotkeyDisplay(shortcut)}).`);
+      }
+    }
+    return conflicts;
+  }, [
+    form.callRecordingHotkey,
+    form.cancelHotkey,
+    form.commandModeHotkey,
+    form.hotkey,
+    form.quickT3NoteHotkey,
+    form.toggleHotkey,
+    form.transformSelectionHotkey,
+  ]);
 
   const handleSave = useCallback(async () => {
     const current = formRef.current;
@@ -717,9 +1297,43 @@ export function SettingsView({
       ...current,
       openaiApiKey: current.openaiApiKey.trim(),
       groqApiKey: current.groqApiKey.trim(),
+      anthropicApiKey: current.anthropicApiKey.trim(),
+      deepgramApiKey: current.deepgramApiKey.trim(),
+      customEndpointUrl: current.customEndpointUrl.trim(),
+      t3NoteBotWebhookUrl: current.t3NoteBotWebhookUrl.trim(),
+      t3NoteBotToken: current.t3NoteBotToken.trim(),
+      t3NoteBotProject: current.t3NoteBotProject.trim(),
+      t3NoteBotTags: parseTagsString(current.t3NoteBotTags).join(', '),
+      t3NoteBotTriggerPrefix: current.t3NoteBotTriggerPrefix.trim() || 'note:',
       hotkey: current.hotkey.trim() || DEFAULT_SETTINGS.hotkey,
+      toggleHotkey: current.toggleHotkey.trim(),
+      cancelHotkey: current.cancelHotkey.trim() || DEFAULT_SETTINGS.cancelHotkey,
+      quickT3NoteHotkey: current.quickT3NoteHotkey.trim(),
+      callRecordingHotkey: current.callRecordingHotkey.trim(),
+      transformSelectionHotkey: current.transformSelectionHotkey.trim(),
+      commandModeHotkey: current.commandModeHotkey.trim(),
       customTonePrompt: current.customTonePrompt.trim(),
     };
+
+    const customUrlCheck = validateHttpUrl(normalized.customEndpointUrl);
+    if (!customUrlCheck.valid) {
+      setSaveBanner({ kind: 'error', text: `Custom endpoint URL invalid: ${customUrlCheck.error}` });
+      return;
+    }
+
+    const webhookCheck = validateHttpUrl(normalized.t3NoteBotWebhookUrl);
+    if (!webhookCheck.valid) {
+      setSaveBanner({ kind: 'error', text: `T3 Note Bot URL invalid: ${webhookCheck.error}` });
+      return;
+    }
+
+    if (normalized.t3NoteBotEnabled && !normalized.t3NoteBotWebhookUrl) {
+      setSaveBanner({
+        kind: 'error',
+        text: 'Enter a T3 Note Bot webhook URL before enabling the integration.',
+      });
+      return;
+    }
 
     setSaving(true);
     setSaveBanner(null);
@@ -735,6 +1349,21 @@ export function SettingsView({
         if (bridge.shortcuts?.set) {
           const action = normalized.hotkeyMode === 'toggle' ? 'toggleDictation' : 'pushToTalk';
           await bridge.shortcuts.set(action, normalized.hotkey);
+          if (normalized.hotkeyMode === 'hold' && normalized.toggleHotkey) {
+            await bridge.shortcuts.set('toggleDictation', normalized.toggleHotkey);
+          }
+          if (normalized.quickT3NoteHotkey) {
+            await bridge.shortcuts.set('quickT3Note', normalized.quickT3NoteHotkey);
+          }
+          if (normalized.callRecordingHotkey) {
+            await bridge.shortcuts.set('callRecording', normalized.callRecordingHotkey);
+          }
+          if (normalized.transformSelectionHotkey) {
+            await bridge.shortcuts.set('transformSelection', normalized.transformSelectionHotkey);
+          }
+          if (normalized.commandModeHotkey) {
+            await bridge.shortcuts.set('commandMode', normalized.commandModeHotkey);
+          }
         }
       } else if (bridge?.saveSettings) {
         await bridge.saveSettings(normalized);
@@ -876,6 +1505,182 @@ export function SettingsView({
     [form.groqApiKey, form.openaiApiKey, onTestConnection],
   );
 
+  const handleTestSecondaryKey = useCallback(
+    async (meta: SecondaryKeyMeta) => {
+      const rawKey = form[meta.field].trim();
+      const reqSeq = (testReqSeqRef.current[meta.id] += 1);
+      if (!rawKey) {
+        setKeyTests((prev) => ({
+          ...prev,
+          [meta.id]: { status: 'error', message: 'Enter an API key first.' },
+        }));
+        return;
+      }
+
+      setKeyTests((prev) => ({
+        ...prev,
+        [meta.id]: { status: 'testing', message: 'Verifying key…' },
+      }));
+
+      const isStale = () => !isMountedRef.current || testReqSeqRef.current[meta.id] !== reqSeq;
+
+      try {
+        const bridge = getBridge();
+        if (bridge?.invoke) {
+          const result = (await bridge.invoke('provider:test', {
+            kind: meta.kind,
+            provider: meta.id,
+            apiKey: rawKey,
+          })) as { ok?: boolean; error?: string; latencyMs?: number } | null;
+
+          if (isStale()) return;
+          if (result && typeof result.ok === 'boolean') {
+            setKeyTests((prev) => ({
+              ...prev,
+              [meta.id]: {
+                status: result.ok ? 'ok' : 'error',
+                message: result.ok
+                  ? `${meta.name} key verified${result.latencyMs ? ` (${result.latencyMs}ms)` : ''}.`
+                  : (result.error ?? 'Key verification failed.'),
+              },
+            }));
+            return;
+          }
+        }
+
+        const endpoint =
+          meta.id === 'anthropic'
+            ? 'https://api.anthropic.com/v1/models'
+            : 'https://api.deepgram.com/v1/projects';
+        const headers: Record<string, string> =
+          meta.id === 'anthropic'
+            ? { 'x-api-key': rawKey, 'anthropic-version': '2023-06-01' }
+            : { Authorization: `Token ${rawKey}` };
+
+        const response = await fetch(endpoint, { method: 'GET', headers });
+        if (isStale()) return;
+        if (response.ok) {
+          setKeyTests((prev) => ({
+            ...prev,
+            [meta.id]: { status: 'ok', message: `${meta.name} key verified.` },
+          }));
+        } else if (response.status === 401 || response.status === 403) {
+          setKeyTests((prev) => ({
+            ...prev,
+            [meta.id]: { status: 'error', message: 'Authentication rejected (invalid key).' },
+          }));
+        } else {
+          setKeyTests((prev) => ({
+            ...prev,
+            [meta.id]: { status: 'error', message: `Verification returned HTTP ${response.status}.` },
+          }));
+        }
+      } catch {
+        if (isStale()) return;
+        setKeyTests((prev) => ({
+          ...prev,
+          [meta.id]: {
+            status: 'error',
+            message: 'Network check failed. Save settings and test directly during dictation.',
+          },
+        }));
+      }
+    },
+    [form],
+  );
+
+  const handleTestWebhook = useCallback(async () => {
+    const url = form.t3NoteBotWebhookUrl.trim();
+    const token = form.t3NoteBotToken.trim();
+    const reqSeq = (webhookTestSeqRef.current += 1);
+    const isStale = () => !isMountedRef.current || webhookTestSeqRef.current !== reqSeq;
+
+    if (!url) {
+      setWebhookTest({ status: 'error', message: 'Enter a T3 Note Bot webhook URL first.' });
+      return;
+    }
+
+    const check = validateHttpUrl(url);
+    if (!check.valid) {
+      setWebhookTest({ status: 'error', message: check.error ?? 'Invalid webhook URL.' });
+      return;
+    }
+
+    setWebhookTest({ status: 'testing', message: 'Sending test ping…' });
+
+    try {
+      const bridge = getBridge();
+      if (onTestWebhook) {
+        const result = await onTestWebhook(url, token || undefined);
+        if (isStale()) return;
+        setWebhookTest({
+          status: result.ok ? 'ok' : 'error',
+          message: result.message,
+        });
+        return;
+      }
+
+      if (bridge?.testWebhook) {
+        const result = await bridge.testWebhook(url, token || undefined);
+        if (isStale()) return;
+        setWebhookTest({
+          status: result.ok ? 'ok' : 'error',
+          message: result.message,
+        });
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+        headers['X-Webhook-Secret'] = token;
+      }
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: `test-${Date.now()}`,
+          event: 'openflow.t3-note.test',
+          source: 'open-flow',
+          kind: form.t3NoteBotKind,
+          project: form.t3NoteBotProject.trim() || null,
+          tags: parseTagsString(form.t3NoteBotTags),
+          body: 'Test note ping from Open Flow Settings.',
+          createdAt: Date.now(),
+        }),
+      });
+
+      if (isStale()) return;
+      if (response.ok) {
+        setWebhookTest({
+          status: 'ok',
+          message: `Webhook reachable (HTTP ${response.status}).`,
+        });
+      } else {
+        setWebhookTest({
+          status: 'error',
+          message: `Webhook returned HTTP ${response.status}.`,
+        });
+      }
+    } catch {
+      if (isStale()) return;
+      setWebhookTest({
+        status: 'error',
+        message: 'Could not reach webhook URL. Check host availability or network rules.',
+      });
+    }
+  }, [
+    form.t3NoteBotKind,
+    form.t3NoteBotProject,
+    form.t3NoteBotTags,
+    form.t3NoteBotToken,
+    form.t3NoteBotWebhookUrl,
+    onTestWebhook,
+  ]);
+
   const activeToneMeta = useMemo(
     () => TONE_OPTIONS.find((item) => item.id === form.tone) ?? TONE_OPTIONS[0],
     [form.tone],
@@ -892,7 +1697,7 @@ export function SettingsView({
         <div>
           <h2 className="of-settings-title">Dictation &amp; Engine Settings</h2>
           <p className="of-settings-subtitle">
-            Configure your speech-to-text providers, dictation hotkey, auto-paste behavior, and writing tone.
+            Configure API keys, T3 Note Bot webhook forwarding, dictation hotkeys, auto-paste behavior, and writing tone.
           </p>
         </div>
         <div className="of-header-status">
@@ -1028,9 +1833,362 @@ export function SettingsView({
               <strong>{form.provider === 'openai' ? 'OpenAI' : 'Groq'}</strong> to enable dictation.
             </div>
           )}
+
+          <div className="of-subsection">
+            <div className="of-subsection-header">
+              <span className="of-toggle-label">Optional Provider Keys &amp; Custom Endpoint</span>
+              <p className="of-toggle-desc">
+                Configure secondary LLM/STT credentials or route requests through a self-hosted Open Flow proxy server.
+              </p>
+            </div>
+
+            <div className="of-provider-grid">
+              {SECONDARY_KEYS.map((meta) => {
+                const value = form[meta.field];
+                const isRevealed = revealedKeys[meta.id];
+                const testState = keyTests[meta.id];
+                const hasPrefixMismatch =
+                  Boolean(meta.prefixHint) &&
+                  value.trim().length > 0 &&
+                  !value.trim().startsWith(meta.prefixHint!);
+                const inputId = `${baseId}-key-${meta.id}`;
+
+                return (
+                  <div key={meta.id} className="of-provider-card">
+                    <div className="of-provider-top">
+                      <div className="of-provider-select">
+                        <span className="of-provider-name">{meta.name}</span>
+                        <span className="of-badge">{meta.badge}</span>
+                      </div>
+                    </div>
+                    <p className="of-provider-desc">{meta.description}</p>
+                    <label htmlFor={inputId} className="of-field-label">
+                      {meta.name} API Key
+                    </label>
+                    <div className="of-input-group">
+                      <input
+                        id={inputId}
+                        type={isRevealed ? 'text' : 'password'}
+                        value={value}
+                        placeholder={meta.placeholder}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="of-input"
+                        onChange={(event) => {
+                          const nextVal = event.target.value;
+                          setKeyTests((prev) => ({ ...prev, [meta.id]: { status: 'idle' } }));
+                          updateForm({ [meta.field]: nextVal });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="of-icon-btn"
+                        aria-label={isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`}
+                        aria-pressed={isRevealed}
+                        onClick={() =>
+                          setRevealedKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
+                        }
+                      >
+                        <IconEye open={isRevealed} />
+                      </button>
+                      <button
+                        type="button"
+                        className="of-btn-secondary"
+                        aria-label={meta.verifyAriaLabel}
+                        disabled={testState.status === 'testing' || !value.trim()}
+                        onClick={() => void handleTestSecondaryKey(meta)}
+                      >
+                        {testState.status === 'testing' ? 'Testing…' : 'Test Key'}
+                      </button>
+                    </div>
+                    {hasPrefixMismatch && (
+                      <p className="of-hint of-hint-warn">
+                        Typical {meta.name} keys begin with <code>{meta.prefixHint}</code>.
+                      </p>
+                    )}
+                    {testState.message && (
+                      <p
+                        className={`of-hint ${
+                          testState.status === 'ok'
+                            ? 'of-hint-ok'
+                            : testState.status === 'error'
+                              ? 'of-hint-error'
+                              : ''
+                        }`}
+                      >
+                        {testState.message}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-custom-endpoint`} className="of-field-label">
+                Custom Proxy / Server Endpoint URL (Optional)
+              </label>
+              <input
+                id={`${baseId}-custom-endpoint`}
+                type="url"
+                value={form.customEndpointUrl}
+                placeholder="https://open-flow-server.example.com or http://127.0.0.1:3001"
+                autoComplete="off"
+                spellCheck={false}
+                className="of-input"
+                onChange={(event) => updateForm({ customEndpointUrl: event.target.value })}
+              />
+              {!customEndpointValidation.valid ? (
+                <p className="of-hint of-hint-error">{customEndpointValidation.error}</p>
+              ) : (
+                <p className="of-hint">
+                  Leave empty to connect directly to Groq or OpenAI APIs.
+                </p>
+              )}
+            </div>
+          </div>
         </section>
 
-        {/* Section 2: Hotkey Selection */}
+        {/* Section 2: T3 Note Bot Webhook / URL Config */}
+        <section className="of-card" aria-labelledby={`${baseId}-t3bot-heading`}>
+          <div className="of-card-header">
+            <div className="of-card-icon">
+              <IconWebhook />
+            </div>
+            <div>
+              <h3 id={`${baseId}-t3bot-heading`} className="of-card-title">
+                T3 Note Bot Webhook &amp; URL
+              </h3>
+              <p className="of-card-subtitle">
+                Forward dictated notes, tasks, and meeting summaries directly to your T3 Note Bot endpoint.
+              </p>
+            </div>
+          </div>
+
+          <div className="of-toggle-stack">
+            <ToggleSwitch
+              id={`${baseId}-t3bot-enabled`}
+              checked={form.t3NoteBotEnabled}
+              label="Enable T3 Note Bot integration"
+              description="Dispatch voice notes and triggered transcripts to your T3 Note Bot webhook URL."
+              onChange={(checked) => {
+                setWebhookTest({ status: 'idle' });
+                updateForm({ t3NoteBotEnabled: checked });
+              }}
+            />
+          </div>
+
+          <div className="of-field-grid">
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-t3bot-url`} className="of-field-label">
+                T3 Note Bot Webhook URL
+              </label>
+              <div className="of-input-group">
+                <input
+                  id={`${baseId}-t3bot-url`}
+                  type="url"
+                  value={form.t3NoteBotWebhookUrl}
+                  placeholder="https://your-t3-note-bot.example.com/webhook/notes"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="of-input"
+                  onChange={(event) => {
+                    setWebhookTest({ status: 'idle' });
+                    updateForm({ t3NoteBotWebhookUrl: event.target.value });
+                  }}
+                />
+                <button
+                  type="button"
+                  className="of-btn-secondary"
+                  disabled={webhookTest.status === 'testing' || !form.t3NoteBotWebhookUrl.trim()}
+                  onClick={() => void handleTestWebhook()}
+                >
+                  {webhookTest.status === 'testing' ? 'Testing…' : 'Test Webhook'}
+                </button>
+              </div>
+              {!webhookUrlValidation.valid && (
+                <p className="of-hint of-hint-error">{webhookUrlValidation.error}</p>
+              )}
+              {webhookTest.message && (
+                <p
+                  className={`of-hint ${
+                    webhookTest.status === 'ok'
+                      ? 'of-hint-ok'
+                      : webhookTest.status === 'error'
+                        ? 'of-hint-error'
+                        : ''
+                  }`}
+                >
+                  {webhookTest.message}
+                </p>
+              )}
+            </div>
+
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-t3bot-token`} className="of-field-label">
+                Webhook Secret / API Key (Optional)
+              </label>
+              <div className="of-input-group">
+                <input
+                  id={`${baseId}-t3bot-token`}
+                  type={revealedKeys.t3NoteBotToken ? 'text' : 'password'}
+                  value={form.t3NoteBotToken}
+                  placeholder="Optional Bearer token or webhook secret"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="of-input"
+                  onChange={(event) => {
+                    setWebhookTest({ status: 'idle' });
+                    updateForm({ t3NoteBotToken: event.target.value });
+                  }}
+                />
+                <button
+                  type="button"
+                  className="of-icon-btn"
+                  aria-label={
+                    revealedKeys.t3NoteBotToken
+                      ? 'Hide T3 Note Bot token'
+                      : 'Show T3 Note Bot token'
+                  }
+                  aria-pressed={revealedKeys.t3NoteBotToken}
+                  onClick={() =>
+                    setRevealedKeys((prev) => ({
+                      ...prev,
+                      t3NoteBotToken: !prev.t3NoteBotToken,
+                    }))
+                  }
+                >
+                  <IconEye open={revealedKeys.t3NoteBotToken} />
+                </button>
+              </div>
+              <p className="of-hint">
+                Sent in <code>Authorization: Bearer</code> and <code>X-Webhook-Secret</code> headers.
+              </p>
+            </div>
+
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-t3bot-project`} className="of-field-label">
+                Default Project / Workspace (Optional)
+              </label>
+              <input
+                id={`${baseId}-t3bot-project`}
+                type="text"
+                value={form.t3NoteBotProject}
+                placeholder="e.g. inbox, engineering, personal"
+                autoComplete="off"
+                spellCheck={false}
+                className="of-input"
+                onChange={(event) => updateForm({ t3NoteBotProject: event.target.value })}
+              />
+            </div>
+
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-t3bot-tags`} className="of-field-label">
+                Default Tags (Comma-separated)
+              </label>
+              <input
+                id={`${baseId}-t3bot-tags`}
+                type="text"
+                value={form.t3NoteBotTags}
+                placeholder="e.g. voice, inbox, open-flow"
+                autoComplete="off"
+                spellCheck={false}
+                className="of-input"
+                onChange={(event) => updateForm({ t3NoteBotTags: event.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="of-subsection">
+            <span className="of-field-label">Default Note Classification</span>
+            <div className="of-chip-row" role="radiogroup" aria-label="Default T3 note kind">
+              {T3_NOTE_KINDS.map((kind) => {
+                const selected = form.t3NoteBotKind === kind.value;
+                return (
+                  <button
+                    key={kind.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
+                    onClick={() => updateForm({ t3NoteBotKind: kind.value })}
+                  >
+                    {kind.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="of-segmented-row of-subsection">
+            <div>
+              <span className="of-toggle-label">Note Dispatch Rule</span>
+              <p className="of-toggle-desc">
+                Send every dictation or only utterances beginning with a spoken note trigger.
+              </p>
+            </div>
+            <div className="of-segmented" role="radiogroup" aria-label="T3 Note Bot dispatch rule">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={form.t3NoteBotSendMode === 'always'}
+                className={`of-seg-btn ${form.t3NoteBotSendMode === 'always' ? 'is-selected' : ''}`}
+                onClick={() => updateForm({ t3NoteBotSendMode: 'always' })}
+              >
+                Every Dictation
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={form.t3NoteBotSendMode === 'trigger'}
+                className={`of-seg-btn ${form.t3NoteBotSendMode === 'trigger' ? 'is-selected' : ''}`}
+                onClick={() => updateForm({ t3NoteBotSendMode: 'trigger' })}
+              >
+                Trigger Prefix
+              </button>
+            </div>
+          </div>
+
+          {form.t3NoteBotSendMode === 'trigger' && (
+            <div className="of-field-block">
+              <label htmlFor={`${baseId}-t3bot-prefix`} className="of-field-label">
+                Note Trigger Prefix
+              </label>
+              <input
+                id={`${baseId}-t3bot-prefix`}
+                type="text"
+                value={form.t3NoteBotTriggerPrefix}
+                placeholder="note:"
+                autoComplete="off"
+                spellCheck={false}
+                className="of-input"
+                onChange={(event) => updateForm({ t3NoteBotTriggerPrefix: event.target.value })}
+              />
+              <p className="of-hint">
+                Only dictations starting with <code>{form.t3NoteBotTriggerPrefix.trim() || 'note:'}</code> will be forwarded to T3 Note Bot.
+              </p>
+            </div>
+          )}
+
+          <div className="of-subsection">
+            <ToggleSwitch
+              id={`${baseId}-t3bot-metadata`}
+              checked={form.t3NoteBotIncludeMetadata}
+              disabled={!form.t3NoteBotEnabled}
+              label="Auto-attach active app &amp; context metadata"
+              description="Includes source app name, window title, raw transcript, and timestamp in the T3 payload."
+              onChange={(checked) => updateForm({ t3NoteBotIncludeMetadata: checked })}
+            />
+          </div>
+
+          {form.t3NoteBotEnabled && !form.t3NoteBotWebhookUrl.trim() && (
+            <div className="of-callout-warn" role="alert">
+              T3 Note Bot is enabled, but no webhook URL is configured yet.
+            </div>
+          )}
+        </section>
+
+        {/* Section 3: Hotkey Selection */}
         <section className="of-card" aria-labelledby={`${baseId}-hotkey-heading`}>
           <div className="of-card-header">
             <div className="of-card-icon">
@@ -1038,10 +2196,10 @@ export function SettingsView({
             </div>
             <div>
               <h3 id={`${baseId}-hotkey-heading`} className="of-card-title">
-                Dictation Hotkey
+                Dictation Hotkeys
               </h3>
               <p className="of-card-subtitle">
-                Trigger voice capture from anywhere on your system.
+                Configure your primary dictation trigger, quick T3 note shortcut, call recording, and cancel key.
               </p>
             </div>
           </div>
@@ -1054,10 +2212,14 @@ export function SettingsView({
             <div className="of-hotkey-actions">
               <button
                 type="button"
-                className={`of-btn-secondary ${isRecordingHotkey ? 'is-recording' : ''}`}
-                onClick={() => setIsRecordingHotkey((prev) => !prev)}
+                className={`of-btn-secondary ${recordingTarget === 'primary' ? 'is-recording' : ''}`}
+                onClick={() =>
+                  setRecordingTarget((prev) => (prev === 'primary' ? null : 'primary'))
+                }
               >
-                {isRecordingHotkey ? 'Press shortcut (Esc to cancel)…' : 'Record Custom Shortcut'}
+                {recordingTarget === 'primary'
+                  ? 'Press shortcut (Esc to cancel)…'
+                  : 'Record Custom Shortcut'}
               </button>
               {form.hotkey !== DEFAULT_SETTINGS.hotkey && (
                 <button
@@ -1082,7 +2244,7 @@ export function SettingsView({
                   aria-checked={active}
                   className={`of-preset-chip ${active ? 'is-selected' : ''}`}
                   onClick={() => {
-                    setIsRecordingHotkey(false);
+                    setRecordingTarget(null);
                     updateForm({ hotkey: preset.value });
                   }}
                 >
@@ -1121,9 +2283,103 @@ export function SettingsView({
               </button>
             </div>
           </div>
+
+          <div className="of-subsection of-secondary-hotkeys">
+            {SECONDARY_HOTKEYS.map((item) => {
+              const currentValue = form[item.field];
+              const isRecording = recordingTarget === item.target;
+
+              return (
+                <div key={item.target} className="of-hotkey-subrow">
+                  <div className="of-hotkey-subcopy">
+                    <span className="of-toggle-label">{item.label}</span>
+                    <p className="of-toggle-desc">{item.description}</p>
+                  </div>
+                  <div className="of-hotkey-actions">
+                    <kbd className="of-kbd">
+                      {currentValue ? formatHotkeyDisplay(currentValue) : 'Not set'}
+                    </kbd>
+                    <button
+                      type="button"
+                      className={`of-btn-secondary ${isRecording ? 'is-recording' : ''}`}
+                      onClick={() =>
+                        setRecordingTarget((prev) => (prev === item.target ? null : item.target))
+                      }
+                    >
+                      {isRecording ? 'Press keys (Esc to cancel)…' : item.buttonLabel}
+                    </button>
+                    {!currentValue ? (
+                      <button
+                        type="button"
+                        className="of-mini-chip"
+                        onClick={() => {
+                          setRecordingTarget(null);
+                          updateForm({ [item.field]: item.recommendedHint });
+                        }}
+                      >
+                        Use {formatHotkeyDisplay(item.recommendedHint)}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="of-btn-ghost"
+                        onClick={() => updateForm({ [item.field]: '' })}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            <div className="of-hotkey-subrow">
+              <div className="of-hotkey-subcopy">
+                <span className="of-toggle-label">Cancel Dictation Key</span>
+                <p className="of-toggle-desc">
+                  Immediately discard the active recording without pasting or saving.
+                </p>
+              </div>
+              <div className="of-hotkey-actions">
+                <kbd className="of-kbd">{formatHotkeyDisplay(form.cancelHotkey)}</kbd>
+                {CANCEL_KEY_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={`of-mini-chip ${form.cancelHotkey === preset.value ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      setRecordingTarget(null);
+                      updateForm({ cancelHotkey: preset.value });
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`of-btn-secondary ${recordingTarget === 'cancel' ? 'is-recording' : ''}`}
+                  onClick={() =>
+                    setRecordingTarget((prev) => (prev === 'cancel' ? null : 'cancel'))
+                  }
+                >
+                  {recordingTarget === 'cancel'
+                    ? 'Press key (Esc to cancel)…'
+                    : 'Set Cancel Key'}
+                </button>
+              </div>
+            </div>
+
+            {hotkeyConflicts.length > 0 && (
+              <div className="of-callout-warn" role="alert">
+                {hotkeyConflicts.map((msg) => (
+                  <div key={msg}>{msg}</div>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
 
-        {/* Section 3: Auto-Paste & Clipboard */}
+        {/* Section 4: Auto-Paste & Clipboard */}
         <section className="of-card" aria-labelledby={`${baseId}-paste-heading`}>
           <div className="of-card-header">
             <div className="of-card-icon">
@@ -1159,7 +2415,7 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* Section 4: Tone & Writing Style */}
+        {/* Section 5: Tone & Writing Style */}
         <section className="of-card" aria-labelledby={`${baseId}-tone-heading`}>
           <div className="of-card-header">
             <div className="of-card-icon">
@@ -1241,7 +2497,9 @@ export function SettingsView({
           className="of-btn-ghost"
           disabled={saving || settingsEqual(form, DEFAULT_SETTINGS)}
           onClick={() => {
-            setKeyTests({ openai: { status: 'idle' }, groq: { status: 'idle' } });
+            setKeyTests(INITIAL_KEY_TESTS);
+            setWebhookTest({ status: 'idle' });
+            setRecordingTarget(null);
             updateForm(DEFAULT_SETTINGS);
           }}
         >
@@ -1256,6 +2514,7 @@ export function SettingsView({
               disabled={saving}
               onClick={() => {
                 setSaveBanner(null);
+                setRecordingTarget(null);
                 setForm(savedSnapshot);
                 onChange?.(savedSnapshot);
               }}
@@ -1469,6 +2728,37 @@ const SETTINGS_STYLES = `
   color: var(--of-text-muted);
 }
 
+.of-subsection {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-subsection-header {
+  margin-bottom: 12px;
+}
+
+.of-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.of-field-block {
+  margin-top: 12px;
+}
+
+.of-field-grid .of-field-block {
+  margin-top: 0;
+}
+
+.of-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .of-provider-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
@@ -1596,7 +2886,8 @@ const SETTINGS_STYLES = `
 .of-icon-btn,
 .of-btn-secondary,
 .of-btn-primary,
-.of-btn-ghost {
+.of-btn-ghost,
+.of-mini-chip {
   border-radius: 8px;
   font-size: 12.5px;
   font-weight: 550;
@@ -1638,6 +2929,26 @@ const SETTINGS_STYLES = `
   border-color: var(--of-warn);
   background: var(--of-warn-bg);
   color: var(--of-warn);
+}
+
+.of-mini-chip {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  background: var(--of-surface-elevated);
+  color: var(--of-text-muted);
+  border: 1px solid var(--of-border);
+}
+
+.of-mini-chip:hover {
+  color: var(--of-text);
+  border-color: var(--of-border-strong);
+}
+
+.of-mini-chip.is-selected {
+  border-color: var(--of-accent);
+  background: var(--of-accent-soft);
+  color: var(--of-accent);
 }
 
 .of-btn-primary {
@@ -1740,8 +3051,28 @@ const SETTINGS_STYLES = `
 
 .of-hotkey-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.of-secondary-hotkeys {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.of-hotkey-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.of-hotkey-subcopy {
+  min-width: 220px;
+  flex: 1 1 240px;
 }
 
 .of-preset-grid {

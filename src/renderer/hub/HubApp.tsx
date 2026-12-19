@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  StagingFeedbackBanner,
+  isWebMode,
+  type StagingFeedbackEntry,
+} from './components/StagingFeedbackBanner';
 import './hub.css';
 
 export type HubTabId =
   | 'home'
-  | 'history'
+  | 'calls'
+  | 'transform'
   | 'dictionary'
+  | 'style'
   | 'snippets'
+  | 'history'
   | 'settings';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -60,6 +68,10 @@ export interface HubAppProps {
   userName?: string;
   /** Optional version string shown in Settings. */
   appVersion?: string;
+  /** Override automatic Web mode detection for the Staging Preview banner. */
+  webMode?: boolean;
+  /** Optional handler invoked when staging feedback is saved. */
+  onFeedbackSubmit?: (entry: StagingFeedbackEntry) => Promise<void> | void;
   /** Optional fallback children when no tab-specific view is provided. */
   children?: React.ReactNode;
 }
@@ -143,31 +155,52 @@ export const HUB_NAV_ITEMS: readonly HubNavItem[] = [
     section: 'primary',
   },
   {
-    id: 'history',
-    label: 'History',
-    description: 'Searchable log of your recent voice transcriptions',
+    id: 'calls',
+    label: 'Calls',
+    description: 'Meeting transcriptions, call notes, and summaries',
     shortcut: '⌘2',
+    section: 'primary',
+  },
+  {
+    id: 'transform',
+    label: 'Transform',
+    description: 'AI text transformations, rewrites, and prompt presets',
+    shortcut: '⌘3',
     section: 'primary',
   },
   {
     id: 'dictionary',
     label: 'Dictionary',
     description: 'Custom names, jargon, and spelling replacements',
-    shortcut: '⌘3',
+    shortcut: '⌘4',
+    section: 'primary',
+  },
+  {
+    id: 'style',
+    label: 'Style',
+    description: 'Tone profiles, writing rules, and per-app formatting',
+    shortcut: '⌘5',
     section: 'primary',
   },
   {
     id: 'snippets',
     label: 'Snippets',
     description: 'Voice-activated text expansions and templates',
-    shortcut: '⌘4',
+    shortcut: '⌘6',
+    section: 'primary',
+  },
+  {
+    id: 'history',
+    label: 'History',
+    description: 'Searchable log of your recent voice transcriptions',
+    shortcut: '⌘7',
     section: 'primary',
   },
   {
     id: 'settings',
     label: 'Settings',
     description: 'Audio input, hotkeys, speech engine, and appearance',
-    shortcut: '⌘5',
+    shortcut: '⌘8',
     section: 'footer',
   },
 ];
@@ -286,6 +319,61 @@ function HomeIcon({ size = 17 }: IconProps) {
         strokeWidth="1.6"
         strokeLinecap="round"
         strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function CallsIcon({ size = 17 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M4.5 3.75h2.6a1 1 0 01.96.73l.64 2.32a1 1 0 01-.28.99l-1.28 1.28a10.5 10.5 0 004.79 4.79l1.28-1.28a1 1 0 01.99-.28l2.32.64a1 1 0 01.73.96v2.6a1.25 1.25 0 01-1.35 1.25A13.5 13.5 0 013.25 5.1 1.25 1.25 0 014.5 3.75z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function TransformIcon({ size = 17 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M10 3l1.35 3.65L15 8l-3.65 1.35L10 13l-1.35-3.65L5 8l3.65-1.35L10 3z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.25 12.5l.65 1.6 1.6.65-1.6.65-.65 1.6-.65-1.6-1.6-.65 1.6-.65.65-1.6zM4.5 13l.45 1.05L6 14.5l-1.05.45L4.5 16l-.45-1.05L3 14.5l1.05-.45L4.5 13z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function StyleIcon({ size = 17 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M13.75 3.75l2.5 2.5-8.5 8.5-3.5 1 1-3.5 8.5-8.5z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M11.75 5.75l2.5 2.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
       />
     </svg>
   );
@@ -445,12 +533,18 @@ function renderNavIcon(tab: HubTabId): React.ReactNode {
   switch (tab) {
     case 'home':
       return <HomeIcon />;
-    case 'history':
-      return <HistoryIcon />;
+    case 'calls':
+      return <CallsIcon />;
+    case 'transform':
+      return <TransformIcon />;
     case 'dictionary':
       return <DictionaryIcon />;
+    case 'style':
+      return <StyleIcon />;
     case 'snippets':
       return <SnippetsIcon />;
+    case 'history':
+      return <HistoryIcon />;
     case 'settings':
       return <SettingsIcon />;
   }
@@ -564,6 +658,171 @@ function DefaultHomeView({
         </div>
       </section>
     </>
+  );
+}
+
+function DefaultCallsView() {
+  const [query, setQuery] = useState('');
+
+  return (
+    <section className="hub-card">
+      <div className="hub-card-header">
+        <div>
+          <h3 className="hub-card-title">Calls &amp; Meeting Notes</h3>
+          <p className="hub-card-subtitle">
+            Record, transcribe, and summarize voice calls or meetings locally.
+          </p>
+        </div>
+        <div className="hub-toolbar">
+          <div className="hub-input-wrap">
+            <span className="hub-input-icon">
+              <SearchIcon />
+            </span>
+            <input
+              type="search"
+              className="hub-input has-icon"
+              placeholder="Search calls…"
+              aria-label="Search calls"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+        </div>
+      </div>
+      <div className="hub-empty-state">
+        <p className="hub-empty-title">
+          {query.trim() ? `No calls matching "${query.trim()}"` : 'No call recordings yet'}
+        </p>
+        <p className="hub-empty-desc">
+          Start a call session to capture speaker transcripts, key takeaways, and action items.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function DefaultTransformView() {
+  const [preset, setPreset] = useState<'polish' | 'summarize' | 'bullets' | 'email'>('polish');
+  const [sourceText, setSourceText] = useState('');
+
+  return (
+    <section className="hub-card">
+      <div className="hub-card-header">
+        <div>
+          <h3 className="hub-card-title">Text Transform</h3>
+          <p className="hub-card-subtitle">
+            Clean up, rewrite, or reformat dictated text with reusable presets.
+          </p>
+        </div>
+        <div className="hub-segmented" role="radiogroup" aria-label="Transform preset">
+          {(
+            [
+              { id: 'polish', label: 'Polish' },
+              { id: 'summarize', label: 'Summarize' },
+              { id: 'bullets', label: 'Bullets' },
+              { id: 'email', label: 'Email' },
+            ] as const
+          ).map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              role="radio"
+              aria-checked={preset === option.id}
+              className={`hub-segmented-btn${preset === option.id ? ' is-active' : ''}`}
+              onClick={() => setPreset(option.id)}
+            >
+              <span>{option.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="hub-list-row">
+        <div className="hub-input-wrap" style={{ width: '100%' }}>
+          <input
+            type="text"
+            className="hub-input"
+            placeholder="Paste or type text to transform…"
+            aria-label="Text to transform"
+            value={sourceText}
+            onChange={(e) => setSourceText(e.target.value)}
+          />
+        </div>
+      </div>
+      <div className="hub-empty-state">
+        <p className="hub-empty-title">
+          {sourceText.trim()
+            ? `Ready to apply "${preset}" transform`
+            : 'Choose a preset above to transform text'}
+        </p>
+        <p className="hub-empty-desc">
+          Configure a language model in Settings to run live rewrites and prompt templates.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+const DEFAULT_STYLE_OPTIONS = [
+  {
+    id: 'natural',
+    label: 'Natural',
+    desc: 'Light punctuation and filler cleanup while keeping your voice.',
+  },
+  {
+    id: 'concise',
+    label: 'Concise',
+    desc: 'Tighter phrasing with unnecessary words removed.',
+  },
+  {
+    id: 'formal',
+    label: 'Formal',
+    desc: 'Professional grammar and polished sentence structure.',
+  },
+  {
+    id: 'casual',
+    label: 'Casual',
+    desc: 'Relaxed conversational tone for chat and quick replies.',
+  },
+] as const;
+
+type DefaultStyleId = (typeof DEFAULT_STYLE_OPTIONS)[number]['id'];
+
+function DefaultStyleView() {
+  const [selectedStyle, setSelectedStyle] = useState<DefaultStyleId>('natural');
+
+  return (
+    <section className="hub-card">
+      <div className="hub-card-header">
+        <div>
+          <h3 className="hub-card-title">Writing Style</h3>
+          <p className="hub-card-subtitle">
+            Select how Open Flow shapes tone and formatting across your apps.
+          </p>
+        </div>
+      </div>
+      <div className="hub-list" role="radiogroup" aria-label="Writing style presets">
+        {DEFAULT_STYLE_OPTIONS.map((style) => {
+          const isSelected = selectedStyle === style.id;
+          return (
+            <div key={style.id} className="hub-list-row">
+              <div className="hub-list-row-main">
+                <span className="hub-list-row-title">{style.label}</span>
+                <span className="hub-list-row-meta">{style.desc}</span>
+              </div>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                className={`hub-btn${isSelected ? ' hub-btn-primary' : ''}`}
+                onClick={() => setSelectedStyle(style.id)}
+              >
+                {isSelected ? 'Active' : 'Select'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -888,7 +1147,7 @@ function DefaultSettingsView({
 
 /**
  * macOS-native Hub dashboard shell featuring a translucent collapsible sidebar
- * (Home, History, Dictionary, Snippets, Settings) and adaptive Dark/Light theming.
+ * (Home, Calls, Transform, Dictionary, Style, Snippets, History, Settings) and adaptive Dark/Light theming.
  */
 export function HubApp({
   initialTab = 'home',
@@ -907,6 +1166,8 @@ export function HubApp({
   hotkeyLabel: propHotkeyLabel,
   userName,
   appVersion: propAppVersion,
+  webMode,
+  onFeedbackSubmit,
   children,
 }: HubAppProps) {
   const [uncontrolledTab, setUncontrolledTab] = useState<HubTabId>(initialTab);
@@ -930,6 +1191,7 @@ export function HubApp({
 
   const hotkeyLabel = propHotkeyLabel ?? bridgeHotkey ?? 'Fn';
   const appVersion = propAppVersion ?? bridgeVersion;
+  const effectiveWebMode = useMemo(() => webMode ?? isWebMode(), [webMode]);
 
   const effectiveStatus = bridgeStatus ?? propEngineStatus;
   const effectiveStatusLabel = statusLabel ?? STATUS_LABELS[effectiveStatus];
@@ -1155,7 +1417,7 @@ export function HubApp({
     };
   }, [controlledTheme, initialTheme, propAppVersion, selectTab]);
 
-  // Global macOS keyboard shortcuts: Cmd+1..5 for tabs, Cmd+\ for sidebar, Esc for drawer.
+  // Global macOS keyboard shortcuts: Cmd+1..8 for tabs, Cmd+\ for sidebar, Esc for drawer.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -1264,14 +1526,23 @@ export function HubApp({
           />
         );
         break;
-      case 'history':
-        defaultView = <DefaultHistoryView hotkeyLabel={hotkeyLabel} />;
+      case 'calls':
+        defaultView = <DefaultCallsView />;
+        break;
+      case 'transform':
+        defaultView = <DefaultTransformView />;
         break;
       case 'dictionary':
         defaultView = <DefaultDictionaryView />;
         break;
+      case 'style':
+        defaultView = <DefaultStyleView />;
+        break;
       case 'snippets':
         defaultView = <DefaultSnippetsView />;
+        break;
+      case 'history':
+        defaultView = <DefaultHistoryView hotkeyLabel={hotkeyLabel} />;
         break;
       case 'settings':
         defaultView = (
@@ -1373,6 +1644,15 @@ export function HubApp({
       </aside>
 
       <div className="hub-main">
+        {effectiveWebMode ? (
+          <StagingFeedbackBanner
+            currentTab={currentTab}
+            resolvedTheme={resolvedTheme}
+            appVersion={appVersion}
+            onFeedbackSubmit={onFeedbackSubmit}
+          />
+        ) : null}
+
         <header className="hub-topbar">
           <div className="hub-topbar-left">
             <button

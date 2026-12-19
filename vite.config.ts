@@ -196,6 +196,45 @@ function tryLoadElectronPlugin(
   }
 }
 
+function createClientBaseConfig(
+  command: 'build' | 'serve',
+  root: string,
+  plugins: PluginOption[],
+  outDir: string,
+  input: Record<string, string>,
+  publicDir?: string | false,
+): UserConfig {
+  return {
+    root,
+    base: './',
+    ...(publicDir !== undefined ? { publicDir } : {}),
+    clearScreen: false,
+    plugins,
+    resolve: {
+      alias: getSharedAliases(),
+    },
+    dev: {
+      sourcemap: {
+        js: true,
+        css: true,
+      },
+    },
+    server: {
+      port: 5173,
+      strictPort: true,
+    },
+    build: {
+      outDir,
+      emptyOutDir: true,
+      sourcemap: command === 'serve',
+      target: 'es2022',
+      rollupOptions: {
+        input,
+      },
+    },
+  };
+}
+
 function createRendererConfig(
   command: 'build' | 'serve',
   mode: string,
@@ -227,35 +266,42 @@ function createRendererConfig(
     }
   }
 
-  return {
-    root: useRendererAsRoot ? rendererDir : configDir,
-    base: './',
-    clearScreen: false,
+  return createClientBaseConfig(
+    command,
+    useRendererAsRoot ? rendererDir : configDir,
     plugins,
-    resolve: {
-      alias: getSharedAliases(),
+    resolve(configDir, 'dist/renderer'),
+    {
+      hub: hubEntry,
+      overlay: overlayEntry,
     },
-    dev: {
-      sourcemap: {
-        js: true,
-        css: true,
+  );
+}
+
+function createWebConfig(command: 'build' | 'serve'): UserConfig {
+  const rendererDir = resolve(configDir, 'src/renderer');
+  const hubEntry = resolveFirstExisting([
+    resolve(rendererDir, 'web/index.html'),
+    resolve(rendererDir, 'hub/index.html'),
+    resolve(rendererDir, 'hub.html'),
+    resolve(configDir, 'hub.html'),
+  ]);
+  const publicCandidate = resolve(configDir, 'public');
+
+  return {
+    ...createClientBaseConfig(
+      command,
+      dirname(hubEntry),
+      [react()],
+      resolve(configDir, 'dist-web'),
+      {
+        index: hubEntry,
       },
-    },
-    server: {
-      port: 5173,
+      existsSync(publicCandidate) ? publicCandidate : false,
+    ),
+    preview: {
+      port: 4173,
       strictPort: true,
-    },
-    build: {
-      outDir: resolve(configDir, 'dist/renderer'),
-      emptyOutDir: true,
-      sourcemap: command === 'serve',
-      target: 'es2022',
-      rollupOptions: {
-        input: {
-          hub: hubEntry,
-          overlay: overlayEntry,
-        },
-      },
     },
   };
 }
@@ -264,7 +310,10 @@ export default defineConfig(({ command, mode }) => {
   const pkg = readPackageManifest();
   const buildTarget =
     process.env.BUILD_TARGET ??
-    (mode === 'main' || mode === 'preload' || mode === 'renderer'
+    (mode === 'main' ||
+    mode === 'preload' ||
+    mode === 'renderer' ||
+    mode === 'web'
       ? mode
       : 'renderer');
 
@@ -274,6 +323,10 @@ export default defineConfig(({ command, mode }) => {
 
   if (buildTarget === 'preload') {
     return createPreloadConfig(command, pkg);
+  }
+
+  if (buildTarget === 'web') {
+    return createWebConfig(command);
   }
 
   return createRendererConfig(command, mode, pkg);

@@ -19,7 +19,10 @@ const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB (Whisper API limit)
 const DEFAULT_MAX_JSON_AUDIO_BYTES = 35 * 1024 * 1024; // Base64 overhead for 25 MB audio
 const DEFAULT_MAX_CLEANUP_BYTES = 1 * 1024 * 1024;
+const DEFAULT_MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_COLLECTION_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_SYNC_BYTES = 2 * 1024 * 1024;
+const DEFAULT_DIST_WEB_DIR = path.resolve(__dirname, '..', 'dist-web');
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_RATE_LIMIT_MAX = 120;
@@ -45,13 +48,53 @@ const MIME_TO_EXTENSION = {
 
 const CLEANUP_TONES = new Set([
   'default',
+  'natural',
   'casual',
   'professional',
   'concise',
   'formal',
+  'technical',
   'code',
   'email',
 ]);
+
+const TRANSFORM_MODE_DIRECTIVES = {
+  cleanup: 'Clean up punctuation, capitalization, paragraph breaks, and spoken artifacts while preserving exact meaning.',
+  default: 'Clean up punctuation, capitalization, paragraph breaks, and spoken artifacts while preserving exact meaning.',
+  natural: 'Clean up the text so it reads naturally and smoothly while preserving the speaker’s exact voice and meaning.',
+  casual: 'Rewrite in a natural, friendly, casual tone while keeping all facts intact.',
+  professional: 'Rewrite in a clear, polished, professional business tone.',
+  formal: 'Rewrite in a polished, formal tone suitable for executive or official communication.',
+  concise: 'Make the text concise and direct by removing redundancy without losing key facts.',
+  shorten: 'Shorten the text significantly while keeping the core message and key facts.',
+  summarize: 'Summarize the key points clearly and concisely based only on the provided text.',
+  summary: 'Summarize the key points clearly and concisely based only on the provided text.',
+  bullets: 'Convert the key points into a clean Markdown bulleted list ("- ...").',
+  'bullet-points': 'Convert the key points into a clean Markdown bulleted list ("- ...").',
+  'format-bullets': 'Convert the key points into a clean Markdown bulleted list ("- ...").',
+  'action-items': 'Extract clear, actionable tasks and next steps as a Markdown bulleted list ("- [ ] ...").',
+  'extract-actions': 'Extract clear, actionable tasks and next steps as a Markdown bulleted list ("- [ ] ...").',
+  tasks: 'Extract clear, actionable tasks and next steps as a Markdown bulleted list ("- [ ] ...").',
+  'meeting-notes': 'Structure the text into concise meeting notes with Summary, Key Points, and Action Items sections.',
+  note: 'Structure the text as a clean note with Title, Summary, Key Points, and Action Items.',
+  't3-note': 'Structure the text as a crisp T3 note with Title, Summary, Key Points, and Action Items.',
+  'structured-prompt': 'Transform the spoken dictation into a crisp, structured AI prompt with Goal, Requirements, and Constraints.',
+  'coding-task': 'Transform the spoken dictation into a clear engineering task prompt with Goal, Implementation Requirements, Constraints, and Verification.',
+  'engineering-task': 'Transform the spoken dictation into a clear engineering task prompt with Goal, Implementation Requirements, Constraints, and Verification.',
+  'concise-brief': 'Condense the input into a crisp executive brief with key points.',
+  email: 'Format the text as a clear, well-structured email body ready to send.',
+  'format-email': 'Format the text as a clear, well-structured email body ready to send.',
+  slack: 'Format the text as a crisp, scannable Slack/chat message.',
+  message: 'Format the text as a crisp, scannable chat message.',
+  code: 'Preserve technical identifiers, symbols, file paths, camelCase/snake_case names, and CLI commands accurately.',
+  'format-code': 'Format and preserve technical identifiers, symbols, file paths, and code snippets accurately.',
+  technical: 'Preserve technical terminology, identifiers, acronyms, and architectural details accurately.',
+  expand: 'Expand rough shorthand notes into clear, complete sentences without inventing facts not present in the source.',
+  translate: 'Translate the text accurately and naturally into the specified target language.',
+  rewrite: 'Rewrite the text cleanly for clarity and flow while preserving exact meaning.',
+  polish: 'Polish grammar, flow, clarity, and formatting while preserving exact meaning.',
+  custom: 'Follow the provided instructions carefully while preserving factual accuracy.',
+};
 
 function parsePositiveInt(value, fallback) {
   if (value === undefined || value === null || value === '') {
@@ -59,6 +102,14 @@ function parsePositiveInt(value, fallback) {
   }
   const parsed = Number.parseInt(String(value), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parsePort(value, fallback) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : fallback;
 }
 
 function normalizeBaseUrl(url, fallback) {
@@ -79,18 +130,40 @@ function normalizeBaseUrl(url, fallback) {
 
 function loadConfig(overrides = {}) {
   const env = process.env;
+  const dataDir = (overrides.dataDir ?? env.DATA_DIR ?? '').trim();
+  const syncDataFile = (
+    overrides.syncDataFile ??
+    env.SYNC_DATA_FILE ??
+    (dataDir ? path.join(dataDir, 'sync.json') : '')
+  ).trim();
+  const fallbackDataDir = dataDir || (syncDataFile ? path.dirname(syncDataFile) : '');
+  const distWebInput = overrides.distWebDir ?? env.DIST_WEB_DIR;
+  const distWebDir = distWebInput ? path.resolve(String(distWebInput)) : DEFAULT_DIST_WEB_DIR;
+
   return {
-    port: parsePositiveInt(overrides.port ?? env.PORT, DEFAULT_PORT),
+    port: parsePort(overrides.port ?? env.PORT, DEFAULT_PORT),
     host: overrides.host ?? env.HOST ?? DEFAULT_HOST,
     corsOrigin: overrides.corsOrigin ?? env.CORS_ORIGIN ?? '*',
     proxyToken: (overrides.proxyToken ?? env.OPENFLOW_PROXY_TOKEN ?? env.PROXY_AUTH_TOKEN ?? '').trim(),
+    distWebDir,
     maxAudioBytes: parsePositiveInt(overrides.maxAudioBytes ?? env.MAX_AUDIO_BYTES, DEFAULT_MAX_AUDIO_BYTES),
     upstreamTimeoutMs: parsePositiveInt(overrides.upstreamTimeoutMs ?? env.UPSTREAM_TIMEOUT_MS, DEFAULT_UPSTREAM_TIMEOUT_MS),
     rateLimitWindowMs: parsePositiveInt(overrides.rateLimitWindowMs ?? env.RATE_LIMIT_WINDOW_MS, DEFAULT_RATE_LIMIT_WINDOW_MS),
     rateLimitMax: parsePositiveInt(overrides.rateLimitMax ?? env.RATE_LIMIT_MAX, DEFAULT_RATE_LIMIT_MAX),
     allowHeuristicFallback: (overrides.allowHeuristicFallback ?? env.ALLOW_HEURISTIC_FALLBACK) === true ||
       String(overrides.allowHeuristicFallback ?? env.ALLOW_HEURISTIC_FALLBACK).toLowerCase() === 'true',
-    syncDataFile: (overrides.syncDataFile ?? env.SYNC_DATA_FILE ?? '').trim(),
+    dataDir,
+    syncDataFile,
+    callsDataFile: (
+      overrides.callsDataFile ??
+      env.CALLS_DATA_FILE ??
+      (fallbackDataDir ? path.join(fallbackDataDir, 'calls.json') : '')
+    ).trim(),
+    t3NotesDataFile: (
+      overrides.t3NotesDataFile ??
+      env.T3_NOTES_DATA_FILE ??
+      (fallbackDataDir ? path.join(fallbackDataDir, 't3-notes.json') : '')
+    ).trim(),
     defaultTranscribeProvider: (overrides.defaultTranscribeProvider ?? env.DEFAULT_TRANSCRIBE_PROVIDER ?? 'openai').toLowerCase(),
     defaultTranscribeModel: {
       openai: overrides.openaiTranscribeModel ?? env.OPENAI_TRANSCRIBE_MODEL ?? 'whisper-1',
@@ -182,7 +255,7 @@ function createCorsMiddleware(corsOrigin) {
       res.setHeader('Vary', 'Origin');
     }
 
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, X-Proxy-Token, X-Sync-Key, X-API-Key, X-OpenAI-API-Key, X-Groq-API-Key, X-Anthropic-API-Key, X-Deepgram-API-Key'
@@ -292,7 +365,8 @@ function parseMultipartFormData(buffer, contentType) {
 
   const boundaryMarker = Buffer.from(`--${boundary}`);
   const headerSeparator = Buffer.from('\r\n\r\n');
-  const fields = {};
+  const lfHeaderSeparator = Buffer.from('\n\n');
+  const fields = Object.create(null);
   const files = [];
 
   let cursor = buffer.indexOf(boundaryMarker);
@@ -320,7 +394,12 @@ function parseMultipartFormData(buffer, contentType) {
       break;
     }
 
-    const headerEnd = buffer.indexOf(headerSeparator, partStart);
+    let sepLen = headerSeparator.length;
+    let headerEnd = buffer.indexOf(headerSeparator, partStart);
+    if (headerEnd === -1 || headerEnd >= nextBoundary) {
+      headerEnd = buffer.indexOf(lfHeaderSeparator, partStart);
+      sepLen = lfHeaderSeparator.length;
+    }
     if (headerEnd === -1 || headerEnd >= nextBoundary) {
       throw new HttpError(400, 'MALFORMED_MULTIPART_PART', 'Malformed multipart headers.');
     }
@@ -333,7 +412,7 @@ function parseMultipartFormData(buffer, contentType) {
       bodyEnd -= 1;
     }
 
-    const partBody = buffer.subarray(headerEnd + headerSeparator.length, bodyEnd);
+    const partBody = buffer.subarray(headerEnd + sepLen, bodyEnd);
     const parsedHeaders = parsePartHeaders(rawHeaders);
 
     if (parsedHeaders.name) {
@@ -344,7 +423,11 @@ function parseMultipartFormData(buffer, contentType) {
           mimeType: cleanMimeType(parsedHeaders.contentType) || 'application/octet-stream',
           buffer: Buffer.from(partBody),
         });
-      } else {
+      } else if (
+        parsedHeaders.name !== '__proto__' &&
+        parsedHeaders.name !== 'constructor' &&
+        parsedHeaders.name !== 'prototype'
+      ) {
         fields[parsedHeaders.name] = partBody.toString('utf8');
       }
     }
@@ -371,13 +454,13 @@ function parsePartHeaders(rawHeaders) {
     const headerValue = line.slice(colonIndex + 1).trim();
 
     if (headerName === 'content-disposition') {
-      const nameMatch = headerValue.match(/\bname="([^"]+)"/i);
+      const nameMatch = headerValue.match(/\bname=(?:"([^"]+)"|([^;\s]+))/i);
       if (nameMatch) {
-        result.name = nameMatch[1];
+        result.name = nameMatch[1] || nameMatch[2];
       }
-      const filenameMatch = headerValue.match(/\bfilename="([^"]*)"/i);
+      const filenameMatch = headerValue.match(/\bfilename=(?:"([^"]*)"|([^;\s]+))/i);
       if (filenameMatch) {
-        result.filename = filenameMatch[1];
+        result.filename = filenameMatch[1] ?? filenameMatch[2];
       }
     } else if (headerName === 'content-type') {
       result.contentType = headerValue;
@@ -502,6 +585,7 @@ function extractAudioFromRequest(req, maxAudioBytes, defaultProvider) {
       ? options.response_format.trim()
       : (typeof options.responseFormat === 'string' ? options.responseFormat.trim() : ''),
     bodyApiKey: typeof options.apiKey === 'string' ? options.apiKey.trim() : '',
+    mockText: typeof options.mockText === 'string' ? options.mockText.trim() : '',
   };
 }
 
@@ -704,13 +788,20 @@ async function transcribeWithDeepgram({ config, apiKey, audio }) {
 }
 
 function buildCleanupPrompts(options) {
+  return buildTransformPrompts({ ...options, mode: options.tone || 'default' });
+}
+
+function buildTransformPrompts(options) {
+  const mode = String(options.mode || options.tone || 'cleanup').trim().toLowerCase();
   const tone = CLEANUP_TONES.has(options.tone) ? options.tone : 'default';
+  const modeDirective = TRANSFORM_MODE_DIRECTIVES[mode] || TRANSFORM_MODE_DIRECTIVES.cleanup;
+
   const rules = [
-    'You are a precision speech-to-text dictation post-processor.',
-    'Transform the raw spoken transcript inside <transcript> tags into clean, ready-to-paste text.',
-    'Return ONLY the cleaned text. Do not add explanations, quotes, preambles, or markdown wrappers.',
-    'Preserve the speaker’s exact meaning, facts, and intent. Never invent information or answer questions found in the transcript.',
-    'Fix punctuation, capitalization, paragraph breaks, and obvious speech-recognition homophone errors.',
+    'You are a precision speech-to-text dictation and text transformation assistant.',
+    'Transform the input text inside <transcript> tags into ready-to-use output.',
+    'Return ONLY the transformed text. Do not add explanations, quotes, preambles, or markdown fences unless the target format requires structure.',
+    'Preserve the speaker’s facts and intent. Never invent facts that are not supported by the source text.',
+    modeDirective,
   ];
 
   if (options.removeFillers) {
@@ -719,7 +810,7 @@ function buildCleanupPrompts(options) {
   if (options.fixSelfCorrections) {
     rules.push('Resolve mid-sentence spoken self-corrections (e.g., "let us meet Tuesday, actually Wednesday" -> "let us meet Wednesday").');
   }
-  if (tone !== 'default') {
+  if (tone !== 'default' && tone !== mode) {
     rules.push(`Target tone/style: ${tone}.`);
   }
   if (options.appName) {
@@ -742,6 +833,12 @@ function buildCleanupPrompts(options) {
       .map((s) => `"${s.trigger}" -> "${s.replacement}"`)
       .join('; ');
     rules.push(`Expand spoken snippet triggers when clearly invoked: ${formattedSnippets}.`);
+  }
+  if (options.keywords && options.keywords.length > 0) {
+    rules.push(`Focus keywords to incorporate accurately: ${options.keywords.join(', ')}.`);
+  }
+  if (options.title) {
+    rules.push(`Preferred title/heading: ${options.title}`);
   }
   if (options.customPrompt) {
     rules.push(`Additional user instructions: ${options.customPrompt}`);
@@ -770,14 +867,14 @@ function heuristicCleanup(text, options) {
       .replace(/,\s*,+/g, ',');
   }
 
-  for (const snippet of options.snippets) {
+  for (const snippet of options.snippets || []) {
     if (snippet.trigger && typeof snippet.replacement === 'string') {
       const pattern = new RegExp(`\\b${escapeRegExp(snippet.trigger)}\\b`, 'gi');
       result = result.replace(pattern, snippet.replacement);
     }
   }
 
-  for (const term of options.dictionary) {
+  for (const term of options.dictionary || []) {
     const pattern = new RegExp(`\\b${escapeRegExp(term)}\\b`, 'gi');
     result = result.replace(pattern, term);
   }
@@ -789,12 +886,70 @@ function heuristicCleanup(text, options) {
 
   if (result) {
     result = result.charAt(0).toUpperCase() + result.slice(1);
-    if (!/[.!?]$/.test(result) && options.tone !== 'code') {
+    if (!/[.!?]$/.test(result) && options.tone !== 'code' && options.mode !== 'code') {
       result += '.';
     }
   }
 
   return result;
+}
+
+function splitSentencesAndLines(text) {
+  return String(text || '')
+    .split(/\r?\n+/)
+    .flatMap((line) => line.split(/(?<=[.!?])\s+/))
+    .map((part) => part.replace(/^(?:[-*•]+(?:\s+\[[xX\s]\])?)\s+/, '').trim())
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1));
+}
+
+function heuristicTransform(text, options = {}) {
+  const cleaned = heuristicCleanup(text, options);
+  if (!cleaned) {
+    return '';
+  }
+
+  const mode = String(options.mode || options.tone || 'cleanup').trim().toLowerCase();
+  if (mode === 'bullets' || mode === 'bullet-points' || mode === 'format-bullets') {
+    const items = splitSentencesAndLines(cleaned);
+    return items.map((item) => `- ${item}`).join('\n');
+  }
+  if (mode === 'action-items' || mode === 'extract-actions' || mode === 'tasks') {
+    const items = splitSentencesAndLines(cleaned);
+    return items.map((item) => `- [ ] ${item}`).join('\n');
+  }
+  if (mode === 'summarize' || mode === 'summary' || mode === 'concise-brief') {
+    const sentences = splitSentencesAndLines(cleaned);
+    return sentences.slice(0, 3).join(' ');
+  }
+  if (mode === 'meeting-notes' || mode === 'note' || mode === 't3-note') {
+    const items = splitSentencesAndLines(cleaned);
+    const summary = items.slice(0, 2).join(' ');
+    const bullets = items.map((item) => `- ${item}`).join('\n');
+    const heading = options.title ? `# ${options.title}\n\n` : '';
+    return `${heading}## Summary\n${summary}\n\n## Key Points\n${bullets}`;
+  }
+  if (mode === 'structured-prompt' || mode === 'coding-task' || mode === 'engineering-task') {
+    const items = splitSentencesAndLines(cleaned);
+    const title = options.title || deriveTitleFromText(cleaned, 'Structured Prompt');
+    const lines = [`# ${title}`, '', '## Goal', items[0] || cleaned];
+    if (options.keywords && options.keywords.length > 0) {
+      lines.push('', '## Keywords', ...options.keywords.map((k) => `- ${k}`));
+    }
+    if (items.length > 1) {
+      lines.push('', '## Requirements', ...items.slice(1).map((item) => `- ${item}`));
+    }
+    return lines.join('\n');
+  }
+  if (mode === 'concise' || mode === 'shorten') {
+    return cleaned
+      .replace(/\b(?:basically|actually|literally|honestly)\b,?\s*/gi, '')
+      .replace(/\bin order to\b/gi, 'to')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+  }
+
+  return cleaned;
 }
 
 function pickCleanupProvider(req, config, requestedProvider, bodyApiKey) {
@@ -910,37 +1065,81 @@ async function cleanupWithAnthropic({ config, apiKey, model, temperature, prompt
   };
 }
 
-function createSyncStore(syncDataFile) {
-  const namespaces = new Map();
-
-  if (syncDataFile) {
+function atomicWriteJsonFile(filePath, data) {
+  if (!filePath) {
+    return;
+  }
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempFile = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tempFile, filePath);
+  } catch (err) {
     try {
-      if (fs.existsSync(syncDataFile)) {
-        const raw = fs.readFileSync(syncDataFile, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          for (const [key, value] of Object.entries(parsed)) {
-            if (value && typeof value === 'object') {
-              namespaces.set(key, value);
-            }
+      if (fs.existsSync(tempFile)) {
+        fs.unlinkSync(tempFile);
+      }
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function deepMergeObjects(base, patch) {
+  const result = isPlainObject(base) ? { ...base } : {};
+  if (!isPlainObject(patch)) {
+    return result;
+  }
+  for (const [key, val] of Object.entries(patch)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    if (isPlainObject(val) && isPlainObject(result[key])) {
+      result[key] = deepMergeObjects(result[key], val);
+    } else {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function loadJsonObjectFile(filePath, label) {
+  const namespaces = new Map();
+  if (!filePath) {
+    return namespaces;
+  }
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            continue;
+          }
+          if (value && typeof value === 'object') {
+            namespaces.set(key, value);
           }
         }
       }
-    } catch (err) {
-      console.warn(`[${SERVICE_NAME}] Failed to load sync file "${syncDataFile}": ${err.message}`);
     }
+  } catch (err) {
+    console.warn(`[${SERVICE_NAME}] Failed to load ${label} file "${filePath}": ${err.message}`);
   }
+  return namespaces;
+}
+
+function createSyncStore(syncDataFile) {
+  const namespaces = loadJsonObjectFile(syncDataFile, 'sync');
 
   function persist(nextMap = namespaces) {
-    if (!syncDataFile) {
-      return;
-    }
-    const dir = path.dirname(syncDataFile);
-    fs.mkdirSync(dir, { recursive: true });
-    const tempFile = `${syncDataFile}.${process.pid}.${Date.now()}.tmp`;
-    const serialized = JSON.stringify(Object.fromEntries(nextMap.entries()), null, 2);
-    fs.writeFileSync(tempFile, serialized, 'utf8');
-    fs.renameSync(tempFile, syncDataFile);
+    atomicWriteJsonFile(syncDataFile, Object.fromEntries(nextMap.entries()));
   }
 
   function defaultState() {
@@ -970,7 +1169,9 @@ function createSyncStore(syncDataFile) {
 
       const next = mode === 'replace' ? defaultState() : { ...current };
       if (incoming.settings && typeof incoming.settings === 'object' && !Array.isArray(incoming.settings)) {
-        next.settings = mode === 'replace' ? { ...incoming.settings } : { ...current.settings, ...incoming.settings };
+        next.settings = mode === 'replace'
+          ? deepMergeObjects({}, incoming.settings)
+          : deepMergeObjects(current.settings, incoming.settings);
       }
       if (Array.isArray(incoming.dictionary)) {
         next.dictionary = incoming.dictionary.filter((item) => typeof item === 'string' && item.trim()).slice(0, 2000);
@@ -1007,6 +1208,390 @@ function createSyncStore(syncDataFile) {
   };
 }
 
+/**
+ * Creates a namespace-scoped, atomically persisted JSON collection store for CRUD resources.
+ */
+function createJsonCollectionStore(dataFile, { label, notFoundCode, normalizeRecord, sortItems }) {
+  const namespaces = new Map();
+  const loaded = loadJsonObjectFile(dataFile, label);
+  for (const [namespaceId, items] of loaded.entries()) {
+    if (Array.isArray(items)) {
+      namespaces.set(namespaceId, items);
+    }
+  }
+
+  function persist(nextMap = namespaces) {
+    atomicWriteJsonFile(dataFile, Object.fromEntries(nextMap.entries()));
+  }
+
+  function getBucket(namespaceId) {
+    return namespaces.get(namespaceId) || [];
+  }
+
+  return {
+    list(namespaceId, filterFn, query = {}) {
+      let items = [...getBucket(namespaceId)];
+      if (typeof filterFn === 'function') {
+        items = items.filter((item) => filterFn(item, query));
+      }
+      if (typeof sortItems === 'function') {
+        items.sort(sortItems);
+      }
+      const total = items.length;
+      const offset = Math.max(0, Number.parseInt(String(query.offset ?? '0'), 10) || 0);
+      const rawLimit = Number.parseInt(String(query.limit ?? '100'), 10);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 100;
+      return {
+        items: items.slice(offset, offset + limit),
+        total,
+        offset,
+        limit,
+      };
+    },
+
+    getById(namespaceId, id) {
+      return getBucket(namespaceId).find((item) => item.id === id) || null;
+    },
+
+    create(namespaceId, payload) {
+      const bucket = getBucket(namespaceId);
+      const record = normalizeRecord(payload, null);
+      if (bucket.some((item) => item.id === record.id)) {
+        throw new HttpError(409, 'DUPLICATE_ID', `${label} record with id "${record.id}" already exists.`);
+      }
+      const nextBucket = [record, ...bucket];
+      const nextMap = new Map(namespaces);
+      nextMap.set(namespaceId, nextBucket);
+      persist(nextMap);
+      namespaces.set(namespaceId, nextBucket);
+      return record;
+    },
+
+    update(namespaceId, id, payload, { mode = 'patch' } = {}) {
+      const bucket = getBucket(namespaceId);
+      const index = bucket.findIndex((item) => item.id === id);
+      if (index === -1) {
+        throw new HttpError(404, notFoundCode, `${label} record "${id}" not found.`);
+      }
+      const existing = bucket[index];
+      const updated = normalizeRecord(payload, existing, { mode });
+      const nextBucket = [...bucket];
+      nextBucket[index] = updated;
+      const nextMap = new Map(namespaces);
+      nextMap.set(namespaceId, nextBucket);
+      persist(nextMap);
+      namespaces.set(namespaceId, nextBucket);
+      return updated;
+    },
+
+    remove(namespaceId, id) {
+      const bucket = getBucket(namespaceId);
+      const nextBucket = bucket.filter((item) => item.id !== id);
+      if (nextBucket.length === bucket.length) {
+        throw new HttpError(404, notFoundCode, `${label} record "${id}" not found.`);
+      }
+      const nextMap = new Map(namespaces);
+      nextMap.set(namespaceId, nextBucket);
+      persist(nextMap);
+      namespaces.set(namespaceId, nextBucket);
+      return true;
+    },
+  };
+}
+
+function normalizeStringArray(value, limit = 100) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= limit) {
+      break;
+    }
+  }
+  return out;
+}
+
+function normalizeOptionalObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+
+function normalizeNonNegativeNumber(value, fallback = 0) {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function deriveTitleFromText(text, fallback) {
+  const firstLine = String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, '').trim())
+    .find(Boolean);
+  if (!firstLine) {
+    return fallback;
+  }
+  return firstLine.length > 80 ? `${firstLine.slice(0, 77).trimEnd()}...` : firstLine;
+}
+
+function deriveTranscriptFromSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return '';
+  }
+  return segments
+    .map((seg) => {
+      if (typeof seg === 'string') return seg.trim();
+      if (!seg || typeof seg !== 'object') return '';
+      const text = typeof seg.text === 'string' ? seg.text.trim() : '';
+      if (!text) return '';
+      const speaker = typeof seg.speakerLabel === 'string'
+        ? seg.speakerLabel.trim()
+        : (typeof seg.speaker === 'string' ? seg.speaker.trim() : '');
+      return speaker ? `${speaker}: ${text}` : text;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function normalizeCallRecord(input, existing = null, { mode = 'patch' } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'INVALID_REQUEST_BODY', 'Request body must be a JSON object.');
+  }
+
+  const now = new Date().toISOString();
+  const base = existing && mode === 'patch' ? existing : {};
+  const id = existing ? existing.id : (typeof input.id === 'string' && input.id.trim() ? input.id.trim() : crypto.randomUUID());
+
+  const segments = input.segments !== undefined
+    ? (Array.isArray(input.segments) ? input.segments.slice(0, 5000) : [])
+    : (Array.isArray(base.segments) ? base.segments : []);
+
+  const incomingTranscript = input.transcript ?? input.fullText ?? input.rawText;
+  const transcript = incomingTranscript !== undefined
+    ? String(incomingTranscript ?? '')
+    : (base.transcript || deriveTranscriptFromSegments(segments));
+  const rawTitle = input.title !== undefined ? String(input.title ?? '').trim() : base.title;
+  const title = rawTitle || deriveTitleFromText(transcript || deriveTranscriptFromSegments(segments), 'Untitled Call');
+
+  const durationMs = input.durationMs !== undefined
+    ? normalizeNonNegativeNumber(input.durationMs, 0)
+    : (input.durationSeconds !== undefined
+      ? Math.round(normalizeNonNegativeNumber(input.durationSeconds, 0) * 1000)
+      : (input.duration !== undefined
+        ? normalizeNonNegativeNumber(input.duration, 0)
+        : (base.durationMs ?? 0)));
+
+  const participants = input.participants !== undefined
+    ? (Array.isArray(input.participants) ? input.participants.slice(0, 100) : [])
+    : (Array.isArray(base.participants) ? base.participants : []);
+
+  const actionItems = input.actionItems !== undefined
+    ? (Array.isArray(input.actionItems) ? input.actionItems.slice(0, 200) : [])
+    : (Array.isArray(base.actionItems) ? base.actionItems : []);
+
+  const keyPoints = input.keyPoints !== undefined
+    ? normalizeStringArray(input.keyPoints, 200)
+    : (base.keyPoints || []);
+
+  const decisions = input.decisions !== undefined
+    ? normalizeStringArray(input.decisions, 200)
+    : (base.decisions || []);
+
+  return {
+    id,
+    title,
+    status: typeof input.status === 'string' && input.status.trim()
+      ? input.status.trim().toLowerCase()
+      : (base.status || 'completed'),
+    platform: input.platform !== undefined ? String(input.platform ?? '').trim() : (base.platform || 'other'),
+    audioSource: input.audioSource !== undefined ? String(input.audioSource ?? '').trim() : (base.audioSource || 'microphone'),
+    startedAt: input.startedAt !== undefined
+      ? (typeof input.startedAt === 'number' ? new Date(input.startedAt).toISOString() : (String(input.startedAt ?? '').trim() || now))
+      : (existing?.startedAt || now),
+    endedAt: input.endedAt !== undefined
+      ? (typeof input.endedAt === 'number'
+        ? new Date(input.endedAt).toISOString()
+        : (typeof input.endedAt === 'string' && input.endedAt.trim() ? input.endedAt.trim() : null))
+      : (base.endedAt ?? null),
+    durationMs,
+    participants,
+    transcript,
+    segments,
+    summary: input.summary !== undefined ? String(input.summary ?? '') : (base.summary ?? ''),
+    keyPoints,
+    decisions,
+    actionItems,
+    notes: input.notes !== undefined ? String(input.notes ?? '') : (base.notes ?? ''),
+    tags: input.tags !== undefined ? normalizeStringArray(input.tags) : (base.tags || []),
+    provider: input.provider !== undefined ? String(input.provider ?? '').trim() : (base.provider ?? ''),
+    model: input.model !== undefined ? String(input.model ?? '').trim() : (base.model ?? ''),
+    language: input.language !== undefined ? String(input.language ?? '').trim() : (base.language ?? ''),
+    metadata: input.metadata !== undefined ? normalizeOptionalObject(input.metadata) : (base.metadata || {}),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function filterCallRecord(call, query) {
+  const search = String(query.search ?? query.q ?? '').trim().toLowerCase();
+  if (search) {
+    const haystack = [
+      call.title,
+      call.transcript,
+      call.summary,
+      call.notes,
+      ...(call.tags || []),
+      ...(Array.isArray(call.participants) ? call.participants.map((p) => (typeof p === 'string' ? p : p?.name || '')) : []),
+    ]
+      .join('\n')
+      .toLowerCase();
+    if (!haystack.includes(search)) {
+      return false;
+    }
+  }
+  const status = String(query.status ?? '').trim().toLowerCase();
+  if (status && call.status !== status) {
+    return false;
+  }
+  const tag = String(query.tag ?? '').trim().toLowerCase();
+  if (tag && !(call.tags || []).some((t) => t.toLowerCase() === tag)) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeT3NoteRecord(input, existing = null, { mode = 'patch' } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'INVALID_REQUEST_BODY', 'Request body must be a JSON object.');
+  }
+
+  const now = new Date().toISOString();
+  const base = existing && mode === 'patch' ? existing : {};
+  const id = existing ? existing.id : (typeof input.id === 'string' && input.id.trim() ? input.id.trim() : crypto.randomUUID());
+
+  const incomingContent = input.content ?? input.body ?? input.text ?? input.markdown ?? input.polishedPrompt;
+  const content = incomingContent !== undefined ? String(incomingContent ?? '') : (base.content ?? '');
+  const incomingTranscript = input.rawTranscript ?? input.transcript ?? input.rawText;
+  const rawTranscript = incomingTranscript !== undefined ? String(incomingTranscript ?? '') : (base.rawTranscript ?? '');
+  const rawTitle = input.title !== undefined ? String(input.title ?? '').trim() : base.title;
+  const title = rawTitle || deriveTitleFromText(content || rawTranscript, 'Untitled Note');
+
+  const incomingFolder = input.folder ?? input.category;
+  const folder = incomingFolder !== undefined ? String(incomingFolder ?? '').trim() : (base.folder ?? '');
+  const incomingCallId = input.callId !== undefined ? input.callId : input.callRecordingId;
+  const callId = incomingCallId !== undefined
+    ? (typeof incomingCallId === 'string' && incomingCallId.trim() ? incomingCallId.trim() : null)
+    : (base.callId ?? null);
+
+  return {
+    id,
+    title,
+    content,
+    rawTranscript,
+    summary: input.summary !== undefined ? String(input.summary ?? '') : (base.summary ?? ''),
+    kind: input.kind !== undefined ? String(input.kind ?? '').trim() : (base.kind || 'note'),
+    priority: input.priority !== undefined ? String(input.priority ?? '').trim() : (base.priority || 'normal'),
+    tags: input.tags !== undefined ? normalizeStringArray(input.tags) : (base.tags || []),
+    keywords: input.keywords !== undefined ? normalizeStringArray(input.keywords) : (base.keywords || []),
+    folder,
+    channel: input.channel !== undefined ? String(input.channel ?? '').trim() : (base.channel || ''),
+    project: input.project !== undefined
+      ? (typeof input.project === 'string' && input.project.trim() ? input.project.trim() : null)
+      : (base.project ?? null),
+    threadId: input.threadId !== undefined
+      ? (typeof input.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : null)
+      : (base.threadId ?? null),
+    author: input.author !== undefined ? String(input.author ?? '').trim() : (base.author || ''),
+    format: input.format !== undefined ? String(input.format ?? '').trim() : (base.format || ''),
+    tone: input.tone !== undefined ? String(input.tone ?? '').trim() : (base.tone || ''),
+    pinned: input.pinned !== undefined ? Boolean(input.pinned) : Boolean(base.pinned),
+    archived: input.archived !== undefined ? Boolean(input.archived) : Boolean(base.archived),
+    source: input.source !== undefined ? String(input.source ?? '').trim() : (base.source || 't3'),
+    callId,
+    metadata: input.metadata !== undefined ? normalizeOptionalObject(input.metadata) : (base.metadata || {}),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function filterT3NoteRecord(note, query) {
+  const search = String(query.search ?? query.q ?? '').trim().toLowerCase();
+  if (search) {
+    const haystack = [
+      note.title,
+      note.content,
+      note.rawTranscript,
+      note.summary,
+      note.folder,
+      note.channel,
+      note.project,
+      ...(note.tags || []),
+      ...(note.keywords || []),
+    ]
+      .join('\n')
+      .toLowerCase();
+    if (!haystack.includes(search)) {
+      return false;
+    }
+  }
+  const tag = String(query.tag ?? '').trim().toLowerCase();
+  if (tag && !(note.tags || []).some((t) => t.toLowerCase() === tag)) {
+    return false;
+  }
+  const folder = String(query.folder ?? query.category ?? '').trim().toLowerCase();
+  if (folder && (note.folder || '').toLowerCase() !== folder) {
+    return false;
+  }
+  const kind = String(query.kind ?? '').trim().toLowerCase();
+  if (kind && (note.kind || '').toLowerCase() !== kind) {
+    return false;
+  }
+  const channel = String(query.channel ?? '').trim().toLowerCase();
+  if (channel && (note.channel || '').toLowerCase() !== channel) {
+    return false;
+  }
+  const project = String(query.project ?? '').trim();
+  if (project && note.project !== project) {
+    return false;
+  }
+  if (query.pinned !== undefined && query.pinned !== '') {
+    const wantPinned = String(query.pinned).toLowerCase() === 'true';
+    if (Boolean(note.pinned) !== wantPinned) {
+      return false;
+    }
+  }
+  if (query.archived !== undefined && query.archived !== '') {
+    const wantArchived = String(query.archived).toLowerCase() === 'true';
+    if (Boolean(note.archived) !== wantArchived) {
+      return false;
+    }
+  }
+  const callId = String(query.callId ?? query.callRecordingId ?? '').trim();
+  if (callId && note.callId !== callId) {
+    return false;
+  }
+  return true;
+}
+
+function sortByUpdatedDesc(a, b) {
+  return String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''));
+}
+
+function sortT3Notes(a, b) {
+  if (Boolean(a.pinned) !== Boolean(b.pinned)) {
+    return a.pinned ? -1 : 1;
+  }
+  return sortByUpdatedDesc(a, b);
+}
+
 function resolveSyncNamespace(req) {
   const syncKey = typeof req.headers['x-sync-key'] === 'string' ? req.headers['x-sync-key'].trim() : '';
   if (!syncKey) {
@@ -1015,11 +1600,14 @@ function resolveSyncNamespace(req) {
   return crypto.createHash('sha256').update(syncKey).digest('hex').slice(0, 32);
 }
 
-function normalizeCleanupRequest(body) {
+function normalizeTextRequest(body, { defaultMode = 'default', allowTextAliases = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new HttpError(400, 'INVALID_REQUEST_BODY', 'Request body must be a JSON object.');
   }
-  if (typeof body.text !== 'string') {
+  const rawText = allowTextAliases
+    ? (body.text ?? body.transcript ?? body.input ?? body.content)
+    : body.text;
+  if (typeof rawText !== 'string') {
     throw new HttpError(400, 'MISSING_TEXT', 'Field "text" must be a string.');
   }
 
@@ -1036,21 +1624,43 @@ function normalizeCleanupRequest(body) {
     : [];
 
   const rawTemp = body.temperature;
-  const temperature = Number.isFinite(Number(rawTemp))
+  const hasNumericTemp =
+    rawTemp !== undefined &&
+    rawTemp !== null &&
+    rawTemp !== '' &&
+    typeof rawTemp !== 'boolean' &&
+    Number.isFinite(Number(rawTemp));
+  const temperature = hasNumericTemp
     ? Math.min(1, Math.max(0, Number(rawTemp)))
     : 0.1;
 
+  const rawTone = body.tone ?? body.style;
+  const tone = typeof rawTone === 'string' && rawTone.trim() ? rawTone.trim().toLowerCase() : 'default';
+  const rawMode = body.mode ?? body.preset ?? body.action ?? body.transform ?? body.format ?? rawTone;
+  const mode = typeof rawMode === 'string' && rawMode.trim() ? rawMode.trim().toLowerCase() : defaultMode;
+
+  const keywords = Array.isArray(body.keywords)
+    ? normalizeStringArray(body.keywords, 64)
+    : (typeof body.keywords === 'string'
+      ? normalizeStringArray(body.keywords.split(/[\n,;|]+/), 64)
+      : []);
+
   return {
-    text: body.text,
+    text: rawText,
+    mode,
+    tone,
+    title: typeof body.title === 'string' ? body.title.trim() : '',
+    keywords,
     appName: typeof (body.appName ?? body.activeApp) === 'string' ? String(body.appName ?? body.activeApp).trim() : '',
     windowTitle: typeof (body.windowTitle ?? body.appContext) === 'string' ? String(body.windowTitle ?? body.appContext).trim() : '',
     selectedText: typeof body.selectedText === 'string' ? body.selectedText : '',
-    tone: typeof (body.tone ?? body.style) === 'string' ? String(body.tone ?? body.style).trim().toLowerCase() : 'default',
-    language: typeof body.language === 'string' ? body.language.trim() : '',
-    customPrompt: typeof (body.customPrompt ?? body.instructions) === 'string' ? String(body.customPrompt ?? body.instructions).trim() : '',
+    language: typeof (body.language ?? body.targetLanguage) === 'string' ? String(body.language ?? body.targetLanguage).trim() : '',
+    customPrompt: typeof (body.customPrompt ?? body.customInstructions ?? body.instructions ?? body.prompt) === 'string'
+      ? String(body.customPrompt ?? body.customInstructions ?? body.instructions ?? body.prompt).trim()
+      : '',
     removeFillers: body.removeFillers !== false,
     fixSelfCorrections: body.fixSelfCorrections !== false,
-    allowFallback: body.allowFallback === true,
+    allowFallback: body.allowFallback === undefined ? undefined : body.allowFallback === true,
     provider: typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '',
     model: typeof body.model === 'string' ? body.model.trim() : '',
     bodyApiKey: typeof body.apiKey === 'string' ? body.apiKey.trim() : '',
@@ -1060,9 +1670,210 @@ function normalizeCleanupRequest(body) {
   };
 }
 
+function normalizeCleanupRequest(body) {
+  return normalizeTextRequest(body, { defaultMode: 'default', allowTextAliases: false });
+}
+
+async function runTextTransformation({ req, config, options, prompts, heuristicFn, defaultAutoFallback = false }) {
+  if (!options.text.trim()) {
+    return {
+      text: '',
+      rawText: options.text,
+      changed: false,
+      provider: 'none',
+      model: null,
+      fallback: false,
+    };
+  }
+
+  const requestedProvider = options.provider;
+  if (requestedProvider === 'heuristic' || requestedProvider === 'local') {
+    const transformed = heuristicFn(options.text, options);
+    return {
+      text: transformed,
+      rawText: options.text,
+      changed: transformed !== options.text,
+      provider: 'heuristic',
+      model: 'rule-based-v1',
+      fallback: false,
+    };
+  }
+
+  const supported = new Set(['openai', 'anthropic', 'groq']);
+  if (requestedProvider && !supported.has(requestedProvider)) {
+    throw new HttpError(
+      400,
+      'UNSUPPORTED_PROVIDER',
+      `Unsupported provider "${requestedProvider}". Supported providers: openai, anthropic, groq, heuristic.`
+    );
+  }
+
+  const provider = pickCleanupProvider(req, config, requestedProvider, options.bodyApiKey);
+  if (!provider) {
+    const shouldFallback = options.allowFallback === true ||
+      config.allowHeuristicFallback ||
+      (defaultAutoFallback && !requestedProvider && options.allowFallback !== false);
+
+    if (shouldFallback) {
+      const transformed = heuristicFn(options.text, options);
+      return {
+        text: transformed,
+        rawText: options.text,
+        changed: transformed !== options.text,
+        provider: 'heuristic',
+        model: 'rule-based-v1',
+        fallback: true,
+      };
+    }
+
+    throw new HttpError(
+      401,
+      'MISSING_API_KEY',
+      'No LLM API key configured. Supply X-API-Key, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GROQ_API_KEY (or set provider: "heuristic").'
+    );
+  }
+
+  const apiKey = resolveProviderApiKey(req, config, provider, options.bodyApiKey);
+  if (!apiKey) {
+    throw new HttpError(
+      401,
+      'MISSING_API_KEY',
+      `Missing API key for provider "${provider}".`
+    );
+  }
+
+  const result = provider === 'anthropic'
+    ? await cleanupWithAnthropic({
+        config,
+        apiKey,
+        model: options.model,
+        temperature: options.temperature,
+        prompts,
+      })
+    : await cleanupWithOpenAICompatible({
+        config,
+        provider,
+        apiKey,
+        model: options.model,
+        temperature: options.temperature,
+        prompts,
+      });
+
+  return {
+    text: result.text,
+    rawText: options.text,
+    changed: result.text !== options.text,
+    provider: result.provider,
+    model: result.model,
+    fallback: false,
+    usage: result.usage,
+  };
+}
+
+function resolveDistWebIndex(distWebDir) {
+  if (!distWebDir) {
+    return null;
+  }
+  const candidates = [
+    path.join(distWebDir, 'index.html'),
+    path.join(distWebDir, 'hub', 'index.html'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Ignore inaccessible dist-web paths.
+    }
+  }
+  return null;
+}
+
+function registerCollectionRoutes(app, basePath, store, { itemKey, listKey, filterFn }) {
+  const jsonParser = express.json({ limit: DEFAULT_MAX_COLLECTION_BYTES });
+
+  app.get(basePath, (req, res, next) => {
+    try {
+      const namespaceId = resolveSyncNamespace(req);
+      const result = store.list(namespaceId, filterFn, req.query || {});
+      return res.status(200).json({
+        [listKey]: result.items,
+        total: result.total,
+        offset: result.offset,
+        limit: result.limit,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.get(`${basePath}/:id`, (req, res, next) => {
+    try {
+      const namespaceId = resolveSyncNamespace(req);
+      const record = store.getById(namespaceId, req.params.id);
+      if (!record) {
+        throw new HttpError(404, `${itemKey.toUpperCase()}_NOT_FOUND`, `${itemKey} "${req.params.id}" not found.`);
+      }
+      return res.status(200).json(record);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.post(basePath, jsonParser, (req, res, next) => {
+    try {
+      const namespaceId = resolveSyncNamespace(req);
+      const created = store.create(namespaceId, req.body);
+      return res.status(201).json(created);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  const handleUpdate = (mode) => [
+    jsonParser,
+    (req, res, next) => {
+      try {
+        const namespaceId = resolveSyncNamespace(req);
+        const updated = store.update(namespaceId, req.params.id, req.body, { mode });
+        return res.status(200).json(updated);
+      } catch (err) {
+        return next(err);
+      }
+    },
+  ];
+
+  app.put(`${basePath}/:id`, ...handleUpdate('replace'));
+  app.patch(`${basePath}/:id`, ...handleUpdate('patch'));
+
+  app.delete(`${basePath}/:id`, (req, res, next) => {
+    try {
+      const namespaceId = resolveSyncNamespace(req);
+      store.remove(namespaceId, req.params.id);
+      return res.status(200).json({ deleted: true, id: req.params.id });
+    } catch (err) {
+      return next(err);
+    }
+  });
+}
+
 function createApp(overrides = {}) {
   const config = loadConfig(overrides);
   const syncStore = createSyncStore(config.syncDataFile);
+  const callsStore = createJsonCollectionStore(config.callsDataFile, {
+    label: 'calls',
+    notFoundCode: 'CALL_NOT_FOUND',
+    normalizeRecord: normalizeCallRecord,
+    sortItems: sortByUpdatedDesc,
+  });
+  const t3NotesStore = createJsonCollectionStore(config.t3NotesDataFile, {
+    label: 't3-notes',
+    notFoundCode: 'NOTE_NOT_FOUND',
+    normalizeRecord: normalizeT3NoteRecord,
+    sortItems: sortT3Notes,
+  });
+
   const app = express();
 
   app.disable('x-powered-by');
@@ -1082,7 +1893,11 @@ function createApp(overrides = {}) {
       capabilities: {
         transcribe: true,
         cleanup: true,
+        transform: true,
+        calls: true,
+        t3Notes: true,
         sync: true,
+        staticWeb: Boolean(resolveDistWebIndex(config.distWebDir)),
       },
       providers: {
         openai: Boolean(config.apiKeys.openai),
@@ -1093,16 +1908,31 @@ function createApp(overrides = {}) {
     });
   }
 
+  app.get('/health', handleHealth);
+  app.get('/api/health', handleHealth);
+
+  // Serve built web frontend assets from dist-web/ when present.
+  app.use(express.static(config.distWebDir, { index: ['index.html'], fallthrough: true }));
+
   app.get('/', (_req, res) => {
+    const indexFile = resolveDistWebIndex(config.distWebDir);
+    if (indexFile) {
+      return res.sendFile(indexFile);
+    }
     return res.status(200).json({
       service: SERVICE_NAME,
       version: SERVICE_VERSION,
-      endpoints: ['/health', '/api/transcribe', '/api/cleanup', '/api/sync'],
+      endpoints: [
+        '/health',
+        '/api/transcribe',
+        '/api/transform',
+        '/api/cleanup',
+        '/api/calls',
+        '/api/t3-notes',
+        '/api/sync',
+      ],
     });
   });
-
-  app.get('/health', handleHealth);
-  app.get('/api/health', handleHealth);
 
   // Protect all /api/* routes if OPENFLOW_PROXY_TOKEN is configured.
   app.use('/api', createProxyAuthMiddleware(config.proxyToken));
@@ -1118,13 +1948,24 @@ function createApp(overrides = {}) {
     async (req, res, next) => {
       try {
         const audio = extractAudioFromRequest(req, config.maxAudioBytes, config.defaultTranscribeProvider);
-        const supported = new Set(['openai', 'groq', 'deepgram']);
+        const supported = new Set(['openai', 'groq', 'deepgram', 'mock']);
         if (!supported.has(audio.provider)) {
           throw new HttpError(
             400,
             'UNSUPPORTED_PROVIDER',
-            `Unsupported transcription provider "${audio.provider}". Supported providers: openai, groq, deepgram.`
+            `Unsupported transcription provider "${audio.provider}". Supported providers: openai, groq, deepgram, mock.`
           );
+        }
+
+        if (audio.provider === 'mock') {
+          const mockText = audio.mockText || 'Mock transcription output.';
+          return res.status(200).json({
+            text: mockText,
+            provider: 'mock',
+            model: audio.model || 'mock-v1',
+            language: audio.language || 'en',
+            duration: null,
+          });
         }
 
         const apiKey = resolveProviderApiKey(req, config, audio.provider, audio.bodyApiKey);
@@ -1153,97 +1994,135 @@ function createApp(overrides = {}) {
     async (req, res, next) => {
       try {
         const options = normalizeCleanupRequest(req.body);
-        if (!options.text.trim()) {
-          return res.status(200).json({
-            text: '',
-            rawText: options.text,
-            changed: false,
-            provider: 'none',
-            model: null,
-          });
+        const result = await runTextTransformation({
+          req,
+          config,
+          options,
+          prompts: buildCleanupPrompts(options),
+          heuristicFn: heuristicCleanup,
+          defaultAutoFallback: false,
+        });
+
+        const payload = {
+          text: result.text,
+          rawText: result.rawText,
+          changed: result.changed,
+          provider: result.provider,
+          model: result.model,
+        };
+        if (result.usage !== undefined) {
+          payload.usage = result.usage;
+        }
+        return res.status(200).json(payload);
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/transform',
+    express.json({ limit: DEFAULT_MAX_TRANSFORM_BYTES }),
+    async (req, res, next) => {
+      try {
+        const options = normalizeTextRequest(req.body, {
+          defaultMode: 'cleanup',
+          allowTextAliases: true,
+        });
+        const result = await runTextTransformation({
+          req,
+          config,
+          options,
+          prompts: buildTransformPrompts(options),
+          heuristicFn: heuristicTransform,
+          defaultAutoFallback: true,
+        });
+
+        const payload = {
+          text: result.text,
+          transformedText: result.text,
+          rawText: result.rawText,
+          changed: result.changed,
+          mode: options.mode,
+          tone: options.tone,
+          provider: result.provider,
+          model: result.model,
+          fallback: result.fallback,
+        };
+        if (result.usage !== undefined) {
+          payload.usage = result.usage;
+        }
+        return res.status(200).json(payload);
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  registerCollectionRoutes(app, '/api/calls', callsStore, {
+    itemKey: 'call',
+    listKey: 'calls',
+    filterFn: filterCallRecord,
+  });
+
+  app.post(
+    '/api/calls/:id/transform',
+    express.json({ limit: DEFAULT_MAX_TRANSFORM_BYTES }),
+    async (req, res, next) => {
+      try {
+        const namespaceId = resolveSyncNamespace(req);
+        const call = callsStore.getById(namespaceId, req.params.id);
+        if (!call) {
+          throw new HttpError(404, 'CALL_NOT_FOUND', `call "${req.params.id}" not found.`);
         }
 
-        const requestedProvider = options.provider;
-        if (requestedProvider === 'heuristic' || requestedProvider === 'local') {
-          const cleaned = heuristicCleanup(options.text, options);
-          return res.status(200).json({
-            text: cleaned,
-            rawText: options.text,
-            changed: cleaned !== options.text,
-            provider: 'heuristic',
-            model: 'rule-based-v1',
-          });
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const fallbackTranscript = call.transcript || deriveTranscriptFromSegments(call.segments);
+        const options = normalizeTextRequest(
+          {
+            ...body,
+            text: typeof body.text === 'string' ? body.text : fallbackTranscript,
+          },
+          { defaultMode: 'meeting-notes', allowTextAliases: true }
+        );
+
+        const result = await runTextTransformation({
+          req,
+          config,
+          options,
+          prompts: buildTransformPrompts(options),
+          heuristicFn: heuristicTransform,
+          defaultAutoFallback: true,
+        });
+
+        let updatedCall = call;
+        if (body.save === true) {
+          const patch = options.mode === 'summarize' || options.mode === 'summary' || options.mode === 'meeting-notes'
+            ? { summary: result.text }
+            : { notes: result.text };
+          updatedCall = callsStore.update(namespaceId, call.id, patch, { mode: 'patch' });
         }
-
-        const supported = new Set(['openai', 'anthropic', 'groq']);
-        if (requestedProvider && !supported.has(requestedProvider)) {
-          throw new HttpError(
-            400,
-            'UNSUPPORTED_PROVIDER',
-            `Unsupported cleanup provider "${requestedProvider}". Supported providers: openai, anthropic, groq, heuristic.`
-          );
-        }
-
-        const provider = pickCleanupProvider(req, config, requestedProvider, options.bodyApiKey);
-        if (!provider) {
-          if (options.allowFallback || config.allowHeuristicFallback) {
-            const cleaned = heuristicCleanup(options.text, options);
-            return res.status(200).json({
-              text: cleaned,
-              rawText: options.text,
-              changed: cleaned !== options.text,
-              provider: 'heuristic',
-              model: 'rule-based-v1',
-            });
-          }
-
-          throw new HttpError(
-            401,
-            'MISSING_API_KEY',
-            'No LLM API key configured for cleanup. Supply X-API-Key, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GROQ_API_KEY (or set provider: "heuristic").'
-          );
-        }
-
-        const apiKey = resolveProviderApiKey(req, config, provider, options.bodyApiKey);
-        if (!apiKey) {
-          throw new HttpError(
-            401,
-            'MISSING_API_KEY',
-            `Missing API key for cleanup provider "${provider}".`
-          );
-        }
-
-        const prompts = buildCleanupPrompts(options);
-        const result = provider === 'anthropic'
-          ? await cleanupWithAnthropic({
-              config,
-              apiKey,
-              model: options.model,
-              temperature: options.temperature,
-              prompts,
-            })
-          : await cleanupWithOpenAICompatible({
-              config,
-              provider,
-              apiKey,
-              model: options.model,
-              temperature: options.temperature,
-              prompts,
-            });
 
         return res.status(200).json({
           text: result.text,
-          rawText: options.text,
-          changed: result.text !== options.text,
+          transformedText: result.text,
+          mode: options.mode,
           provider: result.provider,
           model: result.model,
-          usage: result.usage,
+          fallback: result.fallback,
+          call: updatedCall,
         });
       } catch (err) {
         return next(err);
       }
     }
   );
+
+  registerCollectionRoutes(app, '/api/t3-notes', t3NotesStore, {
+    itemKey: 'note',
+    listKey: 'notes',
+    filterFn: filterT3NoteRecord,
+  });
 
   app.get('/api/sync', (req, res) => {
     const namespaceId = resolveSyncNamespace(req);
@@ -1278,6 +2157,17 @@ function createApp(overrides = {}) {
     return res.status(200).json({ deleted });
   });
 
+  // SPA fallback for client-side routes when dist-web/ is built.
+  app.use((req, res, next) => {
+    if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/api') && !path.extname(req.path)) {
+      const indexFile = resolveDistWebIndex(config.distWebDir);
+      if (indexFile) {
+        return res.sendFile(indexFile);
+      }
+    }
+    return next();
+  });
+
   app.use((req, res) => {
     return sendError(res, 404, 'NOT_FOUND', `Route ${req.method} ${req.path} not found.`);
   });
@@ -1303,7 +2193,9 @@ function createApp(overrides = {}) {
 function startServer(overrides = {}) {
   const { app, config } = createApp(overrides);
   const server = app.listen(config.port, config.host, () => {
-    console.log(`[${SERVICE_NAME}] Listening on http://${config.host}:${config.port}`);
+    const addr = server.address();
+    const actualPort = addr && typeof addr === 'object' ? addr.port : config.port;
+    console.log(`[${SERVICE_NAME}] Listening on http://${config.host}:${actualPort}`);
   });
 
   // Render's load balancer keeps connections open; keepAliveTimeout should exceed 60s.
@@ -1327,8 +2219,14 @@ function startServer(overrides = {}) {
     setTimeout(() => process.exit(1), 10_000).unref();
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  const onSigTerm = () => shutdown('SIGTERM');
+  const onSigInt = () => shutdown('SIGINT');
+  process.on('SIGTERM', onSigTerm);
+  process.on('SIGINT', onSigInt);
+  server.once('close', () => {
+    process.off('SIGTERM', onSigTerm);
+    process.off('SIGINT', onSigInt);
+  });
 
   return server;
 }
@@ -1343,4 +2241,7 @@ module.exports = {
   parseMultipartFormData,
   heuristicCleanup,
   buildCleanupPrompts,
+  heuristicTransform,
+  buildTransformPrompts,
+  createJsonCollectionStore,
 };

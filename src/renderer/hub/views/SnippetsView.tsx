@@ -255,8 +255,60 @@ function writeLocalSnippets(entries: SnippetEntry[]): void {
   }
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  const win = getWindowRecord();
+  const candidates = win
+    ? [win.openflow, win.openFlow, win.electronAPI, win.api, win.electron].filter(isRecord)
+    : [];
+
+  for (const candidate of candidates) {
+    const clipboardNs = candidate.clipboard;
+    if (isRecord(clipboardNs) && typeof clipboardNs.writeText === 'function') {
+      try {
+        await (clipboardNs.writeText as (value: string) => Promise<void>)(text);
+        return true;
+      } catch {
+        // Fall through to Web Clipboard API / textarea fallback.
+      }
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to textarea copy fallback (e.g. non-HTTPS staging origins).
+    }
+  }
+
+  if (typeof document !== 'undefined' && document.body) {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      textarea.setSelectionRange(0, text.length);
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+
+  return false;
+}
+
 interface SnippetsBridge {
   hasIpc: boolean;
+  isWebShim: boolean;
   list: () => Promise<SnippetEntry[]>;
   add: (input: CreateSnippetEntryInput) => Promise<SnippetEntry>;
   update: (input: UpdateSnippetEntryInput, current: SnippetEntry) => Promise<SnippetEntry>;
@@ -271,7 +323,7 @@ function getWindowRecord(): Record<string, unknown> | undefined {
 function resolveSnippetsBridge(): SnippetsBridge {
   const win = getWindowRecord();
   const candidates = win
-    ? [win.openflow, win.openFlow, win.electronAPI, win.api].filter(isRecord)
+    ? [win.openflow, win.openFlow, win.electronAPI, win.api, win.electron].filter(isRecord)
     : [];
 
   // 1. Canonical OpenFlowApi.invoke (src/shared/types.ts)
@@ -280,6 +332,7 @@ function resolveSnippetsBridge(): SnippetsBridge {
       const invoke = candidate.invoke as (channel: string, ...args: unknown[]) => Promise<unknown>;
       return {
         hasIpc: true,
+        isWebShim: candidate.isWebShim === true,
         list: async () => {
           const res = await invoke(IPC_CHANNELS.SNIPPETS_LIST);
           return Array.isArray(res)
@@ -348,6 +401,7 @@ function resolveSnippetsBridge(): SnippetsBridge {
 
       return {
         hasIpc: true,
+        isWebShim: candidate.isWebShim === true,
         list: async () => {
           const res = await listFn();
           return Array.isArray(res)
@@ -419,6 +473,7 @@ function resolveSnippetsBridge(): SnippetsBridge {
   // 3. Fallback localStorage bridge
   return {
     hasIpc: false,
+    isWebShim: false,
     list: async () => readLocalSnippets(),
     add: async (input) => {
       const now = Date.now();
@@ -474,6 +529,12 @@ function parseSnippetsJson(
     rawItems = parsed;
   } else if (isRecord(parsed) && Array.isArray(parsed.snippets)) {
     rawItems = parsed.snippets;
+  } else if (
+    isRecord(parsed) &&
+    ('trigger' in parsed || 'phrase' in parsed) &&
+    ('expansion' in parsed || 'content' in parsed || 'replacement' in parsed)
+  ) {
+    rawItems = [parsed];
   } else if (isRecord(parsed)) {
     // Support simple key -> expansion map objects (e.g. {"my link": "https://..."})
     rawItems = Object.entries(parsed).map(([trigger, expansion]) => ({
@@ -781,7 +842,7 @@ export function SnippetsView({
   const [internalEntries, setInternalEntries] = useState<SnippetEntry[]>(() => {
     if (controlledEntries) return controlledEntries;
     if (initialEntries) return initialEntries;
-    return readLocalSnippets();
+    return bridge.hasIpc || onLoad ? [] : readLocalSnippets();
   });
   const [isLoading, setIsLoading] = useState<boolean>(!isControlled && !initialEntries);
 
@@ -861,7 +922,7 @@ export function SnippetsView({
       const loaded = onLoad ? await onLoad() : await bridge.list();
       if (!isMountedRef.current) return;
       setInternalEntries(loaded);
-      if (!bridge.hasIpc) {
+      if (!onLoad && !bridge.hasIpc) {
         writeLocalSnippets(loaded);
       }
     } catch {
@@ -882,6 +943,30 @@ export function SnippetsView({
       setIsLoading(false);
     }
   }, [initialEntries, isControlled, loadEntries]);
+
+  // Keep Web Staging tabs synchronized via localStorage storage events
+  useEffect(() => {
+    if (
+      isControlled ||
+      initialEntries ||
+      (bridge.hasIpc && !bridge.isWebShim) ||
+      onLoad ||
+      typeof window === 'undefined'
+    ) {
+      return undefined;
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEY) {
+        if (bridge.isWebShim) {
+          void loadEntries();
+        } else {
+          setInternalEntries(readLocalSnippets());
+        }
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [bridge.hasIpc, bridge.isWebShim, initialEntries, isControlled, loadEntries, onLoad]);
 
   const openAddModal = useCallback(
     (prefill?: {
@@ -954,15 +1039,15 @@ export function SnippetsView({
 
       if (event.key === 'Escape') {
         if (deleteTarget) {
-          setDeleteTarget(null);
+          if (!isSubmitting) setDeleteTarget(null);
           return;
         }
         if (modalForm) {
-          setModalForm(null);
+          if (!isSubmitting) setModalForm(null);
           return;
         }
         if (importOpen) {
-          setImportOpen(false);
+          if (!isImporting) setImportOpen(false);
           return;
         }
         if (selectedIds.size > 0) {
@@ -991,7 +1076,7 @@ export function SnippetsView({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deleteTarget, importOpen, modalForm, openAddModal, searchQuery, selectedIds.size]);
+  }, [deleteTarget, importOpen, isImporting, isSubmitting, modalForm, openAddModal, searchQuery, selectedIds.size]);
 
   const counts = useMemo(() => {
     let active = 0;
@@ -1120,12 +1205,11 @@ export function SnippetsView({
 
   const handleCopyExpansion = useCallback(
     async (entry: SnippetEntry) => {
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(entry.expansion);
-        }
+      const ok = await copyTextToClipboard(entry.expansion);
+      if (!isMountedRef.current) return;
+      if (ok) {
         setCopiedId(entry.id);
-      } catch {
+      } else {
         showToast('error', 'Could not copy snippet text to clipboard.');
       }
     },
@@ -1204,7 +1288,7 @@ export function SnippetsView({
       if (!isControlled) {
         setInternalEntries((prev) => {
           const next = prev.filter((item) => item.id !== id);
-          if (!bridge.hasIpc) writeLocalSnippets(next);
+          if (!onDelete && !bridge.hasIpc) writeLocalSnippets(next);
           return next;
         });
       }
@@ -1392,8 +1476,8 @@ export function SnippetsView({
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
-    showToast('info', `Exported ${entries.length} snippets.`);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('info', `Exported ${entries.length} ${entries.length === 1 ? 'snippet' : 'snippets'}.`);
   }, [entries, showToast]);
 
   const processImportFile = useCallback(
@@ -1411,7 +1495,8 @@ export function SnippetsView({
       }
 
       try {
-        const text = await file.text();
+        const text =
+          typeof file.text === 'function' ? await file.text() : await new Response(file).text();
         const parsed = parseSnippetsJson(text, existingTriggerKeys);
         if ('error' in parsed) {
           setImportError(parsed.error);
@@ -3172,6 +3257,8 @@ const SNIPPETS_STYLES = `
 .of-snip-modal {
   width: 100%;
   max-width: 560px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   border-radius: 14px;
   border: 1px solid var(--s-border-strong);
   background: var(--s-bg-surface);
@@ -3408,6 +3495,10 @@ const SNIPPETS_STYLES = `
 }
 
 @media (max-width: 640px) {
+  .of-snip-row {
+    flex-wrap: wrap;
+  }
+
   .of-snip-field-grid,
   .of-snip-field-grid.is-equal {
     grid-template-columns: 1fr;
