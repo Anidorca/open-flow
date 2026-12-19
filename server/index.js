@@ -144,6 +144,17 @@ function loadConfig(overrides = {}) {
   const releaseDirInput = overrides.releaseDir ?? env.RELEASE_DIR;
   const releaseDir = releaseDirInput ? path.resolve(String(releaseDirInput)) : DEFAULT_RELEASE_DIR;
   const macDmgPath = (overrides.macDmgPath ?? env.MAC_DMG_PATH ?? '').trim();
+  const macDmgFallbackUrl = sanitizeEndpoint(
+    overrides.macDmgFallbackUrl ?? env.MAC_DMG_DOWNLOAD_URL ?? '',
+    ''
+  );
+  const macDmgFallbackSizeBytes = parsePositiveInt(
+    overrides.macDmgFallbackSizeBytes ?? env.MAC_DMG_SIZE_BYTES,
+    0
+  );
+  const macDmgFallbackSha256 = (
+    overrides.macDmgFallbackSha256 ?? env.MAC_DMG_SHA256 ?? ''
+  ).trim() || null;
 
   return {
     port: parsePort(overrides.port ?? env.PORT, DEFAULT_PORT),
@@ -153,6 +164,9 @@ function loadConfig(overrides = {}) {
     distWebDir,
     releaseDir,
     macDmgPath,
+    macDmgFallbackUrl,
+    macDmgFallbackSizeBytes,
+    macDmgFallbackSha256,
     maxAudioBytes: parsePositiveInt(overrides.maxAudioBytes ?? env.MAX_AUDIO_BYTES, DEFAULT_MAX_AUDIO_BYTES),
     upstreamTimeoutMs: parsePositiveInt(overrides.upstreamTimeoutMs ?? env.UPSTREAM_TIMEOUT_MS, DEFAULT_UPSTREAM_TIMEOUT_MS),
     rateLimitWindowMs: parsePositiveInt(overrides.rateLimitWindowMs ?? env.RATE_LIMIT_WINDOW_MS, DEFAULT_RATE_LIMIT_WINDOW_MS),
@@ -1855,9 +1869,33 @@ function findLatestMacDmg(releaseDir, explicitDmgPath) {
   }
 }
 
-function resolveMacInstallerInfo(releaseDir, explicitDmgPath, { computeSha256 = false } = {}) {
+function resolveMacInstallerInfo(
+  releaseDir,
+  explicitDmgPath,
+  { computeSha256 = false, fallbackUrl = '', fallbackSizeBytes = 0, fallbackSha256 = null } = {}
+) {
   const filePath = findLatestMacDmg(releaseDir, explicitDmgPath);
   if (!filePath) {
+    if (fallbackUrl) {
+      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.1.0-arm64.dmg');
+      const versionMatch = urlFilename.match(/(\d+\.\d+\.\d+)/);
+      const archMatch = urlFilename.match(/(arm64|x64|universal)/i);
+      return {
+        available: true,
+        filename: urlFilename,
+        downloadFilename: urlFilename.replace(/[^A-Za-z0-9._-]+/g, '-'),
+        version: versionMatch ? versionMatch[1] : '0.1.0',
+        arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
+        platform: 'darwin',
+        sizeBytes: fallbackSizeBytes,
+        sizeFormatted: fallbackSizeBytes > 0 ? formatBytesHuman(fallbackSizeBytes) : '116.5 MB',
+        signed: 'ad-hoc',
+        sha256: fallbackSha256,
+        downloadUrl: '/download/mac',
+        remoteUrl: fallbackUrl,
+        filePath: null,
+      };
+    }
     return {
       available: false,
       filename: 'Open-Flow-0.1.0-arm64.dmg',
@@ -2155,7 +2193,11 @@ function createApp(overrides = {}) {
         t3Notes: true,
         sync: true,
         onboarding: true,
-        macInstaller: resolveMacInstallerInfo(config.releaseDir, config.macDmgPath).available,
+        macInstaller: resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
+          fallbackUrl: config.macDmgFallbackUrl,
+          fallbackSizeBytes: config.macDmgFallbackSizeBytes,
+          fallbackSha256: config.macDmgFallbackSha256,
+        }).available,
         staticWeb: Boolean(resolveDistWebIndex(config.distWebDir)),
       },
       providers: {
@@ -2172,14 +2214,22 @@ function createApp(overrides = {}) {
 
   // Public macOS DMG installer download + metadata endpoint
   app.get('/download/mac', (_req, res, next) => {
-    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath);
-    if (!info.available || !info.filePath) {
+    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
+      fallbackUrl: config.macDmgFallbackUrl,
+      fallbackSizeBytes: config.macDmgFallbackSizeBytes,
+      fallbackSha256: config.macDmgFallbackSha256,
+    });
+    if (!info.available) {
       return sendError(
         res,
         404,
         'INSTALLER_NOT_FOUND',
         'macOS DMG installer has not been built yet. Run "npm run dist:mac" to generate it.'
       );
+    }
+    if (!info.filePath && info.remoteUrl) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.redirect(302, info.remoteUrl);
     }
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${info.downloadFilename}"`);
@@ -2192,7 +2242,12 @@ function createApp(overrides = {}) {
   });
 
   app.get('/api/installer/info', (_req, res) => {
-    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, { computeSha256: true });
+    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
+      computeSha256: true,
+      fallbackUrl: config.macDmgFallbackUrl,
+      fallbackSizeBytes: config.macDmgFallbackSizeBytes,
+      fallbackSha256: config.macDmgFallbackSha256,
+    });
     const { filePath: _omitFilePath, ...publicInfo } = info;
     return res.status(200).json(publicInfo);
   });

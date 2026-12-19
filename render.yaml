@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: open-flow-staging
+    runtime: node
+    plan: free
+    buildCommand: ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --include=dev && npm run build:web
+    startCommand: node server/index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22.12.0"
+      - key: ELECTRON_SKIP_BINARY_DOWNLOAD
+        value: "1"
+      - key: ALLOW_HEURISTIC_FALLBACK
+        value: "true"
+      - key: MAC_DMG_DOWNLOAD_URL
+        value: "https://github.com/Anidorca/open-flow/releases/download/v0.1.0/Open-Flow-0.1.0-arm64.dmg"
+      - key: MAC_DMG_SIZE_BYTES
+        value: "122174919"
+      - key: MAC_DMG_SHA256
+        value: "c4806044647c855e3975754e1873260c1aa67224226fd617587d094784ca4cf0"

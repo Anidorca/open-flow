@@ -393,4 +393,37 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('redirects /download/mac to remote GitHub Release URL when no local DMG exists and fallback URL is configured', async () => {
+    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-remote-dmg-'));
+    tempDirs.push(emptyDir);
+    const remoteUrl =
+      'https://github.com/Anidorca/open-flow/releases/download/v0.1.0/Open-Flow-0.1.0-arm64.dmg';
+
+    const { app } = createApp({
+      releaseDir: emptyDir,
+      macDmgFallbackUrl: remoteUrl,
+      macDmgFallbackSizeBytes: 122174919,
+      macDmgFallbackSha256: 'c4806044647c855e3975754e1873260c1aa67224226fd617587d094784ca4cf0',
+    });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const { port } = server.address() as AddressInfo;
+      const infoRes = await fetch(`http://127.0.0.1:${port}/api/installer/info`);
+      expect(infoRes.status).toBe(200);
+      const info = (await infoRes.json()) as Record<string, unknown>;
+      expect(info.available).toBe(true);
+      expect(info.sizeBytes).toBe(122174919);
+      expect(info.remoteUrl).toBe(remoteUrl);
+
+      const dlRes = await fetch(`http://127.0.0.1:${port}/download/mac`, { redirect: 'manual' });
+      expect(dlRes.status).toBe(302);
+      expect(dlRes.headers.get('location')).toBe(remoteUrl);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
