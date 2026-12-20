@@ -29,6 +29,7 @@ export interface InstallerInfo {
   sha256: string | null;
   updatedAt?: string;
   downloadUrl: string;
+  remoteUrl?: string;
 }
 
 export interface OnboardingCompletionPayload {
@@ -2488,7 +2489,7 @@ export function AkaiOnboardingFlow({
                   {effectiveWebMode ? (
                     installerInfo.available ? (
                       <a
-                        href={installerInfo.downloadUrl}
+                        href={installerInfo.remoteUrl || installerInfo.downloadUrl}
                         download={installerInfo.downloadFilename || installerInfo.filename}
                         className="akai-btn akai-btn-primary"
                         onClick={() => setInstallerDownloaded(true)}

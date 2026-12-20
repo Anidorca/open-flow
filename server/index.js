@@ -2213,7 +2213,7 @@ function createApp(overrides = {}) {
   app.get('/api/health', handleHealth);
 
   // Public macOS DMG installer download + metadata endpoint
-  app.get('/download/mac', (_req, res, next) => {
+  app.get('/download/mac', (req, res, next) => {
     const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
       fallbackUrl: config.macDmgFallbackUrl,
       fallbackSizeBytes: config.macDmgFallbackSizeBytes,
@@ -2229,6 +2229,53 @@ function createApp(overrides = {}) {
     }
     if (!info.filePath && info.remoteUrl) {
       res.setHeader('Cache-Control', 'no-store');
+      const acceptHeader = String(req.headers.accept || '').toLowerCase();
+      const wantsRaw = req.query.raw === '1' || req.query.raw === 'true';
+      // For browser navigations (Accept: text/html), return a 200 HTML page that
+      // immediately replaces Render's cold-start waking-up splash page so its 5s
+      // refresh timer is unloaded instead of re-triggering downloads in a loop.
+      if (!wantsRaw && acceptHeader.includes('text/html')) {
+        const safeUrl = info.remoteUrl.replace(/["'<>]/g, '');
+        const safeName = String(info.downloadFilename || 'Open-Flow-0.1.0-arm64.dmg').replace(/["'<>]/g, '');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.status(200).send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Download Open Flow for macOS</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090802;color:#f5f5f2;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif}
+    .card{max-width:440px;padding:32px;border-radius:16px;background:#141414;border:1px solid rgba(255,255,255,.1);text-align:center}
+    h1{margin:0 0 8px;font-size:20px;font-weight:500}
+    p{margin:0 0 20px;color:#a3a39e;font-size:14px;line-height:1.5}
+    a.btn{display:inline-block;padding:12px 22px;border-radius:10px;background:#c2eae0;color:#090802;text-decoration:none;font-weight:600;font-size:14px}
+    .sub{margin-top:16px;font-size:12px;color:#73736e}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Open Flow for macOS</h1>
+    <p>Your download of <strong>${safeName}</strong> is ready. Click below if it doesn't start automatically.</p>
+    <a class="btn" id="dl" href="${safeUrl}">Download ${safeName}</a>
+    <div class="sub"><a href="/install" style="color:#c2eae0">Back to Open Flow Setup</a></div>
+  </div>
+  <script>
+    (function(){
+      var key = 'of_dl_started_' + window.location.pathname;
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        var a = document.createElement('a');
+        a.href = ${JSON.stringify(safeUrl)};
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+      }
+    })();
+  </script>
+</body>
+</html>`);
+      }
       return res.redirect(302, info.remoteUrl);
     }
     res.setHeader('Content-Type', 'application/octet-stream');

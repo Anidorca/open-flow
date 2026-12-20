@@ -422,6 +422,16 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const dlRes = await fetch(`http://127.0.0.1:${port}/download/mac`, { redirect: 'manual' });
       expect(dlRes.status).toBe(302);
       expect(dlRes.headers.get('location')).toBe(remoteUrl);
+
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/download/mac`, {
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+        redirect: 'manual',
+      });
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get('content-type')).toContain('text/html');
+      const htmlBody = await htmlRes.text();
+      expect(htmlBody).toContain(remoteUrl);
+      expect(htmlBody).toContain('sessionStorage');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
