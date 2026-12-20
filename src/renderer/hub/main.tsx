@@ -6,6 +6,7 @@ import { HubApp, type HubTabId } from './HubApp';
 import {
   AkaiOnboardingFlow,
   loadOnboardingState,
+  normalizeOnboardingStep,
   resolveRouteOnboardingIntent,
   type OnboardingCompletionPayload,
 } from './onboarding/AkaiOnboardingFlow';
@@ -118,6 +119,7 @@ export function HubRoot({
         onComplete={(payload) => {
           setLocalProfileName(payload.userName);
           setLocalSetupDone(true);
+          setActiveTab('home');
           setInlineSetupStep(null);
         }}
         onSkipToWorkspace={() => setInlineSetupStep(null)}
@@ -158,8 +160,8 @@ export interface AppRootProps {
 
 /**
  * Top-level Open Flow application shell.
- * Launches the Akai-styled Signup, Onboarding & Installation process automatically on first run
- * (or on /signup, /onboarding, /install routes), then hands off seamlessly to the Hub workspace.
+ * Launches the calm 10-step Akai onboarding & setup wizard automatically on first run
+ * (or on onboarding/setup/install routes), then hands off seamlessly to the Hub Home workspace.
  */
 export function AppRoot({ webMode }: AppRootProps = {}): React.ReactElement {
   const initialStored = useMemo(() => loadOnboardingState(), []);
@@ -175,8 +177,8 @@ export function AppRoot({ webMode }: AppRootProps = {}): React.ReactElement {
     if (routeIntent.forceShow) return true;
     return !Boolean(initialStored?.completed);
   });
-  const [onboardingStep, setOnboardingStep] = useState<OnboardingStepId | undefined>(
-    routeIntent.step ?? initialStored?.lastStep ?? 'permissions',
+  const [onboardingStep, setOnboardingStep] = useState<OnboardingStepId>(() =>
+    normalizeOnboardingStep(routeIntent.step ?? initialStored?.lastStep ?? 'permissions'),
   );
   const [userName, setUserName] = useState<string | undefined>(
     initialStored?.account?.fullName || undefined,
@@ -243,7 +245,7 @@ export function AppRoot({ webMode }: AppRootProps = {}): React.ReactElement {
   }, [cleanBrowserRoute]);
 
   const handleReopenSetup = useCallback((step: OnboardingStepId = 'permissions') => {
-    setOnboardingStep(step);
+    setOnboardingStep(normalizeOnboardingStep(step));
     setShowOnboarding(true);
   }, []);
 

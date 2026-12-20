@@ -1,5 +1,6 @@
 /* ==========================================================================
-   Open Flow — Wispr-Style Step-by-Step Onboarding (Akai Dark Obsidian + Mint)
+   Open Flow — Calm 10-Step Step-by-Step Setup Wizard
+   Akai Dark Obsidian (#090802) + Mint (#c2eae0) + Bright Green (#2ce890)
    Scoped strictly to .akai-flow (+ .hub-setup-trigger-btn for Hub topbar).
    ========================================================================== */
 
@@ -21,14 +22,15 @@
   --akai-mint-soft: rgba(194, 234, 224, 0.11);
   --akai-mint-border: rgba(194, 234, 224, 0.42);
   --akai-go: #2ce890;
-  --akai-go-soft: rgba(44, 232, 144, 0.13);
+  --akai-go-soft: rgba(44, 232, 144, 0.14);
+  --akai-go-border: rgba(44, 232, 144, 0.5);
   --akai-warn: #f5b961;
   --akai-warn-soft: rgba(245, 185, 97, 0.14);
 
   --akai-ink: #ffffff;
   --akai-paper: #f4f4f2;
-  --akai-muted: rgba(244, 244, 242, 0.56);
-  --akai-subtle: rgba(244, 244, 242, 0.36);
+  --akai-muted: rgba(244, 244, 242, 0.6);
+  --akai-subtle: rgba(244, 244, 242, 0.38);
   --akai-border: rgba(255, 255, 255, 0.09);
   --akai-border-strong: rgba(255, 255, 255, 0.16);
 
@@ -85,7 +87,7 @@
 }
 
 /* ==========================================================================
-   Minimal Top Bar: Brand · 4-Step Progress · Discreet Skip
+   Minimal Top Bar: Brand · Compact Step X of 10 Progress Bar · Quiet Skip
    ========================================================================== */
 
 .akai-topbar {
@@ -141,91 +143,74 @@
   opacity: 0.92;
 }
 
-.akai-stepper {
+/* Compact Step X of 10 Progress Nav */
+.akai-progress-nav {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  margin: 0;
-  padding: 5px 10px;
-  list-style: none;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.035);
+  gap: 7px;
+  padding: 6px 14px 8px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.032);
   border: 1px solid var(--akai-border);
   -webkit-app-region: no-drag;
 }
 
-.akai-step-item {
+.akai-progress-meta {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-.akai-step-pill {
-  display: inline-flex;
+.akai-progress-count {
+  font-family: var(--akai-font-mono);
+  font-weight: 600;
+  color: var(--akai-mint);
+  letter-spacing: -0.01em;
+}
+
+.akai-progress-sep {
+  color: var(--akai-subtle);
+}
+
+.akai-progress-name {
+  color: var(--akai-muted);
+  font-weight: 450;
+}
+
+.akai-progress-track {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 5px;
+}
+
+.akai-progress-seg {
+  width: 22px;
+  height: 5px;
+  padding: 0;
   border: none;
   border-radius: 999px;
-  background: transparent;
-  color: var(--akai-subtle);
-  font-family: var(--akai-font-display);
-  font-size: 12px;
-  font-weight: 450;
+  background: rgba(255, 255, 255, 0.12);
   cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.16s var(--akai-ease), background-color 0.16s var(--akai-ease);
+  transition: background-color 0.18s var(--akai-ease), width 0.18s var(--akai-ease),
+    box-shadow 0.18s var(--akai-ease);
 }
 
-.akai-step-pill:hover {
-  color: var(--akai-paper);
-  background: rgba(255, 255, 255, 0.05);
+.akai-progress-seg:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
-.akai-step-pill.is-current {
-  color: var(--akai-ink);
-  background: rgba(255, 255, 255, 0.08);
+.akai-progress-seg.is-done {
+  background: rgba(194, 234, 224, 0.58);
 }
 
-.akai-step-pill.is-done {
-  color: var(--akai-mint);
-}
-
-.akai-step-dot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 17px;
-  height: 17px;
-  border-radius: 999px;
-  border: 1px solid var(--akai-border-strong);
-  font-family: var(--akai-font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  color: inherit;
-}
-
-.akai-step-pill.is-current .akai-step-dot {
+.akai-progress-seg.is-current {
+  width: 34px;
   background: var(--akai-mint);
-  border-color: var(--akai-mint);
-  color: var(--akai-bg);
-  font-weight: 600;
-}
-
-.akai-step-pill.is-done .akai-step-dot {
-  background: var(--akai-mint-soft);
-  border-color: var(--akai-mint-border);
-  color: var(--akai-mint);
-}
-
-.akai-step-sep {
-  width: 12px;
-  height: 1px;
-  background: var(--akai-border);
-}
-
-.akai-step-sep.is-done {
-  background: var(--akai-mint-border);
+  box-shadow: 0 0 12px rgba(194, 234, 224, 0.5);
 }
 
 .akai-topbar-right {
@@ -271,7 +256,7 @@
   max-width: 580px;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 22px;
   padding: 32px;
   border-radius: 16px;
   background: linear-gradient(180deg, rgba(22, 22, 20, 0.94) 0%, rgba(15, 15, 13, 0.96) 100%);
@@ -296,7 +281,7 @@
 .akai-title {
   margin: 0;
   font-family: var(--akai-font-display);
-  font-size: 28px;
+  font-size: 27px;
   font-weight: 450;
   line-height: 1.15;
   letter-spacing: -0.025em;
@@ -312,8 +297,13 @@
   color: var(--akai-muted);
 }
 
+.akai-subtitle strong {
+  color: var(--akai-ink);
+  font-weight: 500;
+}
+
 /* ==========================================================================
-   Step 1: Permissions (2 Clean Rows)
+   Step 1: Permissions + Microphone Picker + Live Green Sound Bar
    ========================================================================== */
 
 .akai-perm-list {
@@ -460,7 +450,6 @@
   color: var(--akai-warn);
 }
 
-/* Step 1: Choose Your Microphone + Live Green Sound Meter */
 .akai-mic-picker {
   display: flex;
   flex-direction: column;
@@ -497,6 +486,7 @@
 }
 
 .akai-mic-select {
+  width: 100%;
   flex: 1;
   min-width: 0;
   height: 38px;
@@ -597,7 +587,10 @@
   font-weight: 500;
 }
 
-/* Step 2: Big Glowing Interactive Press-Any-Key Capture Zone */
+/* ==========================================================================
+   Step 2: Big Glowing Auto-Armed Hold Key Capture Box
+   ========================================================================== */
+
 .akai-capture-zone {
   position: relative;
   width: 100%;
@@ -606,338 +599,52 @@
   align-items: center;
   justify-content: center;
   gap: 18px;
-  min-height: 196px;
+  min-height: 204px;
   padding: 28px 22px;
   border-radius: 16px;
-  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.08) 0%, #0b0b09 72%);
-  border: 1.5px solid rgba(194, 234, 224, 0.28);
+  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.1) 0%, #0b0b09 72%);
+  border: 1.5px solid rgba(194, 234, 224, 0.34);
   color: var(--akai-ink);
-  cursor: pointer;
   outline: none;
   text-align: center;
   box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.4),
-    0 0 28px rgba(194, 234, 224, 0.08);
+    0 12px 32px rgba(0, 0, 0, 0.42),
+    0 0 30px rgba(194, 234, 224, 0.12);
   transition: border-color 0.2s var(--akai-ease), box-shadow 0.22s var(--akai-ease),
-    background 0.22s var(--akai-ease), transform 0.12s ease;
-}
-
-.akai-capture-zone:hover {
-  border-color: rgba(194, 234, 224, 0.55);
-  box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.45),
-    0 0 36px rgba(194, 234, 224, 0.16);
-}
-
-.akai-capture-zone:focus-visible {
-  border-color: var(--akai-mint);
-  box-shadow: 0 0 0 3px var(--akai-mint-soft), 0 0 36px rgba(194, 234, 224, 0.22);
+    background 0.22s var(--akai-ease);
 }
 
 .akai-capture-zone.is-capturing {
-  border-color: var(--akai-mint);
-  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.16) 0%, #0b0b09 74%);
+  border-color: rgba(194, 234, 224, 0.52);
   box-shadow:
-    0 0 0 3px rgba(194, 234, 224, 0.18),
-    0 0 42px rgba(194, 234, 224, 0.26);
+    0 0 0 2px rgba(194, 234, 224, 0.12),
+    0 0 40px rgba(194, 234, 224, 0.16);
 }
 
 .akai-capture-zone.is-lit {
   border-color: var(--akai-mint);
   box-shadow:
-    0 0 0 2px rgba(194, 234, 224, 0.24),
-    0 0 40px rgba(194, 234, 224, 0.22);
+    0 0 0 3px rgba(194, 234, 224, 0.2),
+    0 0 42px rgba(194, 234, 224, 0.24);
 }
 
-.akai-capture-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: rgba(194, 234, 224, 0.1);
-  border: 1px solid rgba(194, 234, 224, 0.3);
-  color: var(--akai-mint);
-  font-family: var(--akai-font-body);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.akai-capture-status-pill.is-live {
-  background: var(--akai-mint);
-  border-color: var(--akai-mint);
-  color: var(--akai-bg);
-  font-weight: 600;
-}
-
-.akai-capture-status-pill.is-saved {
-  background: var(--akai-go-soft);
-  border-color: rgba(44, 232, 144, 0.38);
-  color: var(--akai-go);
-}
-
-.akai-capture-hint {
-  font-family: var(--akai-font-body);
-  font-size: 12.5px;
-  color: var(--akai-muted);
-}
-
-/* Optional 1-line MX Mouse Row */
-.akai-mouse-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 13px 16px;
-  border-radius: 12px;
-  background: var(--akai-surface);
-  border: 1px solid var(--akai-border);
-  flex-wrap: wrap;
-}
-
-.akai-mouse-row.is-capturing {
-  border-color: var(--akai-mint-border);
-  background: var(--akai-mint-soft);
-}
-
-.akai-mouse-row-info {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.akai-mouse-row-label {
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--akai-ink);
-}
-
-.akai-mouse-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  font-family: var(--akai-font-mono);
-  font-size: 11.5px;
-  color: var(--akai-muted);
-}
-
-.akai-mouse-pill.is-bound {
-  background: var(--akai-mint-soft);
-  border: 1px solid var(--akai-mint-border);
-  color: var(--akai-mint);
-}
-
-.akai-mouse-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-/* Quiet collapsible shortcut ideas disclosure */
-.akai-shortcut-ideas {
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  padding: 9px 14px;
-}
-
-.akai-shortcut-ideas summary {
-  font-family: var(--akai-font-body);
-  font-size: 12.5px;
-  color: var(--akai-subtle);
-  cursor: pointer;
-  user-select: none;
-  outline: none;
-  transition: color 0.15s ease;
-}
-
-.akai-shortcut-ideas summary:hover {
-  color: var(--akai-paper);
-}
-
-.akai-idea-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.akai-idea-chip {
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 7px;
-  border: 1px solid var(--akai-border);
-  background: var(--akai-surface);
-  color: var(--akai-muted);
-  font-family: var(--akai-font-display);
-  font-size: 12.5px;
-  font-weight: 450;
-  cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-}
-
-.akai-idea-chip:hover {
-  border-color: var(--akai-border-strong);
-  color: var(--akai-ink);
-}
-
-.akai-idea-chip.is-selected {
-  border-color: var(--akai-mint-border);
-  background: var(--akai-mint-soft);
-  color: var(--akai-mint);
-}
-
-/* Step 3 quiet mic badge */
-.akai-active-mic-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 13px;
-  border-radius: 10px;
-  background: var(--akai-surface);
-  border: 1px solid var(--akai-border);
-  font-size: 12.5px;
-  color: var(--akai-muted);
-}
-
-.akai-active-mic-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  color: var(--akai-paper);
-  font-weight: 450;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.akai-active-mic-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--akai-go);
-  flex-shrink: 0;
-}
-
-/* ==========================================================================
-   Step 2: Interactive Shortcut + MX Keys + MX Mouse Setup
-   ========================================================================== */
-
-.akai-device-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  padding: 4px;
-  border-radius: 10px;
-  background: var(--akai-surface);
-  border: 1px solid var(--akai-border);
-}
-
-.akai-device-tab {
-  height: 36px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--akai-muted);
-  font-family: var(--akai-font-display);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.16s var(--akai-ease), color 0.16s var(--akai-ease),
-    border-color 0.16s var(--akai-ease);
-}
-
-.akai-device-tab:hover {
-  color: var(--akai-paper);
-}
-
-.akai-device-tab.is-active {
-  background: var(--akai-mint);
-  color: var(--akai-bg);
-  font-weight: 600;
-}
-
-.akai-preset-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: -8px;
-}
-
-.akai-preset-chip {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 9px;
-  border: 1px solid var(--akai-border);
-  background: var(--akai-surface);
-  color: var(--akai-muted);
-  font-family: var(--akai-font-display);
-  font-size: 13.5px;
-  font-weight: 450;
-  cursor: pointer;
-  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
-}
-
-.akai-preset-chip:hover {
-  border-color: var(--akai-border-strong);
-  color: var(--akai-paper);
-}
-
-.akai-preset-chip.is-selected {
-  border-color: var(--akai-mint-border);
-  background: var(--akai-mint-soft);
-  color: var(--akai-ink);
-}
-
-.akai-chip-tag {
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: rgba(194, 234, 224, 0.16);
-  color: var(--akai-mint);
-  font-family: var(--akai-font-mono);
-  font-size: 10px;
-  font-weight: 500;
-}
-
-/* Big Wispr-style live test stage */
-.akai-test-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 18px;
-  min-height: 190px;
-  padding: 24px 20px;
-  border-radius: 14px;
-  background: #0b0b09;
-  border: 1px solid var(--akai-border);
-  transition: border-color 0.22s var(--akai-ease), box-shadow 0.24s var(--akai-ease),
-    background-color 0.22s var(--akai-ease);
-}
-
-.akai-test-stage.is-lit {
-  border-color: var(--akai-mint-border);
+.akai-capture-zone.is-green-ok {
+  border-color: var(--akai-go);
+  background: radial-gradient(circle at 50% 0%, rgba(44, 232, 144, 0.18) 0%, #0b0b09 74%);
   box-shadow:
-    0 0 0 1px rgba(194, 234, 224, 0.18),
-    0 0 36px rgba(194, 234, 224, 0.14);
+    0 0 0 3px rgba(44, 232, 144, 0.2),
+    0 0 44px rgba(44, 232, 144, 0.26);
 }
 
-.akai-test-stage.is-recording {
-  border-color: var(--akai-mint);
-  box-shadow: 0 0 0 3px var(--akai-mint-soft);
+.akai-press-any-prompt {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--akai-font-display);
+  font-size: 21px;
+  font-weight: 500;
+  color: var(--akai-ink);
+  letter-spacing: -0.02em;
 }
 
 .akai-keycaps-row {
@@ -975,7 +682,7 @@
 
 .akai-keycap-sym {
   font-size: 16px;
-  opacity: 0.78;
+  opacity: 0.85;
 }
 
 .akai-keycap.is-lit {
@@ -987,21 +694,226 @@
     0 0 26px rgba(194, 234, 224, 0.45);
 }
 
-.akai-keycap.is-lit .akai-keycap-sym {
-  opacity: 0.9;
+.akai-keycap.is-green {
+  background: linear-gradient(180deg, #52f2a6 0%, #2ce890 100%);
+  border-color: #9effcf;
+  color: #05160e;
+  font-weight: 600;
+  box-shadow:
+    0 4px 0 #159457,
+    0 0 32px rgba(44, 232, 144, 0.52);
 }
 
 .akai-keycap.is-down {
   transform: translateY(3px);
-  box-shadow:
-    0 1px 0 #6ca699,
-    0 0 32px rgba(194, 234, 224, 0.65);
 }
 
 .akai-keycap-plus {
   font-family: var(--akai-font-mono);
   font-size: 16px;
   color: var(--akai-subtle);
+}
+
+.akai-test-feedback {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.akai-capture-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(194, 234, 224, 0.1);
+  border: 1px solid rgba(194, 234, 224, 0.3);
+  color: var(--akai-mint);
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.akai-capture-status-pill.is-live {
+  background: var(--akai-mint);
+  border-color: var(--akai-mint);
+  color: var(--akai-bg);
+  font-weight: 600;
+}
+
+.akai-green-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(44, 232, 144, 0.18);
+  border: 1px solid rgba(44, 232, 144, 0.65);
+  color: var(--akai-go);
+  font-family: var(--akai-font-display);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 0 20px rgba(44, 232, 144, 0.22);
+}
+
+.akai-green-badge.is-compact {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.akai-capture-hint {
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-muted);
+}
+
+.akai-capture-hint strong {
+  color: var(--akai-paper);
+  font-weight: 500;
+}
+
+.akai-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--akai-mint);
+  box-shadow: 0 0 10px var(--akai-mint);
+  flex-shrink: 0;
+  animation: akai-pulse 1.1s ease-in-out infinite;
+}
+
+/* ==========================================================================
+   Step 3: Hands-Free Shortcut (2 Calm Option Cards)
+   ========================================================================== */
+
+.akai-option-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.akai-option-card {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1.5px solid var(--akai-border);
+  background: var(--akai-surface);
+  color: var(--akai-ink);
+  cursor: pointer;
+  transition: border-color 0.18s var(--akai-ease), background-color 0.18s var(--akai-ease),
+    box-shadow 0.18s var(--akai-ease);
+}
+
+.akai-option-card:hover {
+  border-color: var(--akai-border-strong);
+  background: var(--akai-surface-hover);
+}
+
+.akai-option-card.is-selected {
+  border-color: var(--akai-mint-border);
+  background: rgba(194, 234, 224, 0.08);
+  box-shadow: 0 0 24px rgba(194, 234, 224, 0.1);
+}
+
+.akai-option-card.is-capturing {
+  border-color: var(--akai-mint);
+  box-shadow: 0 0 0 3px var(--akai-mint-soft);
+}
+
+.akai-option-card.is-green-ok {
+  border-color: var(--akai-go);
+  background: rgba(44, 232, 144, 0.09);
+  box-shadow: 0 0 26px rgba(44, 232, 144, 0.16);
+}
+
+.akai-option-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.akai-radio-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1.5px solid var(--akai-border-strong);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.akai-radio-dot.is-checked {
+  border-color: var(--akai-mint);
+  background: var(--akai-mint);
+  box-shadow: inset 0 0 0 4px #0b0b09;
+}
+
+.akai-option-title {
+  font-family: var(--akai-font-display);
+  font-size: 16px;
+  font-weight: 550;
+  color: var(--akai-ink);
+  letter-spacing: -0.015em;
+}
+
+.akai-option-sub {
+  margin: 0 0 0 28px;
+  font-family: var(--akai-font-body);
+  font-size: 13px;
+  color: var(--akai-muted);
+}
+
+.akai-chip-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(194, 234, 224, 0.16);
+  color: var(--akai-mint);
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   Step 4: Mouse Setup (Auto-Armed + Sleek MX Master SVG + Bright Green)
+   ========================================================================== */
+
+.akai-mouse-capture-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px 20px;
+  border-radius: 16px;
+  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.09) 0%, #0b0b09 74%);
+  border: 1.5px solid rgba(194, 234, 224, 0.34);
+  text-align: center;
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.42),
+    0 0 28px rgba(194, 234, 224, 0.1);
+  transition: border-color 0.2s var(--akai-ease), box-shadow 0.22s var(--akai-ease),
+    background 0.22s var(--akai-ease);
+}
+
+.akai-mouse-capture-box.is-mouse-connected {
+  border-color: var(--akai-go);
+  background: radial-gradient(circle at 50% 0%, rgba(44, 232, 144, 0.2) 0%, #0b0b09 76%);
+  box-shadow:
+    0 0 0 3px rgba(44, 232, 144, 0.22),
+    0 0 46px rgba(44, 232, 144, 0.3);
+}
+
+.akai-mouse-capture-box.is-pressing {
+  transform: scale(0.992);
 }
 
 .akai-mx-mouse-stage {
@@ -1012,85 +924,47 @@
 
 .akai-mx-mouse-svg {
   width: 100%;
-  max-width: 310px;
+  max-width: 280px;
   height: auto;
   overflow: visible;
 }
 
-.akai-test-feedback {
-  min-height: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.akai-mouse-target-ring {
+  animation: akai-pulse 1.5s ease-in-out infinite;
 }
 
-.akai-test-prompt {
-  font-family: var(--akai-font-body);
-  font-size: 13px;
-  color: var(--akai-muted);
-  text-align: center;
-}
-
-.akai-detected-pill {
+.akai-mouse-connected-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: var(--akai-mint-soft);
-  border: 1px solid var(--akai-mint-border);
-  color: var(--akai-mint);
-  font-family: var(--akai-font-display);
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.akai-detected-pill.is-live {
-  background: var(--akai-mint);
-  color: var(--akai-bg);
-  font-weight: 600;
-}
-
-.akai-toggle-stack {
-  display: flex;
-  flex-direction: column;
   gap: 8px;
-  margin-top: -8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  color: #05160e;
+  font-family: var(--akai-font-display);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  box-shadow: 0 0 28px rgba(44, 232, 144, 0.5);
 }
 
-.akai-toggle-stack .akai-toggle-row {
-  margin-top: 0;
-}
-
-.akai-toggle-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 13px 16px;
-  border-radius: 10px;
-  background: var(--akai-surface);
-  border: 1px solid var(--akai-border);
-  margin-top: -8px;
-}
-
-.akai-toggle-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-shrink: 0;
+.akai-mouse-subnote {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-muted);
 }
 
 .akai-clear-btn {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
   border: 1px solid var(--akai-border-strong);
-  background: transparent;
+  background: rgba(255, 255, 255, 0.04);
   color: var(--akai-muted);
   font-family: var(--akai-font-body);
   font-size: 12px;
-  font-weight: 450;
+  font-weight: 500;
   cursor: pointer;
   transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
 }
@@ -1098,65 +972,305 @@
 .akai-clear-btn:hover {
   color: var(--akai-ink);
   border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.08);
 }
 
-.akai-toggle-text {
+.akai-footer-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   Step 5: Bottom Bar vs Top Notch Side-by-Side Visual Cards
+   ========================================================================== */
+
+.akai-pos-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.akai-pos-card {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-
-.akai-toggle-title {
-  font-size: 13.5px;
-  font-weight: 500;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1.5px solid var(--akai-border);
+  background: var(--akai-surface);
   color: var(--akai-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s var(--akai-ease), background-color 0.18s var(--akai-ease),
+    box-shadow 0.18s var(--akai-ease);
 }
 
-.akai-toggle-sub {
+.akai-pos-card:hover {
+  border-color: var(--akai-border-strong);
+  background: var(--akai-surface-hover);
+}
+
+.akai-pos-card.is-selected {
+  border-color: var(--akai-mint);
+  background: rgba(194, 234, 224, 0.09);
+  box-shadow: 0 0 28px rgba(194, 234, 224, 0.14);
+}
+
+.akai-mini-screen {
+  position: relative;
+  width: 100%;
+  height: 112px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #1b1c1a 0%, #0e0f0d 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+}
+
+.akai-mini-menubar {
+  width: 100%;
+  height: 11px;
+  background: rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.akai-mini-pill {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: #060604;
+  border: 1px solid rgba(194, 234, 224, 0.55);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.65), 0 0 14px rgba(194, 234, 224, 0.28);
+}
+
+.akai-mini-notch {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 12px;
+  border-radius: 0 0 10px 10px;
+  background: #060604;
+  border: 1px solid rgba(194, 234, 224, 0.55);
+  border-top: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.65), 0 0 14px rgba(194, 234, 224, 0.28);
+}
+
+.akai-mini-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  margin-right: 2px;
+}
+
+.akai-mini-wave {
+  width: 2.5px;
+  height: 6px;
+  border-radius: 999px;
+  background: #ffffff;
+}
+
+.akai-mini-wave.is-mid {
+  height: 9px;
+  background: var(--akai-mint);
+}
+
+.akai-mini-wave.is-tall {
+  height: 12px;
+  background: var(--akai-mint);
+}
+
+.akai-mini-dock {
+  width: 58%;
+  height: 10px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.akai-mini-dock.is-faint {
+  opacity: 0.45;
+}
+
+.akai-pos-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.akai-pos-card-title {
+  font-size: 15px;
+  font-weight: 550;
+  color: var(--akai-ink);
+  letter-spacing: -0.015em;
+}
+
+.akai-pos-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--akai-mint);
+  color: var(--akai-bg);
+  flex-shrink: 0;
+}
+
+.akai-pos-card-sub {
+  margin: -4px 0 0;
   font-family: var(--akai-font-body);
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--akai-muted);
 }
 
-.akai-switch {
-  position: relative;
-  width: 42px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--akai-border-strong);
+/* ==========================================================================
+   Steps 6 & 7: Live Preview Notch/Pill + Dual Mini-Tasks + Dictation Box
+   ========================================================================== */
+
+.akai-active-mic-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: var(--akai-surface);
+  border: 1px solid var(--akai-border);
+  font-size: 12.5px;
+  color: var(--akai-muted);
+}
+
+.akai-active-mic-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--akai-paper);
+  font-weight: 450;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.akai-active-mic-dot {
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  cursor: pointer;
+  background: var(--akai-go);
   flex-shrink: 0;
-  transition: background-color 0.18s ease, border-color 0.18s ease;
 }
 
-.akai-switch.is-on {
-  background: var(--akai-mint);
+.akai-task-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.akai-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--akai-surface);
+  border: 1px solid var(--akai-border);
+  transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.akai-task-card.is-active {
   border-color: var(--akai-mint);
+  background: rgba(194, 234, 224, 0.08);
+  box-shadow: 0 0 22px rgba(194, 234, 224, 0.12);
 }
 
-.akai-switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
+.akai-task-card.is-done {
+  border-color: rgba(44, 232, 144, 0.5);
+  background: rgba(44, 232, 144, 0.08);
+}
+
+.akai-task-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.akai-task-num {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--akai-ink);
+}
+
+.akai-task-badge {
+  padding: 2px 8px;
   border-radius: 999px;
-  background: var(--akai-ink);
-  transition: transform 0.18s var(--akai-ease), background-color 0.18s ease;
+  background: rgba(255, 255, 255, 0.07);
+  font-family: var(--akai-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--akai-muted);
 }
 
-.akai-switch.is-on .akai-switch-thumb {
-  transform: translateX(18px);
-  background: var(--akai-bg);
+.akai-task-badge.is-ok {
+  background: var(--akai-go);
+  color: #05160e;
 }
 
-.akai-custom-row {
+.akai-task-desc {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--akai-muted);
+}
+
+.akai-task-desc strong {
+  color: var(--akai-paper);
+  font-weight: 500;
+}
+
+.akai-empty-mouse-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 20px;
+  border-radius: 14px;
+  background: var(--akai-surface);
+  border: 1px solid var(--akai-border);
+}
+
+.akai-empty-mouse-text {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 14px;
+  color: var(--akai-paper);
+}
+
+.akai-mouse-test-status {
   display: flex;
   justify-content: center;
-  margin-top: -8px;
 }
 
 .akai-ghost-btn {
@@ -1166,9 +1280,9 @@
   height: 34px;
   padding: 0 14px;
   border-radius: 8px;
-  border: 1px solid var(--akai-border);
-  background: transparent;
-  color: var(--akai-muted);
+  border: 1px solid var(--akai-border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--akai-paper);
   font-family: var(--akai-font-body);
   font-size: 13px;
   font-weight: 450;
@@ -1177,29 +1291,12 @@
 }
 
 .akai-ghost-btn:hover {
-  color: var(--akai-paper);
-  border-color: var(--akai-border-strong);
-  background: var(--akai-surface);
-}
-
-.akai-ghost-btn.is-recording {
-  color: var(--akai-mint);
+  color: var(--akai-ink);
   border-color: var(--akai-mint-border);
-  background: var(--akai-mint-soft);
+  background: var(--akai-surface-hover);
 }
 
-.akai-rec-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--akai-mint);
-  animation: akai-pulse 1.1s ease-in-out infinite;
-}
-
-/* ==========================================================================
-   Step 3: Live Transcription Notch + Voice Test Box
-   ========================================================================== */
-
+/* Live Notch & Bottom Pill Preview */
 .akai-notch-anchor {
   width: 100%;
   max-width: 580px;
@@ -1287,8 +1384,135 @@
   transition: transform 80ms linear;
 }
 
+.akai-notch-bars.is-white .akai-notch-bar {
+  background: #ffffff;
+}
+
+.akai-notch-bars.is-idle .akai-notch-bar {
+  opacity: 0.55;
+}
+
 .akai-notch-bars.is-frozen .akai-notch-bar {
   opacity: 0.32;
+}
+
+.akai-pill-ctrl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.akai-pill-ctrl:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.akai-pill-ctrl:active {
+  transform: scale(0.94);
+}
+
+.akai-pill-ctrl.is-muted {
+  opacity: 0.45;
+  cursor: default;
+  pointer-events: none;
+}
+
+.akai-pill-ctrl.is-confirm {
+  background: rgba(194, 234, 224, 0.2);
+  border-color: rgba(194, 234, 224, 0.55);
+  color: #c2eae0;
+}
+
+.akai-pill-ctrl.is-confirm:hover {
+  background: #c2eae0;
+  color: #090802;
+}
+
+.akai-pill-outcome-card {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(22, 22, 20, 0.96) 0%, rgba(12, 12, 10, 0.98) 100%);
+  border: 1px solid rgba(194, 234, 224, 0.34);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.52), 0 0 24px rgba(194, 234, 224, 0.12);
+}
+
+.akai-pill-outcome-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.akai-pill-outcome-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.akai-pill-outcome-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(44, 232, 144, 0.14);
+  color: #2ce890;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.akai-pill-outcome-speed {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  color: #c2eae0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(194, 234, 224, 0.12);
+}
+
+.akai-pill-outcome-copy {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-family: var(--akai-font-display);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.akai-pill-outcome-copy:hover {
+  background: rgba(194, 234, 224, 0.18);
+  border-color: rgba(194, 234, 224, 0.45);
+}
+
+.akai-pill-outcome-text {
+  margin: 0;
+  font-size: 13px;
+  color: #f4f4f2;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .akai-notch-time {
@@ -1336,43 +1560,11 @@
   font-weight: 600;
 }
 
-.akai-notch-pos-toggle {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid var(--akai-border);
-  gap: 2px;
-}
-
-.akai-pos-chip {
-  height: 26px;
-  padding: 0 12px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--akai-subtle);
-  font-family: var(--akai-font-display);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.akai-pos-chip:hover {
-  color: var(--akai-paper);
-}
-
-.akai-pos-chip.is-active {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--akai-ink);
-}
-
-/* Dictation Box */
+/* Dictation Test Box */
 .akai-dictation-box {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   padding: 18px;
   border-radius: 14px;
   background: #0b0b09;
@@ -1382,11 +1574,11 @@
 
 .akai-dictation-box.is-listening {
   border-color: var(--akai-mint-border);
-  box-shadow: 0 0 28px rgba(194, 234, 224, 0.12);
+  box-shadow: 0 0 28px rgba(194, 234, 224, 0.14);
 }
 
 .akai-dictation-box.is-checked {
-  border-color: rgba(44, 232, 144, 0.35);
+  border-color: rgba(44, 232, 144, 0.42);
 }
 
 .akai-prompt-strip {
@@ -1415,7 +1607,7 @@
 }
 
 .akai-transcript-surface {
-  min-height: 76px;
+  min-height: 70px;
   display: flex;
   align-items: center;
 }
@@ -1587,78 +1779,74 @@
   color: var(--akai-mint);
 }
 
-.akai-util-dot {
-  color: var(--akai-subtle);
-  opacity: 0.5;
+/* ==========================================================================
+   Step 8: Local AI & Short Keywords (100% On Your Mac)
+   ========================================================================== */
+
+.akai-local-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(44, 232, 144, 0.13);
+  border: 1px solid rgba(44, 232, 144, 0.42);
+  color: var(--akai-go);
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
-.akai-optional-key-box {
+.akai-local-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  box-shadow: 0 0 10px var(--akai-go);
+  flex-shrink: 0;
+}
+
+.akai-local-block {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 14px;
-  border-radius: 10px;
-  background: var(--akai-surface);
-  border: 1px solid var(--akai-border);
-  margin-top: -8px;
+  gap: 8px;
 }
 
-.akai-optional-key-label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.akai-field-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--akai-ink);
+}
+
+.akai-field-help {
+  margin: -4px 0 0;
+  font-family: var(--akai-font-body);
   font-size: 12.5px;
-  color: var(--akai-paper);
+  color: var(--akai-muted);
 }
 
-.akai-optional-key-hint {
-  font-family: var(--akai-font-mono);
-  font-size: 11px;
-  color: var(--akai-mint);
-}
-
-.akai-optional-key-input-row {
+.akai-keyword-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.akai-optional-key-input-row .akai-input {
+.akai-keyword-row .akai-input {
   flex: 1;
   min-width: 0;
-}
-
-.akai-key-save-btn {
-  height: 38px;
-  padding: 0 14px;
-  border-radius: 8px;
-  border: 1px solid var(--akai-mint-border);
-  background: var(--akai-mint-soft);
-  color: var(--akai-mint);
-  font-family: var(--akai-font-display);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.akai-key-save-btn:hover {
-  background: var(--akai-mint);
-  color: var(--akai-bg);
 }
 
 .akai-input {
   width: 100%;
   height: 38px;
   padding: 0 12px;
-  border-radius: 8px;
+  border-radius: 9px;
   border: 1px solid var(--akai-border-strong);
   background: #0b0b09;
   color: var(--akai-ink);
-  font-family: var(--akai-font-mono);
-  font-size: 13px;
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
@@ -1672,8 +1860,172 @@
   box-shadow: 0 0 0 3px var(--akai-mint-soft);
 }
 
+.akai-key-save-btn {
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 9px;
+  border: 1px solid var(--akai-mint-border);
+  background: var(--akai-mint-soft);
+  color: var(--akai-mint);
+  font-family: var(--akai-font-display);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.akai-key-save-btn:hover {
+  background: var(--akai-mint);
+  color: var(--akai-bg);
+}
+
+.akai-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.akai-mint-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 11px;
+  border-radius: 999px;
+  background: var(--akai-mint-soft);
+  border: 1px solid var(--akai-mint-border);
+  color: var(--akai-mint);
+  font-family: var(--akai-font-display);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.akai-mint-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--akai-mint);
+  cursor: pointer;
+}
+
+.akai-mint-chip-x:hover {
+  background: var(--akai-mint);
+  color: var(--akai-bg);
+}
+
+.akai-local-test-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.akai-local-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #0b0b09;
+  border: 1px solid rgba(44, 232, 144, 0.42);
+}
+
+.akai-local-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.akai-local-model-tag {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  color: var(--akai-subtle);
+}
+
+.akai-local-before {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-subtle);
+}
+
+.akai-local-after {
+  margin: 0;
+  font-family: var(--akai-font-display);
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--akai-ink);
+}
+
 /* ==========================================================================
-   Step 4: Ready Summary & Download / Start
+   Step 9: Pick Your Style (4 Clean Cards)
+   ========================================================================== */
+
+.akai-style-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.akai-style-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1.5px solid var(--akai-border);
+  background: var(--akai-surface);
+  color: var(--akai-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s var(--akai-ease), background-color 0.18s var(--akai-ease),
+    box-shadow 0.18s var(--akai-ease);
+}
+
+.akai-style-card:hover {
+  border-color: var(--akai-border-strong);
+  background: var(--akai-surface-hover);
+}
+
+.akai-style-card.is-selected {
+  border-color: var(--akai-mint);
+  background: rgba(194, 234, 224, 0.09);
+  box-shadow: 0 0 24px rgba(194, 234, 224, 0.14);
+}
+
+.akai-style-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.akai-style-card-title {
+  font-size: 15px;
+  font-weight: 550;
+  color: var(--akai-ink);
+  letter-spacing: -0.015em;
+}
+
+.akai-style-card-sample {
+  margin: 0;
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--akai-muted);
+}
+
+/* ==========================================================================
+   Step 10: Ready Summary Pills & Download / Start
    ========================================================================== */
 
 .akai-ready-check {
@@ -1683,53 +2035,53 @@
   width: 44px;
   height: 44px;
   border-radius: 999px;
-  background: var(--akai-mint-soft);
-  border: 1px solid var(--akai-mint-border);
-  color: var(--akai-mint);
-  box-shadow: 0 0 28px rgba(194, 234, 224, 0.22);
+  background: var(--akai-go-soft);
+  border: 1px solid rgba(44, 232, 144, 0.5);
+  color: var(--akai-go);
+  box-shadow: 0 0 28px rgba(44, 232, 144, 0.25);
 }
 
-.akai-summary-strip {
+.akai-ready-pills {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
 }
 
-.akai-summary-tile {
+.akai-ready-pill {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 15px 14px;
-  border-radius: 12px;
+  gap: 3px;
+  padding: 11px 13px;
+  border-radius: 11px;
   background: var(--akai-surface);
   border: 1px solid var(--akai-border);
+  min-width: 0;
 }
 
-.akai-summary-label {
+.akai-ready-pill-k {
   font-family: var(--akai-font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--akai-subtle);
 }
 
-.akai-summary-val {
+.akai-ready-pill-v {
   font-family: var(--akai-font-display);
-  font-size: 16.5px;
+  font-size: 14px;
   font-weight: 550;
   color: var(--akai-ink);
-  letter-spacing: -0.02em;
-  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.akai-summary-val.is-mint {
+.akai-ready-pill-v.is-mint {
   color: var(--akai-mint);
 }
 
-.akai-summary-sub {
-  font-family: var(--akai-font-body);
-  font-size: 11.5px;
-  color: var(--akai-muted);
+.akai-ready-pill-v.is-green {
+  color: var(--akai-go);
 }
 
 .akai-ready-actions {
@@ -1977,30 +2329,31 @@
 @media (max-width: 640px) {
   .akai-topbar {
     grid-template-columns: 1fr auto;
-    row-gap: 12px;
+    row-gap: 10px;
   }
   .akai-flow.is-desktop .akai-topbar {
     padding-left: 88px;
     padding-right: 20px;
   }
-  .akai-topbar nav {
+  .akai-progress-nav {
     grid-column: 1 / -1;
     justify-self: center;
+    width: 100%;
   }
-  .akai-step-label {
-    display: none;
+  .akai-progress-seg {
+    width: 16px;
+  }
+  .akai-progress-seg.is-current {
+    width: 24px;
   }
   .akai-card {
     padding: 24px 20px;
   }
-  .akai-summary-strip {
+  .akai-pos-grid,
+  .akai-task-grid,
+  .akai-style-grid,
+  .akai-ready-pills {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .akai-preset-row {
-    flex-direction: column;
-  }
-  .akai-preset-chip {
-    width: 100%;
   }
 }
 
@@ -2008,7 +2361,8 @@
   .akai-notch-spinner,
   .akai-notch-dot.is-live,
   .akai-rec-dot,
-  .akai-caret {
+  .akai-caret,
+  .akai-mouse-target-ring {
     animation: none;
   }
   .akai-flow * {

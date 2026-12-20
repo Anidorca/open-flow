@@ -102,6 +102,14 @@ export interface AppError {
   timestamp: number;
 }
 
+export interface MilestoneCelebration {
+  id: string;
+  emoji: string;
+  title: string;
+  headline: string;
+  funFact: string;
+}
+
 /** Summary of the most recent dictation outcome for the floating bottom pill popup card. */
 export interface LastDictationOutcome {
   text: string;
@@ -112,6 +120,7 @@ export interface LastDictationOutcome {
   totalWords: number;
   averageWpm: number;
   streakDays: number;
+  milestoneUnlocked?: MilestoneCelebration | null;
   timestamp: number;
 }
 
@@ -974,6 +983,10 @@ export interface FormattingSettings {
   /** Optional per-app bundle ID or app name style overrides. */
   appStyleOverrides: Record<string, WritingStyle>;
   customPrompt: string;
+  /** Short keywords the local Mac AI should naturally weave into cleaned/translated text when relevant. */
+  localAiKeywords?: string[];
+  /** Optional target language for 100% local AI translation ('none' | 'en' | 'de' | 'fr' | 'es' | 'it'). */
+  localAiTranslateTo?: string;
 }
 
 export interface PrivacySettings {
@@ -1025,12 +1038,20 @@ export interface T3IntegrationSettings {
   autoAttachContext: boolean;
 }
 
-/** Step identifier within the Wispr-style Onboarding & Installation flow. */
+/** Step identifier within the calm step-by-step Onboarding flow. */
 export type OnboardingStepId =
   | 'permissions'
+  | 'keyboard-hold'
+  | 'keyboard-tap'
+  | 'mouse-setup'
+  | 'bar-position'
+  | 'test-keyboard'
+  | 'test-mouse'
+  | 'local-ai'
+  | 'style'
+  | 'ready'
   | 'shortcut'
   | 'test'
-  | 'ready'
   | 'account'
   | 'profile'
   | 'engine'
@@ -1243,6 +1264,7 @@ export const IPC_CHANNELS = {
   CONTEXT_ACTIVE_APP: 'context:active-app',
   TEXT_INJECT: 'text:inject',
   INPUT_SET_TEST_MODE: 'input:set-test-mode',
+  LOCAL_AI_TEST: 'local-ai:test',
 
   // Main -> Renderer push events
   EVENT_STATE_CHANGED: 'event:state-changed',
@@ -1519,6 +1541,10 @@ export interface IpcInvokeMap {
   [IPC_CHANNELS.INPUT_SET_TEST_MODE]: {
     args: [enabled: boolean];
     result: { active: boolean; helperAvailable: boolean };
+  };
+  [IPC_CHANNELS.LOCAL_AI_TEST]: {
+    args: [input: { text: string; keywords?: string[]; translateTo?: string; style?: string }];
+    result: { ok: boolean; output: string; engine: 'local-llama' | 'local-rules'; model: string; latencyMs: number };
   };
 }
 

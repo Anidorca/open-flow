@@ -120,6 +120,7 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.CONTEXT_ACTIVE_APP]: true,
   [IPC_CHANNELS.TEXT_INJECT]: true,
   [IPC_CHANNELS.INPUT_SET_TEST_MODE]: true,
+  [IPC_CHANNELS.LOCAL_AI_TEST]: true,
 };
 
 const SEND_CHANNEL_ALLOWLIST: Record<IpcSendChannel, true> = {
@@ -313,6 +314,12 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     setTestMode: (enabled: boolean) => Promise<{ active: boolean; helperAvailable: boolean }>;
   };
 
+  localAi: {
+    test: (
+      input: IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['args'][0],
+    ) => Promise<IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['result']>;
+  };
+
   overlay?: {
     setInteractive: (interactive: boolean) => Promise<void>;
   };
@@ -453,6 +460,10 @@ export const openflowApi: WindowOpenFlowApi & {
 
   input: {
     setTestMode: (enabled) => invoke(IPC_CHANNELS.INPUT_SET_TEST_MODE, enabled),
+  },
+
+  localAi: {
+    test: (input) => invoke(IPC_CHANNELS.LOCAL_AI_TEST, input),
   },
 
   overlay: {

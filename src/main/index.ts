@@ -11,8 +11,15 @@ import {
   toCallTranscript,
   type CallExportFormat as CallsManagerExportFormat,
 } from './calls';
-import { HotkeyManager, isNativeOnlyTrigger, normalizeAccelerator } from './hotkey';
+import {
+  HotkeyManager,
+  getDoubleTriggerBase,
+  isMouseTrigger,
+  isNativeOnlyTrigger,
+  normalizeAccelerator,
+} from './hotkey';
 import { getActiveAppContext, injectText, readActiveContext } from './injector';
+import { LocalLlmManager } from './localLlm';
 import { NativeInputHelper } from './nativeInputHelper';
 import {
   getPermissionsStatus,
@@ -49,6 +56,7 @@ import {
   PromptTransformer,
   createTransformerFromSettings,
 } from './transformer';
+import { detectNewlyUnlockedMilestone } from '../shared/milestones';
 import {
   matchKeywordRules,
   type TransformPreset as TransformerPresetKey,
@@ -234,9 +242,18 @@ function mapSharedSttToStore(provider: SttProvider): AppSettings['transcriptionP
   return provider;
 }
 
-function mapSharedLlmToStore(provider: LlmProvider): AppSettings['postProcessingProvider'] {
+function mapStoreLlmToShared(provider: AppSettings['postProcessingProvider']): LlmProvider {
+  if (provider === 'local') {
+    return 'none';
+  }
   return provider;
 }
+
+function mapSharedLlmToStore(provider: LlmProvider | 'local'): AppSettings['postProcessingProvider'] {
+  return provider;
+}
+
+const CLOUD_LLM_MODEL_REGEX = /^(?:gpt-|o[134](?:-|$)|claude-|llama-3|mixtral-|gemma2-|gemini-)/i;
 
 function mapToneToWritingStyle(tone: TonePreset): WritingStyle {
   return tone;
@@ -381,7 +398,7 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
     },
     formatting: {
       enablePostProcessing: raw.postProcessingEnabled,
-      llmProvider: raw.postProcessingProvider,
+      llmProvider: mapStoreLlmToShared(raw.postProcessingProvider),
       llmModel: raw.postProcessingModel,
       anthropicApiKey: apiKeys.anthropic ?? '',
       ollamaBaseUrl:
@@ -410,6 +427,24 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
         ? (extFormatting.appStyleOverrides as Record<string, WritingStyle>)
         : {},
       customPrompt: raw.customPrompt,
+      localAiKeywords: Array.isArray(extFormatting.localAiKeywords)
+        ? Array.from(
+            new Set(
+              extFormatting.localAiKeywords
+                .filter((item): item is string => typeof item === 'string')
+                .map((item) => item.trim())
+                .filter(Boolean),
+            ),
+          )
+        : Array.isArray(raw.localAiKeywords)
+          ? [...raw.localAiKeywords]
+          : [],
+      localAiTranslateTo:
+        typeof extFormatting.localAiTranslateTo === 'string' && extFormatting.localAiTranslateTo.trim()
+          ? extFormatting.localAiTranslateTo.trim().toLowerCase()
+          : typeof raw.localAiTranslateTo === 'string' && raw.localAiTranslateTo.trim()
+            ? raw.localAiTranslateTo.trim().toLowerCase()
+            : 'none',
     },
     privacy: {
       saveHistory: raw.saveHistory,
@@ -672,6 +707,12 @@ export function buildStoreSettingsPatch(
       (isLocalWhisperModelName(effectiveModel) || effectiveModel === 'whisper-1')
     ) {
       next.transcriptionModel = resolveCloudWhisperModel('groq', effectiveModel);
+    } else if (
+      effectiveProvider === 'local-whisper' &&
+      !isLocalWhisperModelName(effectiveModel) &&
+      (patch.transcription?.sttProvider !== undefined || patch.transcription?.sttModel === undefined)
+    ) {
+      next.transcriptionModel = 'base.en';
     }
   }
 
@@ -680,10 +721,21 @@ export function buildStoreSettingsPatch(
       next.postProcessingEnabled = patch.formatting.enablePostProcessing;
     }
     if (patch.formatting.llmProvider !== undefined) {
-      next.postProcessingProvider = mapSharedLlmToStore(patch.formatting.llmProvider);
+      next.postProcessingProvider = mapSharedLlmToStore(
+        patch.formatting.llmProvider as LlmProvider | 'local',
+      );
     }
     if (patch.formatting.llmModel !== undefined) {
       next.postProcessingModel = patch.formatting.llmModel;
+    }
+    const effectiveLlmProvider = next.postProcessingProvider ?? current.postProcessingProvider;
+    const effectiveLlmModel = (next.postProcessingModel ?? current.postProcessingModel ?? '').trim();
+    if (
+      effectiveLlmProvider === 'local' &&
+      (!effectiveLlmModel || CLOUD_LLM_MODEL_REGEX.test(effectiveLlmModel)) &&
+      (patch.formatting.llmProvider !== undefined || patch.formatting.llmModel === undefined)
+    ) {
+      next.postProcessingModel = 'qwen2.5-0.5b-instruct';
     }
     if (patch.formatting.defaultStyle !== undefined) {
       next.tone = mapWritingStyleToTone(patch.formatting.defaultStyle);
@@ -722,6 +774,32 @@ export function buildStoreSettingsPatch(
     }
     if (patch.formatting.appStyleOverrides !== undefined) {
       extFmt.appStyleOverrides = patch.formatting.appStyleOverrides;
+    }
+    if (patch.formatting.localAiKeywords !== undefined) {
+      const seenKw = new Set<string>();
+      const cleanedKeywords: string[] = [];
+      if (Array.isArray(patch.formatting.localAiKeywords)) {
+        for (const item of patch.formatting.localAiKeywords) {
+          if (typeof item !== 'string') continue;
+          const trimmed = item.trim();
+          if (!trimmed) continue;
+          const key = trimmed.toLowerCase();
+          if (!seenKw.has(key)) {
+            seenKw.add(key);
+            cleanedKeywords.push(trimmed);
+          }
+        }
+      }
+      next.localAiKeywords = cleanedKeywords;
+      extFmt.localAiKeywords = cleanedKeywords;
+    }
+    if (patch.formatting.localAiTranslateTo !== undefined) {
+      const cleanedTranslate =
+        typeof patch.formatting.localAiTranslateTo === 'string'
+          ? patch.formatting.localAiTranslateTo.trim().toLowerCase() || 'none'
+          : 'none';
+      next.localAiTranslateTo = cleanedTranslate;
+      extFmt.localAiTranslateTo = cleanedTranslate;
     }
     if (Object.keys(extFmt).length > 0) mergeExtSection('formatting', extFmt);
   }
@@ -1213,9 +1291,16 @@ export class OpenFlowMainController {
   private transformer: PromptTransformer;
   private readonly fetchFn: typeof fetch;
   private readonly options: OpenFlowMainControllerOptions;
+  private readonly localLlm: LocalLlmManager;
   private readonly nativeInputHelper: NativeInputHelper;
   private pttHotkey: HotkeyManager | null = null;
   private toggleHotkey: HotkeyManager | null = null;
+  private configuredMouseTriggerNorm: string | null = null;
+  private mousePressStartedAt: number | null = null;
+  private mouseHandsFreeLocked = false;
+  private mouseLockedAt = 0;
+  private ignoreNextMouseUp = false;
+  private activeDoubleToggleSession = false;
   private callEventUnsubs: Array<() => void> = [];
   private readonly guardedHubWindows = new WeakSet<BrowserWindow>();
   private readonly lastPermissionSettingsOpenAt = new Map<PermissionKind, number>();
@@ -1223,12 +1308,14 @@ export class OpenFlowMainController {
   private appState: AppState;
   private recordedChunks: AudioChunk[] = [];
   private recordingStartedAt: number | null = null;
+  private startingDictation = false;
   private acceptingTrailingAudio = false;
   private stoppingDictation = false;
   private trailingAudioResolve: (() => void) | null = null;
   private activeContext: ActiveAppContext | null = null;
   private activeTranscriptionAbort: AbortController | null = null;
   private pendingSendAfterInject = false;
+  private rendererWantsTestMode = false;
   private dictationSessionSeq = 0;
   private ipcRegistered = false;
   private started = false;
@@ -1314,6 +1401,9 @@ export class OpenFlowMainController {
       },
     });
 
+    this.localLlm = new LocalLlmManager({
+      userDataDir: this.resolveUserDataDir(),
+    });
     this.nativeInputHelper = new NativeInputHelper();
     this.wireNativeInputHelper();
 
@@ -1378,6 +1468,9 @@ export class OpenFlowMainController {
     const settings = mapStoreSettingsToShared(rawSettings);
 
     await this.syncTranscriberFromStore(settings, rawSettings);
+    if (!process.env.VITEST) {
+      void this.localLlm.start();
+    }
     this.applyLoginItemSetting(settings.general.launchAtLogin);
     this.subscribeCallEvents();
     const autoDetectCalls = settings.calls?.autoDetectCalls ?? true;
@@ -1428,6 +1521,8 @@ export class OpenFlowMainController {
     }
     this.disposed = true;
     this.dictationSessionSeq += 1;
+    this.startingDictation = false;
+    this.rendererWantsTestMode = false;
     this.pendingSendAfterInject = false;
     this.acceptingTrailingAudio = false;
     this.stoppingDictation = false;
@@ -1456,6 +1551,11 @@ export class OpenFlowMainController {
       this.callAutoDetector.dispose();
     } catch {
       // Ignore call auto-detector teardown errors.
+    }
+    try {
+      this.localLlm.dispose();
+    } catch {
+      // Ignore local LLM teardown errors.
     }
     try {
       this.nativeInputHelper.dispose();
@@ -1672,6 +1772,7 @@ export class OpenFlowMainController {
     const activeStyleCategory =
       settings.styles?.activeCategory ?? settings.formatting.activeStyleCategory;
 
+    const effectiveRawSettings = rawSettings ?? (await this.store.getSettings());
     const openaiApiKey = settings.transcription.openaiApiKey.trim();
     const groqApiKey = settings.transcription.groqApiKey.trim();
     const hasOpenAiKey = Boolean(openaiApiKey);
@@ -1679,7 +1780,9 @@ export class OpenFlowMainController {
     const hasCloudKey = hasOpenAiKey || hasGroqKey;
     const sttProviderRaw = settings.transcription.sttProvider as string;
     const explicitlyWantsLocal =
-      sttProviderRaw === 'whisper-local' || sttProviderRaw === 'local';
+      sttProviderRaw === 'whisper-local' ||
+      sttProviderRaw === 'local' ||
+      effectiveRawSettings.transcriptionProvider === 'local-whisper';
     const localCommand = discoverLocalWhisperBinary();
     const localModelPath = discoverLocalWhisperModel(
       settings.transcription.localWhisperModelPath,
@@ -1688,29 +1791,38 @@ export class OpenFlowMainController {
     const hasCustomEndpoint = Boolean(settings.transcription.customEndpointUrl.trim());
 
     let resolvedProvider: ProviderPreference = mapTranscriberProvider(settings);
-    let useLocalMetalWhisper = false;
+    let strictLocalMode = false;
 
-    if (sttProviderRaw === 'openai' && hasOpenAiKey) {
+    if (explicitlyWantsLocal) {
+      strictLocalMode = true;
+      resolvedProvider = 'local';
+    } else if (sttProviderRaw === 'custom' && hasCustomEndpoint) {
+      strictLocalMode = true;
+      resolvedProvider = 'local';
+    } else if (sttProviderRaw === 'openai' && hasOpenAiKey) {
       resolvedProvider = 'openai';
     } else if (sttProviderRaw === 'groq' && hasGroqKey) {
       resolvedProvider = 'groq';
     } else if (sttProviderRaw === 'auto' && hasCloudKey) {
       resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
-    } else if (!hasCloudKey || explicitlyWantsLocal) {
-      if (!hasCustomEndpoint && localCommand && localModelPath) {
-        useLocalMetalWhisper = true;
-        resolvedProvider = 'local';
-      } else if (hasCloudKey) {
-        resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
-      }
+    } else if (!hasCloudKey) {
+      strictLocalMode = true;
+      resolvedProvider = 'local';
     } else if (hasCloudKey) {
       resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
     }
 
     const usingCloudPrimary =
-      !useLocalMetalWhisper && (resolvedProvider === 'openai' || resolvedProvider === 'groq');
+      !strictLocalMode && (resolvedProvider === 'openai' || resolvedProvider === 'groq');
 
-    const cleanupMode = useLocalMetalWhisper
+    const llmProviderRaw = settings.formatting.llmProvider as string;
+    const isLocalOrNoLlm =
+      strictLocalMode ||
+      effectiveRawSettings.postProcessingProvider === 'local' ||
+      llmProviderRaw === 'local' ||
+      settings.formatting.llmProvider === 'none';
+
+    const cleanupMode = isLocalOrNoLlm
       ? settings.formatting.enablePostProcessing
         ? 'rules'
         : 'off'
@@ -1723,30 +1835,36 @@ export class OpenFlowMainController {
 
     this.transcriber.updateConfig({
       provider: resolvedProvider,
-      allowFallback: true,
+      allowFallback: !strictLocalMode,
       offlineFallbackOnly: usingCloudPrimary,
-      openaiApiKey: openaiApiKey || undefined,
-      groqApiKey: groqApiKey || undefined,
+      openaiApiKey: strictLocalMode ? undefined : openaiApiKey || undefined,
+      groqApiKey: strictLocalMode ? undefined : groqApiKey || undefined,
       openaiWhisperModel:
-        resolvedProvider === 'openai' || hasOpenAiKey
+        !strictLocalMode && (resolvedProvider === 'openai' || hasOpenAiKey)
           ? resolveCloudWhisperModel(
               'openai',
               sttProviderRaw === 'openai' ? settings.transcription.sttModel : undefined,
             )
           : undefined,
       groqWhisperModel:
-        resolvedProvider === 'groq' || hasGroqKey
+        !strictLocalMode && (resolvedProvider === 'groq' || hasGroqKey)
           ? resolveCloudWhisperModel(
               'groq',
               sttProviderRaw === 'groq' ? settings.transcription.sttModel : undefined,
             )
           : undefined,
       openaiCleanupModel:
-        settings.formatting.llmProvider === 'openai' && settings.formatting.llmModel
+        !strictLocalMode &&
+        !isLocalOrNoLlm &&
+        settings.formatting.llmProvider === 'openai' &&
+        settings.formatting.llmModel
           ? settings.formatting.llmModel
           : undefined,
       groqCleanupModel:
-        settings.formatting.llmProvider === 'groq' && settings.formatting.llmModel
+        !strictLocalMode &&
+        !isLocalOrNoLlm &&
+        settings.formatting.llmProvider === 'groq' &&
+        settings.formatting.llmModel
           ? settings.formatting.llmModel
           : undefined,
       localCommand: localCommand ?? undefined,
@@ -1754,7 +1872,7 @@ export class OpenFlowMainController {
       localEndpoint: settings.transcription.customEndpointUrl || undefined,
       language: resolvedLanguage,
       cleanupMode,
-      cleanupProvider,
+      cleanupProvider: strictLocalMode || isLocalOrNoLlm ? 'auto' : cleanupProvider,
       writingStyle: settings.formatting.defaultStyle,
       styleProfile: !autoSwitchStyle && activeStyleCategory ? activeStyleCategory : undefined,
       styleProfiles: styleProfilesConfig,
@@ -1767,10 +1885,9 @@ export class OpenFlowMainController {
       snippets,
     });
 
-    const resolvedRaw = rawSettings ?? (await this.store.getSettings());
     // CallsManager shares `this.transcriber`, so sync only its summarizer & vocabulary
-    // without clobbering the main transcriber's cloud-first / local-fallback config.
-    this.callsManager.syncFromSettings(resolvedRaw, {
+    // without clobbering the main transcriber's local-first config.
+    this.callsManager.syncFromSettings(settings, {
       dictionary,
       snippets,
       skipTranscriberSync: true,
@@ -1789,22 +1906,108 @@ export class OpenFlowMainController {
     }
     this.guardedHubWindows.add(hub);
 
-    const disableTestMode = (): void => {
+    const pauseTestMode = (): void => {
       if (!this.disposed && this.nativeInputHelper.isTestMode()) {
         this.nativeInputHelper.setTestMode(false);
       }
     };
 
-    hub.on('hide', disableTestMode);
-    hub.on('closed', disableTestMode);
+    const resetTestMode = (): void => {
+      this.rendererWantsTestMode = false;
+      pauseTestMode();
+    };
+
+    const resumeTestModeIfWanted = (): void => {
+      if (!this.disposed && this.rendererWantsTestMode && !this.nativeInputHelper.isTestMode()) {
+        this.tryStartNativeInputHelper({ forceWhenTestMode: true });
+        this.nativeInputHelper.setTestMode(true);
+      }
+    };
+
+    hub.on('blur', pauseTestMode);
+    hub.on('hide', pauseTestMode);
+    hub.on('focus', resumeTestModeIfWanted);
+    hub.on('closed', resetTestMode);
     if (hub.webContents && typeof hub.webContents.on === 'function') {
-      hub.webContents.on('render-process-gone', disableTestMode);
+      hub.webContents.on('render-process-gone', resetTestMode);
     }
   }
 
   private resetHotkeysToIdle(): void {
+    const wasDoubleToggle = this.activeDoubleToggleSession;
+    this.activeDoubleToggleSession = false;
+    this.mousePressStartedAt = null;
+    this.mouseHandsFreeLocked = false;
+    this.mouseLockedAt = 0;
+    this.ignoreNextMouseUp = false;
     this.pttHotkey?.resetToIdle();
     this.toggleHotkey?.resetToIdle();
+    if (wasDoubleToggle && this.nativeInputHelper.isRunning()) {
+      // Clear any latched double-press state in the native helper when stopped via UI/Escape/timeout.
+      this.nativeInputHelper.configure(this.nativeInputHelper.getConfig());
+    }
+  }
+
+  private handleMouseTriggerDown(timestamp: number): void {
+    if (this.disposed) {
+      return;
+    }
+    // If hands-free mouse lock is active, clicking the mouse button again finishes dictation.
+    if (this.mouseHandsFreeLocked) {
+      if (timestamp - this.mouseLockedAt < 120) {
+        return;
+      }
+      this.mouseHandsFreeLocked = false;
+      this.mousePressStartedAt = null;
+      this.ignoreNextMouseUp = true;
+      void this.stopDictation();
+      return;
+    }
+    // If dictation is already active (e.g. via keyboard hands-free), clicking stops it cleanly.
+    if (this.appState.isRecording) {
+      this.ignoreNextMouseUp = true;
+      void this.stopDictation();
+      return;
+    }
+    if (this.appState.isProcessing) {
+      this.ignoreNextMouseUp = true;
+      return;
+    }
+    this.ignoreNextMouseUp = false;
+    this.mousePressStartedAt = timestamp;
+    this.mouseHandsFreeLocked = false;
+    void this.startDictation({ mode: 'hold' });
+  }
+
+  private handleMouseTriggerUp(timestamp: number): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.ignoreNextMouseUp) {
+      this.ignoreNextMouseUp = false;
+      return;
+    }
+    if (this.mousePressStartedAt === null) {
+      return;
+    }
+    const heldMs = Math.max(0, timestamp - this.mousePressStartedAt);
+    this.mousePressStartedAt = null;
+
+    // Quick click (< 260ms): lock listening hands-free until clicked again.
+    if (heldMs < 260) {
+      if (this.appState.isRecording || this.recordingStartedAt !== null || this.startingDictation) {
+        this.mouseHandsFreeLocked = true;
+        this.mouseLockedAt = timestamp;
+        if (this.appState.isRecording) {
+          this.updateAppState({ mode: 'hands-free' });
+        }
+      }
+      return;
+    }
+
+    // Hold >= 260ms: releasing finishes dictation.
+    this.mouseHandsFreeLocked = false;
+    void this.stopDictation();
   }
 
   private triggerSystemSendEnter(): void {
@@ -1835,8 +2038,35 @@ export class OpenFlowMainController {
   }
 
   private wireNativeInputHelper(): void {
-    this.nativeInputHelper.on('trigger-down', ({ trigger }) => {
+    this.nativeInputHelper.on('trigger-down', ({ trigger, timestamp }) => {
       if (this.disposed) {
+        return;
+      }
+      const normalized = safeNormalizeAccelerator(trigger);
+      if (
+        normalized &&
+        this.configuredMouseTriggerNorm &&
+        normalized === this.configuredMouseTriggerNorm
+      ) {
+        this.handleMouseTriggerDown(timestamp);
+        return;
+      }
+      // If hands-free Double<Token> toggle is currently active, pressing either Double<Token>
+      // or its base <Token> cleanly stops it without triggering Quick Hold PTT.
+      if (this.toggleHotkey?.isActive()) {
+        const toggleAccel = this.toggleHotkey.getAccelerator();
+        const doubleBase = getDoubleTriggerBase(toggleAccel);
+        if (
+          normalized &&
+          (normalized === toggleAccel || (doubleBase !== null && normalized === doubleBase))
+        ) {
+          this.toggleHotkey.handleNativeTriggerDown(toggleAccel);
+          return;
+        }
+      }
+      // Route exact toggle trigger matches (e.g. DoubleControl) directly to toggleHotkey.
+      if (normalized && this.toggleHotkey && normalized === this.toggleHotkey.getAccelerator()) {
+        this.toggleHotkey.handleNativeTriggerDown(trigger);
         return;
       }
       const handledByPtt = this.pttHotkey?.handleNativeTriggerDown(trigger) ?? false;
@@ -1845,8 +2075,17 @@ export class OpenFlowMainController {
       }
     });
 
-    this.nativeInputHelper.on('trigger-up', ({ trigger }) => {
+    this.nativeInputHelper.on('trigger-up', ({ trigger, timestamp }) => {
       if (this.disposed) {
+        return;
+      }
+      const normalized = safeNormalizeAccelerator(trigger);
+      if (
+        normalized &&
+        this.configuredMouseTriggerNorm &&
+        normalized === this.configuredMouseTriggerNorm
+      ) {
+        this.handleMouseTriggerUp(timestamp);
         return;
       }
       const handledByPtt = this.pttHotkey?.handleNativeTriggerUp(trigger) ?? false;
@@ -1972,14 +2211,41 @@ export class OpenFlowMainController {
     this.toggleHotkey?.dispose();
     this.pttHotkey = null;
     this.toggleHotkey = null;
+    this.mousePressStartedAt = null;
+    this.mouseHandsFreeLocked = false;
+    this.mouseLockedAt = 0;
+    this.ignoreNextMouseUp = false;
+    this.activeDoubleToggleSession = false;
 
     const pttAccelerator = settings.hotkeys.pushToTalk.trim();
     const mouseButton = (settings.hotkeys.mouseButton ?? '').trim();
-    const secondaryTriggers = mouseButton ? [mouseButton] : [];
+    const toggleAccelerator = settings.hotkeys.toggleDictation.trim();
+    const pttNorm = safeNormalizeAccelerator(pttAccelerator);
+    const mouseNorm = safeNormalizeAccelerator(mouseButton);
+    const toggleNorm = safeNormalizeAccelerator(toggleAccelerator);
     const nativeReady = this.nativeInputHelper.isReady();
 
-    if (pttAccelerator || secondaryTriggers.length > 0) {
-      const primaryAccelerator = pttAccelerator || secondaryTriggers[0]!;
+    // Single mouse buttons (MouseMiddle, Mouse4..Mouse16) use hybrid mode:
+    // hold > 260ms -> release finishes; quick click (< 260ms) -> locks hands-free until clicked again.
+    this.configuredMouseTriggerNorm =
+      mouseNorm && isMouseTrigger(mouseNorm) ? mouseNorm : null;
+
+    const toggleDoubleBase = toggleNorm ? getDoubleTriggerBase(toggleNorm) : null;
+    const toggleSharesPttBase = Boolean(
+      toggleDoubleBase && pttNorm && toggleDoubleBase === pttNorm,
+    );
+
+    const secondaryTriggers =
+      mouseButton && !this.configuredMouseTriggerNorm ? [mouseButton] : [];
+
+    if (
+      (pttAccelerator && (!this.configuredMouseTriggerNorm || pttNorm !== this.configuredMouseTriggerNorm)) ||
+      secondaryTriggers.length > 0
+    ) {
+      const primaryAccelerator =
+        pttAccelerator && (!this.configuredMouseTriggerNorm || pttNorm !== this.configuredMouseTriggerNorm)
+          ? pttAccelerator
+          : secondaryTriggers[0]!;
       const nativeOnly = isNativeOnlyTrigger(primaryAccelerator);
       try {
         this.pttHotkey = new HotkeyManager({
@@ -1987,6 +2253,7 @@ export class OpenFlowMainController {
           secondaryAccelerators: secondaryTriggers,
           mode: 'push-to-talk',
           cancelAccelerator: settings.hotkeys.cancelKey || null,
+          minHoldDurationMs: toggleSharesPttBase ? 320 : 0,
           pttRepeatTimeoutMs: nativeOnly ? null : 450,
           useNativeInput: nativeReady,
           onStart: () => {
@@ -2006,28 +2273,28 @@ export class OpenFlowMainController {
       }
     }
 
-    const pttNorm = safeNormalizeAccelerator(pttAccelerator);
-    const mouseNorm = safeNormalizeAccelerator(mouseButton);
-    const toggleAccelerator = settings.hotkeys.toggleDictation.trim();
-    const toggleNorm = safeNormalizeAccelerator(toggleAccelerator);
     if (
       toggleAccelerator &&
       toggleNorm !== null &&
       toggleNorm !== pttNorm &&
       toggleNorm !== mouseNorm
     ) {
+      const isDoubleToggle = toggleDoubleBase !== null;
       try {
         this.toggleHotkey = new HotkeyManager({
           accelerator: toggleAccelerator,
           mode: 'toggle',
           cancelAccelerator: settings.hotkeys.cancelKey || null,
           onStart: () => {
-            void this.startDictation({ mode: 'toggle' });
+            this.activeDoubleToggleSession = isDoubleToggle;
+            void this.startDictation({ mode: 'hands-free' });
           },
           onStop: () => {
+            this.activeDoubleToggleSession = false;
             void this.stopDictation();
           },
           onCancel: () => {
+            this.activeDoubleToggleSession = false;
             void this.cancelDictation();
           },
         });
@@ -2050,56 +2317,67 @@ export class OpenFlowMainController {
 
     this.pendingSendAfterInject = false;
     const sessionSeq = ++this.dictationSessionSeq;
-    const mode: DictationMode = options?.mode ?? 'toggle';
-    const permissions = readPermissionsState();
-    if (permissions.microphone !== 'granted') {
-      const granted = await requestMicrophonePermission({ openSettingsIfDenied: false });
-      const refreshed = readPermissionsState();
-      if (!granted) {
-        this.resetHotkeysToIdle();
-        const err: AppError = {
-          code: 'PERMISSION_DENIED',
-          message: 'Microphone permission is required to start dictation.',
-          recoverable: true,
-          timestamp: Date.now(),
-        };
-        this.updateAppState({
-          status: 'error',
-          permissions: refreshed,
-          error: err,
-        });
-        this.windows.sendError(err);
+    this.startingDictation = true;
+    try {
+      const mode: DictationMode = options?.mode ?? 'toggle';
+      const permissions = readPermissionsState();
+      if (permissions.microphone !== 'granted') {
+        const granted = await requestMicrophonePermission({ openSettingsIfDenied: false });
+        if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+          return;
+        }
+        const refreshed = readPermissionsState();
+        if (!granted) {
+          this.resetHotkeysToIdle();
+          const err: AppError = {
+            code: 'PERMISSION_DENIED',
+            message: 'Microphone permission is required to start dictation.',
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+          this.updateAppState({
+            status: 'error',
+            permissions: refreshed,
+            error: err,
+          });
+          this.windows.sendError(err);
+          return;
+        }
+      }
+
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
         return;
       }
+
+      const detectedContext = await getActiveAppContext().catch(() => null);
+
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+        return;
+      }
+
+      this.recordedChunks = [];
+      this.recordingStartedAt = Date.now();
+      this.activeContext = detectedContext;
+
+      const effectiveMode: DictationMode = this.mouseHandsFreeLocked ? 'hands-free' : mode;
+      this.updateAppState({
+        status: 'listening',
+        mode: effectiveMode,
+        isRecording: true,
+        isProcessing: false,
+        partialTranscript: '',
+        audioLevel: 0,
+        activeApp: this.activeContext,
+        permissions: readPermissionsState(),
+        lastOutcome: null,
+        error: null,
+      });
+      this.windows.sendRecordingStart(effectiveMode, this.recordingStartedAt);
+    } finally {
+      if (sessionSeq === this.dictationSessionSeq) {
+        this.startingDictation = false;
+      }
     }
-
-    if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
-      this.resetHotkeysToIdle();
-      return;
-    }
-
-    this.recordedChunks = [];
-    this.recordingStartedAt = Date.now();
-    this.activeContext = await getActiveAppContext().catch(() => null);
-
-    if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
-      this.resetHotkeysToIdle();
-      return;
-    }
-
-    this.updateAppState({
-      status: 'listening',
-      mode,
-      isRecording: true,
-      isProcessing: false,
-      partialTranscript: '',
-      audioLevel: 0,
-      activeApp: this.activeContext,
-      permissions: readPermissionsState(),
-      lastOutcome: null,
-      error: null,
-    });
-    this.windows.sendRecordingStart(mode, this.recordingStartedAt);
   }
 
   private waitForTrailingAudioFlush(timeoutMs: number, sessionSeq: number): Promise<void> {
@@ -2179,6 +2457,14 @@ export class OpenFlowMainController {
     this.resetHotkeysToIdle();
 
     if (!this.appState.isRecording || this.stoppingDictation) {
+      if (!this.appState.isRecording && !this.stoppingDictation) {
+        // Abort any in-flight startDictation() awaiting permission/osascript so it never
+        // starts a zombie background recording after the trigger was already released.
+        this.dictationSessionSeq += 1;
+        this.startingDictation = false;
+        this.recordingStartedAt = null;
+        this.recordedChunks = [];
+      }
       return null;
     }
 
@@ -2451,6 +2737,58 @@ export class OpenFlowMainController {
         }
       }
 
+      // Apply 100% local Mac AI polish (Qwen2.5-0.5B via llama-server with instant local-rules fallback)
+      // so user keywords, selected style, and optional local translation apply automatically on every dictation.
+      // Skip when a cloud LLM pass already ran inside transcriber to avoid double LLM post-processing.
+      let localPolishModel: string | null = null;
+      const isLocalLlmSelected =
+        rawSettings.postProcessingProvider === 'local' ||
+        (settings.formatting.llmProvider as string) === 'local' ||
+        settings.formatting.llmProvider === 'none';
+      const shouldRunLocalPolish =
+        !matchedKeywordRuleId &&
+        result.cleanupApplied.mode !== 'llm' &&
+        (isLocalLlmSelected
+          ? settings.formatting.enablePostProcessing ||
+            (settings.formatting.localAiKeywords?.length ?? 0) > 0 ||
+            (Boolean(settings.formatting.localAiTranslateTo) &&
+              settings.formatting.localAiTranslateTo !== 'none')
+          : (settings.formatting.localAiKeywords?.length ?? 0) > 0 ||
+            (Boolean(settings.formatting.localAiTranslateTo) &&
+              settings.formatting.localAiTranslateTo !== 'none'));
+      if (shouldRunLocalPolish) {
+        const rawStyleHint =
+          result.cleanupApplied.styleProfileApplied ??
+          settings.styles?.activeCategory ??
+          settings.formatting.activeStyleCategory ??
+          settings.formatting.defaultStyle ??
+          'natural';
+        const activeStyle =
+          rawStyleHint === 'personal'
+            ? 'casual'
+            : rawStyleHint === 'orders'
+              ? 'work'
+              : rawStyleHint;
+        try {
+          const polished = await this.localLlm.polish({
+            text: finalText,
+            keywords: settings.formatting.localAiKeywords,
+            translateTo: settings.formatting.localAiTranslateTo,
+            style: activeStyle,
+          });
+          if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+            this.pendingSendAfterInject = false;
+            return null;
+          }
+          if (polished.ok && polished.output.trim()) {
+            finalText = polished.output.trim();
+            localPolishModel = polished.model;
+          }
+        } catch (polishErr) {
+          console.warn('[local-llm] polish failed, keeping transcribed text:', polishErr);
+        }
+      }
+
       const liveContext = await readActiveContext({ includeSelectedText: false }).catch(() => null);
       if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
         this.pendingSendAfterInject = false;
@@ -2510,6 +2848,8 @@ export class OpenFlowMainController {
 
       const spokenDurationMs = Math.max(durationMs, result.audioDurationMs ?? 0);
       const styleApplied = result.cleanupApplied.styleProfileApplied;
+      const statsBefore = await this.store.getStats();
+      const previousTotalWords = statsBefore.totalWords;
       const saved = await this.store.addHistoryEntry({
         rawText: result.rawText,
         formattedText: finalText,
@@ -2527,9 +2867,10 @@ export class OpenFlowMainController {
           : {}),
         llmProvider: settings.formatting.enablePostProcessing ? settings.formatting.llmProvider : null,
         llmModel:
-          settings.formatting.enablePostProcessing && settings.formatting.llmModel
+          localPolishModel ??
+          (settings.formatting.enablePostProcessing && settings.formatting.llmModel
             ? settings.formatting.llmModel
-            : null,
+            : null),
         ...(keywordT3NoteSent ? { t3NoteSent: true } : {}),
         error: injectionError,
         respectSaveHistorySetting: true,
@@ -2541,16 +2882,25 @@ export class OpenFlowMainController {
           ? Math.round(wordCount / (Math.max(spokenDurationMs, 500) / 60_000))
           : 0;
       const stats = await this.store.getStats();
-      const totalWords = saved ? stats.totalWords : stats.totalWords + wordCount;
+      const newTotalWords = saved ? stats.totalWords : previousTotalWords + wordCount;
+      const streakDays = Math.max(1, stats.streakDays);
+      const milestoneUnlocked = detectNewlyUnlockedMilestone({
+        previousTotalWords,
+        newTotalWords,
+        sessionWpm: wpm,
+        streakDays,
+        sessionCount: saved ? stats.totalEntries : stats.totalEntries + 1,
+      });
       const lastOutcome: LastDictationOutcome = {
         text: finalText,
         injected,
         ...(outcomeReason ? { reason: outcomeReason } : {}),
         wpm,
         wordCount,
-        totalWords,
+        totalWords: newTotalWords,
         averageWpm: stats.averageWpm || wpm,
-        streakDays: Math.max(1, stats.streakDays),
+        streakDays,
+        milestoneUnlocked,
         timestamp: Date.now(),
       };
 
@@ -2625,6 +2975,7 @@ export class OpenFlowMainController {
 
   private async cancelDictation(): Promise<void> {
     this.dictationSessionSeq += 1;
+    this.startingDictation = false;
     this.pendingSendAfterInject = false;
     this.acceptingTrailingAudio = false;
     this.stoppingDictation = false;
@@ -2995,8 +3346,9 @@ export class OpenFlowMainController {
           caseSensitive: input.caseSensitive,
           enabled: input.enabled,
         });
-        const settings = mapStoreSettingsToShared(await this.store.getSettings());
-        await this.syncTranscriberFromStore(settings);
+        const rawSettings = await this.store.getSettings();
+        const settings = mapStoreSettingsToShared(rawSettings);
+        await this.syncTranscriberFromStore(settings, rawSettings);
         return mapStoreDictionaryToShared(created);
       },
     );
@@ -3013,16 +3365,18 @@ export class OpenFlowMainController {
         if (!updated) {
           throw new Error(`Dictionary entry not found: ${input.id}`);
         }
-        const settings = mapStoreSettingsToShared(await this.store.getSettings());
-        await this.syncTranscriberFromStore(settings);
+        const rawSettings = await this.store.getSettings();
+        const settings = mapStoreSettingsToShared(rawSettings);
+        await this.syncTranscriberFromStore(settings, rawSettings);
         return mapStoreDictionaryToShared(updated);
       },
     );
     ipcMain.handle(IPC_CHANNELS.DICTIONARY_DELETE, async (_event, id: string) => {
       const deleted = await this.store.deleteDictionaryEntry(id);
       if (deleted) {
-        const settings = mapStoreSettingsToShared(await this.store.getSettings());
-        await this.syncTranscriberFromStore(settings);
+        const rawSettings = await this.store.getSettings();
+        const settings = mapStoreSettingsToShared(rawSettings);
+        await this.syncTranscriberFromStore(settings, rawSettings);
       }
       return deleted;
     });
@@ -3039,8 +3393,9 @@ export class OpenFlowMainController {
         wholeWord: input.matchMode === 'exact',
         enabled: input.enabled,
       });
-      const settings = mapStoreSettingsToShared(await this.store.getSettings());
-      await this.syncTranscriberFromStore(settings);
+      const rawSettings = await this.store.getSettings();
+      const settings = mapStoreSettingsToShared(rawSettings);
+      await this.syncTranscriberFromStore(settings, rawSettings);
       return mapStoreSnippetToShared(created);
     });
     ipcMain.handle(IPC_CHANNELS.SNIPPETS_UPDATE, async (_event, input: UpdateSnippetEntryInput) => {
@@ -3054,15 +3409,17 @@ export class OpenFlowMainController {
       if (!updated) {
         throw new Error(`Snippet entry not found: ${input.id}`);
       }
-      const settings = mapStoreSettingsToShared(await this.store.getSettings());
-      await this.syncTranscriberFromStore(settings);
+      const rawSettings = await this.store.getSettings();
+      const settings = mapStoreSettingsToShared(rawSettings);
+      await this.syncTranscriberFromStore(settings, rawSettings);
       return mapStoreSnippetToShared(updated);
     });
     ipcMain.handle(IPC_CHANNELS.SNIPPETS_DELETE, async (_event, id: string) => {
       const deleted = await this.store.deleteSnippet(id);
       if (deleted) {
-        const settings = mapStoreSettingsToShared(await this.store.getSettings());
-        await this.syncTranscriberFromStore(settings);
+        const rawSettings = await this.store.getSettings();
+        const settings = mapStoreSettingsToShared(rawSettings);
+        await this.syncTranscriberFromStore(settings, rawSettings);
       }
       return deleted;
     });
@@ -3449,16 +3806,48 @@ export class OpenFlowMainController {
     });
     ipcMain.handle(IPC_CHANNELS.INPUT_SET_TEST_MODE, (_event, enabled: boolean) => {
       const nextEnabled = Boolean(enabled);
-      this.nativeInputHelper.setTestMode(nextEnabled);
+      this.rendererWantsTestMode = nextEnabled;
       if (nextEnabled) {
         this.attachHubTestModeGuards();
         this.tryStartNativeInputHelper({ forceWhenTestMode: true });
       }
+      const hub = this.windows.getHubWindow();
+      const hubIsBlurredInBackground = Boolean(
+        hub &&
+          !hub.isDestroyed() &&
+          hub.isVisible() &&
+          typeof hub.isFocused === 'function' &&
+          !hub.isFocused(),
+      );
+      const effectiveEnabled = nextEnabled && !hubIsBlurredInBackground;
+      this.nativeInputHelper.setTestMode(effectiveEnabled);
       return {
-        active: nextEnabled && this.nativeInputHelper.isRunning(),
+        active: effectiveEnabled && this.nativeInputHelper.isRunning(),
         helperAvailable: this.nativeInputHelper.isAvailable(),
       };
     });
+    ipcMain.handle(
+      IPC_CHANNELS.LOCAL_AI_TEST,
+      async (
+        _event,
+        input: { text: string; keywords?: string[]; translateTo?: string; style?: string },
+      ) => {
+        const text = typeof input?.text === 'string' ? input.text : '';
+        const keywords = Array.isArray(input?.keywords)
+          ? input.keywords.filter((item): item is string => typeof item === 'string')
+          : undefined;
+        const translateTo =
+          typeof input?.translateTo === 'string' ? input.translateTo : undefined;
+        const style = typeof input?.style === 'string' ? input.style : undefined;
+        return this.localLlm.polish({
+          text,
+          keywords,
+          translateTo,
+          style,
+          waitForStartupMs: 8000,
+        });
+      },
+    );
   }
 }
 

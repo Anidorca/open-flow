@@ -192,3 +192,92 @@ export function buildMilestoneSummary(input: MilestoneInput): MilestoneSummary {
     funFact,
   };
 }
+
+export interface MilestoneUnlockCheckInput {
+  previousTotalWords: number;
+  newTotalWords: number;
+  sessionWpm: number;
+  streakDays: number;
+  sessionCount?: number;
+}
+
+export interface UnlockedMilestone {
+  id: string;
+  emoji: string;
+  title: string;
+  headline: string;
+  funFact: string;
+}
+
+/**
+ * Detects whether the latest dictation just crossed a fun word-count,
+ * speed, or streak milestone so we can pop up a cheerful celebration card
+ * from below the screen.
+ */
+export function detectNewlyUnlockedMilestone(
+  input: MilestoneUnlockCheckInput,
+): UnlockedMilestone | null {
+  const prev = Math.max(0, Math.round(input.previousTotalWords));
+  const next = Math.max(0, Math.round(input.newTotalWords));
+  if (next <= prev) return null;
+
+  // 1. First ever dictation celebration!
+  if (prev === 0 && next > 0) {
+    return {
+      id: 'first-words',
+      emoji: '🎉',
+      title: 'First Voice Note!',
+      headline: 'Your voice just typed for you!',
+      funFact:
+        input.sessionWpm > 0
+          ? `That was ${Math.round(input.sessionWpm)} WPM — way faster than typing.`
+          : 'Just keep talking to unlock the Postcard & Comic Book milestones!',
+    };
+  }
+
+  // 2. Check if we crossed any WORD_MILESTONES threshold (Postcard, Pop Song, Comic Book, etc.)
+  for (let i = WORD_MILESTONES.length - 1; i >= 1; i--) {
+    const m = WORD_MILESTONES[i];
+    if (prev < m.minWords && next >= m.minWords) {
+      const savedMin = Math.max(1, Math.round(next / AVERAGE_TYPING_WPM - next / 145));
+      return {
+        id: m.id,
+        emoji: m.emoji,
+        title: `${m.title} Unlocked!`,
+        headline: `You already talked as much as ${m.article}!`,
+        funFact: `${next.toLocaleString()} words spoken · ~${savedMin} min saved so far.`,
+      };
+    }
+  }
+
+  // 3. Speed milestone (150+ WPM burst) every ~5 sessions
+  if (input.sessionWpm >= 150 && (input.sessionCount ?? 0) % 5 === 0) {
+    const mult = Number((input.sessionWpm / AVERAGE_TYPING_WPM).toFixed(1));
+    return {
+      id: 'speed-burst',
+      emoji: '⚡',
+      title: 'Speed Demon!',
+      headline: `You just spoke at ${Math.round(input.sessionWpm)} WPM!`,
+      funFact: `That is ${mult}× faster than average typing speed.`,
+    };
+  }
+
+  // 4. Every 250 words mini fun-fact check-in between major milestones
+  if (Math.floor(prev / 250) < Math.floor(next / 250) && next >= 250) {
+    const summary = buildMilestoneSummary({
+      totalWords: next,
+      averageWpm: input.sessionWpm || 140,
+      streakDays: input.streakDays,
+    });
+    return {
+      id: `words-${Math.floor(next / 250) * 250}`,
+      emoji: summary.current.emoji,
+      title: `${next.toLocaleString()} Words!`,
+      headline: summary.headline,
+      funFact: summary.funFact,
+    };
+  }
+
+  return null;
+}
+

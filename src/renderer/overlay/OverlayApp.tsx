@@ -4,6 +4,7 @@ import {
   type AudioChunk,
   type DictationStartOptions,
   type LastDictationOutcome,
+  type MilestoneCelebration,
   type NotchStyle,
   type OverlayPosition,
 } from '../../shared/types';
@@ -632,6 +633,27 @@ function toNonNegativeNumber(value: unknown, fallback = 0): number {
   return fallback;
 }
 
+function parseMilestoneCelebration(raw: unknown): MilestoneCelebration | null {
+  if (!isRecord(raw)) return null;
+  const emoji = typeof raw.emoji === 'string' && raw.emoji.trim() ? raw.emoji.trim() : '🎉';
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  const headline = typeof raw.headline === 'string' ? raw.headline.trim() : '';
+  const funFact = typeof raw.funFact === 'string' ? raw.funFact.trim() : '';
+  if (!title && !headline) return null;
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim()
+      : `${title || 'milestone'}:${headline}`;
+
+  return {
+    id,
+    emoji,
+    title: title || 'Milestone Unlocked!',
+    headline,
+    funFact,
+  };
+}
+
 function parseLastOutcome(raw: unknown): LastDictationOutcome | null {
   if (!isRecord(raw) || typeof raw.text !== 'string') return null;
   const text = raw.text.trim();
@@ -643,20 +665,25 @@ function parseLastOutcome(raw: unknown): LastDictationOutcome | null {
   const totalWords = Math.round(toNonNegativeNumber(raw.totalWords, wordCount));
   const averageWpm = Math.round(toNonNegativeNumber(raw.averageWpm, wpm));
   const streakDays = Math.round(toNonNegativeNumber(raw.streakDays, 0));
+  const milestoneUnlocked = parseMilestoneCelebration(raw.milestoneUnlocked);
   const timestamp =
     typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp)
       ? raw.timestamp
       : Date.now();
 
+  const reason =
+    typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : undefined;
+
   return {
     text,
     injected: raw.injected === true,
-    ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+    ...(reason ? { reason } : {}),
     wpm,
     wordCount,
     totalWords,
     averageWpm,
     streakDays,
+    ...(milestoneUnlocked ? { milestoneUnlocked } : {}),
     timestamp,
   };
 }
@@ -688,10 +715,17 @@ function buildOutcomeFromTranscriptItem(
         ? raw.timestamp
         : Date.now();
 
+  const reason =
+    typeof raw.reason === 'string' && raw.reason.trim()
+      ? raw.reason.trim()
+      : typeof raw.error === 'string' && raw.error.trim()
+        ? raw.error.trim()
+        : undefined;
+
   return {
     text,
     injected,
-    ...(typeof raw.error === 'string' && raw.error ? { reason: raw.error } : {}),
+    ...(reason ? { reason } : {}),
     wpm,
     wordCount,
     totalWords: wordCount,
@@ -856,6 +890,7 @@ export function OverlayApp({
   const isInteractiveRef = useRef<boolean>(false);
   const pillHoveredRef = useRef<boolean>(false);
   const cardHoveredRef = useRef<boolean>(false);
+  const bannerHoveredRef = useRef<boolean>(false);
   const prevStatusRef = useRef<OverlayStatus>(initialState?.status ?? DEFAULT_STATE.status);
   const lastTranscriptMetaRef = useRef<{ id: string; text: string } | null>(null);
   const activeCardMetaRef = useRef<{
@@ -937,7 +972,7 @@ export function OverlayApp({
   const handlePillMouseLeave = useCallback(() => {
     pillHoveredRef.current = false;
     setIsPillHovered(false);
-    if (!cardHoveredRef.current) {
+    if (!cardHoveredRef.current && !bannerHoveredRef.current) {
       setOverlayInteractive(false);
     }
   }, [setOverlayInteractive]);
@@ -958,8 +993,34 @@ export function OverlayApp({
 
   const handleCardMouseLeave = useCallback(() => {
     cardHoveredRef.current = false;
-    setIsCardHovered(false);
-    if (!pillHoveredRef.current) {
+    if (!bannerHoveredRef.current) {
+      setIsCardHovered(false);
+    }
+    if (!pillHoveredRef.current && !bannerHoveredRef.current) {
+      setOverlayInteractive(false);
+    }
+  }, [setOverlayInteractive]);
+
+  const handleBannerMouseEnter = useCallback(() => {
+    bannerHoveredRef.current = true;
+    setIsCardHovered(true);
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive]);
+
+  const handleBannerMouseMove = useCallback(() => {
+    if (!bannerHoveredRef.current) {
+      bannerHoveredRef.current = true;
+      setIsCardHovered(true);
+    }
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive]);
+
+  const handleBannerMouseLeave = useCallback(() => {
+    bannerHoveredRef.current = false;
+    if (!cardHoveredRef.current) {
+      setIsCardHovered(false);
+    }
+    if (!pillHoveredRef.current && !cardHoveredRef.current) {
       setOverlayInteractive(false);
     }
   }, [setOverlayInteractive]);
@@ -978,7 +1039,7 @@ export function OverlayApp({
       if (shrunkFromWideState) {
         pillHoveredRef.current = false;
         setIsPillHovered(false);
-        if (!cardHoveredRef.current) {
+        if (!cardHoveredRef.current && !bannerHoveredRef.current) {
           setOverlayInteractive(false);
         }
       }
@@ -991,6 +1052,7 @@ export function OverlayApp({
     const onBlur = () => {
       pillHoveredRef.current = false;
       cardHoveredRef.current = false;
+      bannerHoveredRef.current = false;
       setIsPillHovered(false);
       setIsCardHovered(false);
       setOverlayInteractive(false);
@@ -1000,6 +1062,7 @@ export function OverlayApp({
       window.removeEventListener('blur', onBlur);
       pillHoveredRef.current = false;
       cardHoveredRef.current = false;
+      bannerHoveredRef.current = false;
       setOverlayInteractive(false);
     };
   }, [setOverlayInteractive]);
@@ -1023,6 +1086,7 @@ export function OverlayApp({
     setCopied(false);
     clearCopiedTimer();
     cardHoveredRef.current = false;
+    bannerHoveredRef.current = false;
     setIsCardHovered(false);
     if (!pillHoveredRef.current) {
       setOverlayInteractive(false);
@@ -2844,10 +2908,11 @@ export function OverlayApp({
     }
   }, [cardRemainingMs, dismissOutcomeCard, visibleOutcome]);
 
-  // Release card hover interactivity if card hides for any reason.
+  // Release card & milestone banner hover interactivity if card hides for any reason.
   useEffect(() => {
-    if (!visibleOutcome && cardHoveredRef.current) {
+    if (!visibleOutcome && (cardHoveredRef.current || bannerHoveredRef.current)) {
       cardHoveredRef.current = false;
+      bannerHoveredRef.current = false;
       setIsCardHovered(false);
       if (!pillHoveredRef.current) {
         setOverlayInteractive(false);
@@ -3005,16 +3070,52 @@ export function OverlayApp({
   );
   const countdownDashOffset = OUTCOME_RING_CIRCUMFERENCE * (1 - countdownProgress);
 
+  const unlockedMilestone = visibleOutcome?.milestoneUnlocked ?? null;
+
   return (
     <div
       className={rootClasses}
       data-bar-position={activePosition}
       data-notch-style={activeNotchStyle}
       data-electron-mac={isElectronMac ? 'true' : undefined}
+      data-has-milestone={unlockedMilestone ? 'true' : undefined}
     >
+      {visibleOutcome && unlockedMilestone && (
+        <section
+          key={`${visibleOutcomeKey ?? ''}:${unlockedMilestone.id}`}
+          className="of-milestone-banner"
+          role="region"
+          aria-label={`Milestone unlocked: ${unlockedMilestone.title}`}
+          aria-live="polite"
+          onMouseEnter={handleBannerMouseEnter}
+          onMouseMove={handleBannerMouseMove}
+          onMouseLeave={handleBannerMouseLeave}
+        >
+          <span className="of-milestone-banner-badge" aria-hidden="true">
+            {unlockedMilestone.emoji}
+          </span>
+          <div className="of-milestone-banner-copy">
+            <div className="of-milestone-banner-top">
+              <span className="of-milestone-banner-title">{unlockedMilestone.title}</span>
+              <span className="of-milestone-banner-tag">Milestone</span>
+            </div>
+            {unlockedMilestone.headline && (
+              <p className="of-milestone-banner-headline">{unlockedMilestone.headline}</p>
+            )}
+            {unlockedMilestone.funFact && (
+              <p className="of-milestone-banner-fact">{unlockedMilestone.funFact}</p>
+            )}
+          </div>
+        </section>
+      )}
+
       {visibleOutcome && outcomeMilestone && (
         <section
-          className="of-outcome-card"
+          className={
+            unlockedMilestone
+              ? 'of-outcome-card of-outcome-card--with-milestone'
+              : 'of-outcome-card'
+          }
           role="region"
           aria-label="Latest transcription"
           onMouseEnter={handleCardMouseEnter}
@@ -3027,19 +3128,25 @@ export function OverlayApp({
             </span>
 
             <div className="of-outcome-header-right">
-              <span
-                className={
-                  visibleOutcome.injected
-                    ? 'of-outcome-status of-outcome-status--pasted'
-                    : 'of-outcome-status of-outcome-status--hint'
-                }
-              >
-                {visibleOutcome.injected
+              {(() => {
+                const outcomeStatusLabel = visibleOutcome.injected
                   ? visibleOutcome.wpm > 0
                     ? `Pasted ✓ · ${Math.round(visibleOutcome.wpm)} WPM`
                     : 'Pasted ✓'
-                  : 'Select a textbox first, then dictate'}
-              </span>
+                  : visibleOutcome.reason?.trim() || 'Select a textbox first, then dictate';
+                return (
+                  <span
+                    className={
+                      visibleOutcome.injected
+                        ? 'of-outcome-status of-outcome-status--pasted'
+                        : 'of-outcome-status of-outcome-status--hint'
+                    }
+                    title={outcomeStatusLabel}
+                  >
+                    {outcomeStatusLabel}
+                  </span>
+                );
+              })()}
 
               <button
                 type="button"

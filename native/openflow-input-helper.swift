@@ -201,15 +201,9 @@ private func mouseButtonName(for buttonNumber: Int) -> String? {
   switch buttonNumber {
   case 2:
     return "MouseMiddle"
-  case 3:
-    return "Mouse4"
-  case 4:
-    return "Mouse5"
-  case 5:
-    return "Mouse6"
-  case 6:
-    return "Mouse7"
-  case 7...:
+  case 3...15:
+    return "Mouse\(buttonNumber + 1)"
+  case 16...:
     return "Mouse\(buttonNumber + 1)"
   default:
     return nil
@@ -218,6 +212,21 @@ private func mouseButtonName(for buttonNumber: Int) -> String? {
 
 private func isMouseTokenName(_ name: String) -> Bool {
   name.hasPrefix("Mouse")
+}
+
+private func canonicalTapKey(for tokenName: String) -> String {
+  switch tokenName {
+  case "Ctrl", "RightCtrl":
+    return "Ctrl"
+  case "Alt", "RightAlt":
+    return "Alt"
+  case "Cmd", "RightCmd":
+    return "Cmd"
+  case "Shift", "RightShift":
+    return "Shift"
+  default:
+    return tokenName
+  }
 }
 
 // MARK: - Trigger Matcher
@@ -300,10 +309,16 @@ private enum TriggerRole: String {
   case send
 }
 
+private struct TriggerSignature: Hashable {
+  let isDoubleTap: Bool
+  let tokens: Set<TriggerToken>
+}
+
 private struct CompiledTrigger {
   let raw: String
   let role: TriggerRole
   let tokens: [TriggerToken]
+  let isDoubleTap: Bool
   let includesCapsLock: Bool
   let isModifierOnly: Bool
   let isSingleMouseButton: Bool
@@ -312,6 +327,38 @@ private struct CompiledTrigger {
   static func compile(raw: String, role: TriggerRole) -> CompiledTrigger? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
+
+    // Support Double<Token> triggers (e.g. DoubleControl, DoubleFn, DoubleAlt, DoubleRightAlt,
+    // DoubleCommand, DoubleShift, DoubleSpace, DoubleMouse4..DoubleMouse16).
+    if trimmed.lowercased().hasPrefix("double") && trimmed.count > 6 {
+      var suffix = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+      while let first = suffix.first, first == "+" || first == "-" || first == "_" {
+        suffix.removeFirst()
+        suffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      if !suffix.isEmpty,
+        !suffix.lowercased().hasPrefix("double"),
+        !suffix.contains("+"),
+        let baseToken = parseToken(suffix)
+      {
+        let tokens = [baseToken]
+        let includesCapsLock = baseToken.isCapsLock
+        let isModifierOnly = baseToken.isModifier
+        let mouseNames = Set(tokens.compactMap { $0.mouseName })
+        let isSingleMouseButton = mouseNames.count == 1
+        return CompiledTrigger(
+          raw: trimmed,
+          role: role,
+          tokens: tokens,
+          isDoubleTap: true,
+          includesCapsLock: includesCapsLock,
+          isModifierOnly: isModifierOnly,
+          isSingleMouseButton: isSingleMouseButton,
+          mouseTokenNames: mouseNames
+        )
+      }
+      return nil
+    }
 
     let rawParts: [String]
     if trimmed.hasSuffix("++") {
@@ -346,6 +393,7 @@ private struct CompiledTrigger {
       raw: trimmed,
       role: role,
       tokens: tokens,
+      isDoubleTap: false,
       includesCapsLock: includesCapsLock,
       isModifierOnly: isModifierOnly,
       isSingleMouseButton: isSingleMouseButton,
@@ -494,6 +542,11 @@ private final class InputEngine {
   private var abortedTriggers: Set<String> = []
   private var suppressedMouseButtons: Set<Int> = []
   private var suppressedKeyCodes: Set<Int> = []
+  private var lastTapDownMs: [String: Int64] = [:]
+  private var lastTapUpMs: [String: Int64] = [:]
+  private var lastTapUpToken: [String: String] = [:]
+  private var chordedTapTokens: Set<String> = []
+  private var latchedDoubleTriggers: Set<String> = []
   private var lastNonModifierKeyDownAtMs: Int64 = 0
   private var lastCapsLockFlag: Bool =
     CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
@@ -513,14 +566,14 @@ private final class InputEngine {
 
     var nextCompiled: [CompiledTrigger] = []
     var seenRaw: Set<String> = []
-    var seenTokenSets: Set<Set<TriggerToken>> = []
+    var seenSignatures: Set<TriggerSignature> = []
 
     for raw in self.currentRawTriggers {
       if let compiled = CompiledTrigger.compile(raw: raw, role: .dictate) {
-        let tokenSet = Set(compiled.tokens)
-        if !seenRaw.contains(compiled.raw) && !seenTokenSets.contains(tokenSet) {
+        let sig = TriggerSignature(isDoubleTap: compiled.isDoubleTap, tokens: Set(compiled.tokens))
+        if !seenRaw.contains(compiled.raw) && !seenSignatures.contains(sig) {
           seenRaw.insert(compiled.raw)
-          seenTokenSets.insert(tokenSet)
+          seenSignatures.insert(sig)
           nextCompiled.append(compiled)
         }
       }
@@ -528,10 +581,10 @@ private final class InputEngine {
 
     for raw in self.currentRawSendTriggers {
       if let compiled = CompiledTrigger.compile(raw: raw, role: .send) {
-        let tokenSet = Set(compiled.tokens)
-        if !seenRaw.contains(compiled.raw) && !seenTokenSets.contains(tokenSet) {
+        let sig = TriggerSignature(isDoubleTap: compiled.isDoubleTap, tokens: Set(compiled.tokens))
+        if !seenRaw.contains(compiled.raw) && !seenSignatures.contains(sig) {
           seenRaw.insert(compiled.raw)
-          seenTokenSets.insert(tokenSet)
+          seenSignatures.insert(sig)
           nextCompiled.append(compiled)
         }
       }
@@ -555,6 +608,11 @@ private final class InputEngine {
     } else {
       self.abortedTriggers = self.abortedTriggers.filter { validRawSet.contains($0) }
     }
+    self.lastTapDownMs.removeAll()
+    self.lastTapUpMs.removeAll()
+    self.lastTapUpToken.removeAll()
+    self.chordedTapTokens.removeAll()
+    self.latchedDoubleTriggers.removeAll()
     self.suppressedMouseButtons.removeAll()
     self.suppressedKeyCodes.removeAll()
     self.compiledTriggers = nextCompiled
@@ -572,6 +630,11 @@ private final class InputEngine {
       abortedTriggers.removeAll()
       suppressedKeyCodes.removeAll()
       suppressedMouseButtons.removeAll()
+      lastTapDownMs.removeAll()
+      lastTapUpMs.removeAll()
+      lastTapUpToken.removeAll()
+      chordedTapTokens.removeAll()
+      latchedDoubleTriggers.removeAll()
       capsLockStatelessDown = false
       if !activeTriggers.isEmpty {
         let stuck = activeTriggers
@@ -815,16 +878,17 @@ private final class InputEngine {
     )
 
     if testMode {
-      // Suppress Mouse4 (buttonNumber 3) & Mouse5 (buttonNumber 4) in testMode so clicking
-      // MX Mouse side buttons during Onboarding Step 2 does not trigger browser Back/Forward.
-      let isSideNavButton = buttonNumber == 3 || buttonNumber == 4
+      // Suppress MouseMiddle (buttonNumber == 2) and ALL mouse side buttons (buttonNumber >= 3:
+      // Mouse4..Mouse16 including MX Master Back/Forward/Thumb) in testMode so testing never
+      // triggers stray DOM auxclick or browser Back/Forward.
+      let isAuxOrSideButton = buttonNumber >= 2
       if isDown {
-        if isSideNavButton {
+        if isAuxOrSideButton {
           suppressedMouseButtons.insert(buttonNumber)
           return nil
         }
       } else {
-        if suppressedMouseButtons.remove(buttonNumber) != nil || isSideNavButton {
+        if suppressedMouseButtons.remove(buttonNumber) != nil || isAuxOrSideButton {
           return nil
         }
       }
@@ -889,13 +953,60 @@ private final class InputEngine {
       }
     }
 
+    // 0a. Track quick-tap timestamps for Double<Token> triggers and invalidate chords (e.g. Ctrl+C).
+    // Normalize left/right modifier keys to canonical base ("Ctrl", "Alt", "Cmd", "Shift") so
+    // Left+Right Control double-taps smoothly, while preserving raw token for sided triggers.
+    let tapKey = canonicalTapKey(for: tokenName)
+    let prevTapUpAt = lastTapUpMs[tapKey]
+    let prevTapUpRawToken = lastTapUpToken[tapKey]
+    if action == "down" {
+      if tokenName == "Escape" && !latchedDoubleTriggers.isEmpty {
+        latchedDoubleTriggers.removeAll()
+      }
+      let otherHeld = allHeld.filter { $0 != tokenName && $0 != "CapsLock" }
+      if !otherHeld.isEmpty {
+        for heldTok in otherHeld {
+          chordedTapTokens.insert(canonicalTapKey(for: heldTok))
+        }
+        chordedTapTokens.insert(tapKey)
+        lastTapUpMs.removeAll()
+        lastTapUpToken.removeAll()
+      } else {
+        // Clear stale tap history for any OTHER key/button pressed prior to this token.
+        if !lastTapUpMs.isEmpty {
+          let keptMs = lastTapUpMs[tapKey]
+          let keptTok = lastTapUpToken[tapKey]
+          lastTapUpMs.removeAll()
+          lastTapUpToken.removeAll()
+          if let keptMs = keptMs, let keptTok = keptTok {
+            lastTapUpMs[tapKey] = keptMs
+            lastTapUpToken[tapKey] = keptTok
+          }
+        }
+      }
+      lastTapDownMs[tapKey] = timestamp
+    } else {
+      let wasChorded = chordedTapTokens.remove(tapKey) != nil
+      if let downAt = lastTapDownMs.removeValue(forKey: tapKey),
+        !wasChorded,
+        timestamp >= downAt,
+        (timestamp - downAt) < 320
+      {
+        lastTapUpMs[tapKey] = timestamp
+        lastTapUpToken[tapKey] = tokenName
+      } else {
+        lastTapUpMs.removeValue(forKey: tapKey)
+        lastTapUpToken.removeValue(forKey: tapKey)
+      }
+    }
+
     // 0b. If a standalone-modifier / modifier-only dictate trigger (e.g. Control, Alt, RightAlt,
     // Fn, Command, Shift) is active and ANY non-trigger key is pressed (e.g. Ctrl+C, Ctrl+Tab,
     // Ctrl+Arrow), immediately cancel that trigger and mark it aborted until released so `up`
     // does not fire a stop and the chord key passes through unsuppressed.
     if kind == "key" && action == "down" && modifierNameToKeyCode[tokenName] == nil {
       for compiled in compiledTriggers {
-        if activeTriggers[compiled.raw] == .dictate && compiled.isModifierOnly
+        if !compiled.isDoubleTap && activeTriggers[compiled.raw] == .dictate && compiled.isModifierOnly
           && !compiled.tokens.contains(where: { $0.matches(tokenName) })
         {
           activeTriggers.removeValue(forKey: compiled.raw)
@@ -916,18 +1027,68 @@ private final class InputEngine {
 
     // 2. Activate any inactive triggers satisfied on a "down" transition.
     if action == "down" {
-      for compiled in compiledTriggers {
+      var handledByDoubleTrigger = false
+
+      // 2a. Check Double<Token> triggers first:
+      // - If already latched active for toggle dictation, a single press of <Token> cleanly stops it.
+      // - Otherwise, if a quick tap (< 320ms) was released within 380ms, activate Double<Token>.
+      for compiled in compiledTriggers where compiled.isDoubleTap {
         if activeTriggers[compiled.raw] != nil || abortedTriggers.contains(compiled.raw) {
           continue
         }
-        // Do not activate sendTriggers while any dictate trigger is currently active/held.
         if compiled.role == .send && hasActiveOrHeldDictateTrigger(held: allHeld) {
           continue
         }
-        if compiled.matchesForActivation(held: allHeld) {
+        guard let firstToken = compiled.tokens.first,
+          firstToken.matches(tokenName),
+          compiled.matchesForActivation(held: allHeld)
+        else {
+          continue
+        }
+
+        if latchedDoubleTriggers.contains(compiled.raw) {
+          latchedDoubleTriggers.remove(compiled.raw)
           activeTriggers[compiled.raw] = compiled.role
+          lastTapUpMs.removeValue(forKey: tapKey)
+          lastTapUpToken.removeValue(forKey: tapKey)
+          chordedTapTokens.insert(tapKey)
           emitTriggerEvent(action: "down", trigger: compiled.raw, role: compiled.role, timestamp: timestamp)
           matchedAnyTrigger = true
+          handledByDoubleTrigger = true
+        } else if let prevUp = prevTapUpAt,
+          let prevTok = prevTapUpRawToken,
+          firstToken.matches(prevTok),
+          timestamp >= prevUp,
+          (timestamp - prevUp) <= 380
+        {
+          lastTapUpMs.removeValue(forKey: tapKey)
+          lastTapUpToken.removeValue(forKey: tapKey)
+          chordedTapTokens.insert(tapKey)
+          activeTriggers[compiled.raw] = compiled.role
+          if compiled.role == .dictate {
+            latchedDoubleTriggers.insert(compiled.raw)
+          }
+          emitTriggerEvent(action: "down", trigger: compiled.raw, role: compiled.role, timestamp: timestamp)
+          matchedAnyTrigger = true
+          handledByDoubleTrigger = true
+        }
+      }
+
+      // 2b. Regular single-press & chord triggers (skipped if a Double<Token> trigger consumed this press).
+      if !handledByDoubleTrigger {
+        for compiled in compiledTriggers where !compiled.isDoubleTap {
+          if activeTriggers[compiled.raw] != nil || abortedTriggers.contains(compiled.raw) {
+            continue
+          }
+          // Do not activate sendTriggers while any dictate trigger is currently active/held.
+          if compiled.role == .send && hasActiveOrHeldDictateTrigger(held: allHeld) {
+            continue
+          }
+          if compiled.matchesForActivation(held: allHeld) {
+            activeTriggers[compiled.raw] = compiled.role
+            emitTriggerEvent(action: "down", trigger: compiled.raw, role: compiled.role, timestamp: timestamp)
+            matchedAnyTrigger = true
+          }
         }
       }
     }
@@ -1016,6 +1177,12 @@ private final class InputEngine {
 
     guard !removedNames.isEmpty else {
       return
+    }
+
+    for name in removedNames {
+      let tapKey = canonicalTapKey(for: name)
+      lastTapDownMs.removeValue(forKey: tapKey)
+      chordedTapTokens.remove(tapKey)
     }
 
     let allHeld = currentHeldSet()

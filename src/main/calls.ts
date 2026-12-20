@@ -2346,7 +2346,8 @@ export class CallsManager {
     this.summarizerConfig = {
       ...this.summarizerConfig,
       provider:
-        settings.postProcessingProvider === 'none'
+        settings.postProcessingProvider === 'none' ||
+        settings.postProcessingProvider === 'local'
           ? 'heuristic'
           : settings.postProcessingProvider,
       model: settings.postProcessingModel || undefined,

@@ -50,6 +50,7 @@ import {
   type WritingStyle,
 } from '../../shared/types';
 import type { WindowOpenFlowApi } from '../../preload/index';
+import { detectNewlyUnlockedMilestone } from '../../shared/milestones';
 import {
   AudioRecorder,
   checkMicrophonePermission,
@@ -59,7 +60,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.0';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -137,6 +138,7 @@ const VALID_INVOKE_CHANNELS = new Set<string>([
   IPC_CHANNELS.CONTEXT_ACTIVE_APP,
   IPC_CHANNELS.TEXT_INJECT,
   IPC_CHANNELS.INPUT_SET_TEST_MODE,
+  IPC_CHANNELS.LOCAL_AI_TEST,
 ]);
 
 const VALID_SEND_CHANNELS = new Set<string>([IPC_CHANNELS.AUDIO_CHUNK]);
@@ -182,8 +184,9 @@ const VALID_STT_PROVIDERS = new Set<SttProvider>([
   'custom',
 ]);
 
-const VALID_LLM_PROVIDERS = new Set<LlmProvider>([
+const VALID_LLM_PROVIDERS = new Set<string>([
   'none',
+  'local',
   'openai',
   'anthropic',
   'groq',
@@ -343,8 +346,8 @@ function createDefaultSettings(): Settings {
       theme: 'system',
     },
     hotkeys: {
-      pushToTalk: 'Alt+Space',
-      toggleDictation: 'CommandOrControl+Shift+Space',
+      pushToTalk: 'Control',
+      toggleDictation: 'DoubleControl',
       commandMode: '',
       cancelKey: 'Escape',
       mouseButton: '',
@@ -362,7 +365,7 @@ function createDefaultSettings(): Settings {
       muteSystemAudioWhileRecording: true,
     },
     transcription: {
-      sttProvider: 'groq',
+      sttProvider: 'whisper-local',
       sttModel: '',
       language: 'auto',
       openaiApiKey: '',
@@ -373,7 +376,7 @@ function createDefaultSettings(): Settings {
     },
     formatting: {
       enablePostProcessing: true,
-      llmProvider: 'groq',
+      llmProvider: 'local' as unknown as LlmProvider,
       llmModel: '',
       anthropicApiKey: '',
       ollamaBaseUrl: 'http://127.0.0.1:11434',
@@ -385,6 +388,8 @@ function createDefaultSettings(): Settings {
       smartFormatting: true,
       appStyleOverrides: {},
       customPrompt: '',
+      localAiKeywords: [],
+      localAiTranslateTo: 'none',
     },
     privacy: {
       saveHistory: true,
@@ -473,6 +478,7 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
   if (isRecord(patch.audio)) {
     const a = patch.audio;
     if (typeof a.inputDeviceId === 'string') next.audio.inputDeviceId = a.inputDeviceId;
+    if (typeof a.inputDeviceLabel === 'string') next.audio.inputDeviceLabel = a.inputDeviceLabel;
     if (a.sampleRate === 16000 || a.sampleRate === 44100 || a.sampleRate === 48000) {
       next.audio.sampleRate = a.sampleRate;
     }
@@ -568,6 +574,15 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
     }
     if (typeof f.autoSwitchStyleByApp === 'boolean') {
       next.formatting.autoSwitchStyleByApp = f.autoSwitchStyleByApp;
+    }
+    if (Array.isArray(f.localAiKeywords)) {
+      next.formatting.localAiKeywords = f.localAiKeywords
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+    if (typeof f.localAiTranslateTo === 'string') {
+      next.formatting.localAiTranslateTo = f.localAiTranslateTo.trim() || 'none';
     }
   } else {
     if (patch.tone !== undefined) {
@@ -1108,6 +1123,146 @@ function applyLocalCleanupFallback(
     text: result.trim(),
     appliedDictionaryIds,
     appliedSnippetIds,
+  };
+}
+
+function runWebLocalAiTest(
+  input: IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['args'][0],
+  settings: Settings,
+): IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['result'] {
+  const startedAt = Date.now();
+  const raw = typeof input?.text === 'string' ? input.text.trim() : '';
+  if (!raw) {
+    return {
+      ok: true,
+      output: '',
+      engine: 'local-rules',
+      model: 'local-rules-web',
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    };
+  }
+
+  const style = (input?.style || settings.formatting.defaultStyle || 'natural').trim().toLowerCase();
+  const rawKeywords = Array.isArray(input?.keywords)
+    ? input.keywords
+    : (settings.formatting.localAiKeywords ?? []);
+  const keywords = rawKeywords
+    .filter((kw): kw is string => typeof kw === 'string')
+    .map((kw) => kw.trim())
+    .filter(Boolean);
+
+  let text = raw
+    // Strip spoken filler interjections (um, uh, erm, hmm)
+    .replace(/(?<![A-Za-z0-9_'-])(?:u+h+|u+m+|e+r+m+|h+m+)(?![A-Za-z0-9_'-])(?:\s*,)?/gi, ' ')
+    // Strip filler pauses ("you know,", "i mean,")
+    .replace(/(?:,\s*|\b)(?:you know|i mean)\b\s*,?/gi, ' ')
+    // Tidy whitespace and punctuation spacing
+    .replace(/\s+([,.!?;:])/g, '$1')
+    .replace(/,\s*,+/g, ',')
+    .replace(/^[,;:\s]+/, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+
+  if (!text) {
+    text = raw;
+  }
+
+  // Capitalize sentence starts and standalone English "I"
+  text = text
+    .replace(/(^|[.!?]\s+)([a-z])/g, (_match, prefix: string, letter: string) => `${prefix}${letter.toUpperCase()}`)
+    .replace(/\bi(?=(?:'(?:m|ll|ve|d))?\b)/g, 'I');
+
+  // Apply style-specific local formatting rules
+  if (style === 'concise') {
+    text = text
+      .replace(/\b(?:actually|basically|literally|really|very|kind of|sort of|just)\s+/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+    if (text) {
+      text = text.charAt(0).toUpperCase() + text.slice(1);
+    }
+  } else if (style === 'formal' || style === 'professional') {
+    const expansions: ReadonlyArray<readonly [RegExp, string]> = [
+      [/\bcan't\b/gi, 'cannot'],
+      [/\bwon't\b/gi, 'will not'],
+      [/\bdon't\b/gi, 'do not'],
+      [/\bdoesn't\b/gi, 'does not'],
+      [/\bdidn't\b/gi, 'did not'],
+      [/\bisn't\b/gi, 'is not'],
+      [/\baren't\b/gi, 'are not'],
+      [/\bwe're\b/gi, 'we are'],
+      [/\bit's\b/gi, 'it is'],
+      [/\bthat's\b/gi, 'that is'],
+      [/\bI'm\b/g, 'I am'],
+      [/\bgonna\b/gi, 'going to'],
+      [/\bwanna\b/gi, 'want to'],
+    ];
+    for (const [pattern, replacement] of expansions) {
+      text = text.replace(pattern, (match) =>
+        match.charAt(0) === match.charAt(0).toUpperCase()
+          ? replacement.charAt(0).toUpperCase() + replacement.slice(1)
+          : replacement,
+      );
+    }
+  } else if (style === 'bullets' || style === 'bullet-points') {
+    const parts = text
+      .split(/(?<=[.!?])\s+|\s*;\s*|\n+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      text = parts
+        .map((part) => `- ${part.charAt(0).toUpperCase()}${part.slice(1)}`)
+        .join('\n');
+    }
+  }
+
+  // Ensure ending punctuation for prose styles
+  if (
+    style !== 'code' &&
+    style !== 'bullets' &&
+    style !== 'bullet-points' &&
+    text.length > 0 &&
+    !/[.!?]$/.test(text)
+  ) {
+    if (style === 'casual' && countWords(text) <= 6) {
+      // Casual short phrases stay relaxed without forced trailing period
+    } else {
+      text = `${text}.`;
+    }
+  }
+
+  // Preserve exact canonical casing/spelling of every user keyword
+  for (const kw of keywords) {
+    const exactRegex = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(kw)}(?![A-Za-z0-9_])`, 'gi');
+    if (exactRegex.test(text)) {
+      text = text.replace(exactRegex, () => kw);
+    } else if (/[\s-]/.test(kw)) {
+      const compact = kw.replace(/[\s-]+/g, '[\\s-]*');
+      const fuzzyRegex = new RegExp(`(?<![A-Za-z0-9_])${compact}(?![A-Za-z0-9_])`, 'gi');
+      if (fuzzyRegex.test(text)) {
+        text = text.replace(fuzzyRegex, () => kw);
+      }
+    }
+  }
+
+  if (style === 'email' && text && !/^(?:hi|hello|hey|dear)\b/i.test(text)) {
+    text = `Hi,\n\n${text}\n\nBest,`;
+  }
+
+  const translateTo = (input?.translateTo ?? settings.formatting.localAiTranslateTo ?? 'none')
+    .trim()
+    .toLowerCase();
+  if (translateTo && translateTo !== 'none' && translateTo !== 'auto') {
+    // Web mode has no native llama binary; keep cleaned text with preserved keywords intact.
+    text = text.trim();
+  }
+
+  return {
+    ok: true,
+    output: text,
+    engine: 'local-rules',
+    model: 'local-rules-web',
+    latencyMs: Math.max(1, Date.now() - startedAt),
   };
 }
 
@@ -1879,6 +2034,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       };
 
       const existingTranscripts = loadTranscripts();
+      const previousTotalWords = existingTranscripts.reduce((sum, item) => sum + item.wordCount, 0);
       const updatedTranscripts = [transcriptItem, ...existingTranscripts];
       if (settings.privacy.saveHistory) {
         saveTranscripts(updatedTranscripts);
@@ -1898,6 +2054,14 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         computeWebStreakDays(updatedTranscripts, transcriptItem.createdAt),
       );
 
+      const milestoneUnlocked = detectNewlyUnlockedMilestone({
+        previousTotalWords,
+        newTotalWords: totalWords,
+        sessionWpm: wpm,
+        streakDays,
+        sessionCount: updatedTranscripts.length,
+      });
+
       const lastOutcome: LastDictationOutcome = {
         text: formattedText || rawText,
         injected: false,
@@ -1907,6 +2071,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         totalWords,
         averageWpm: averageWpm || wpm,
         streakDays,
+        milestoneUnlocked,
         timestamp: transcriptItem.createdAt,
       };
 
@@ -2002,7 +2167,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         };
       }
 
-      if (input.kind === 'llm' && input.provider === 'none') {
+      if (input.kind === 'llm' && (input.provider === 'none' || String(input.provider) === 'local')) {
         return { ok: true, latencyMs: Date.now() - start };
       }
 
@@ -2519,6 +2684,10 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       }
       case IPC_CHANNELS.INPUT_SET_TEST_MODE:
         return { active: false, helperAvailable: false } as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.LOCAL_AI_TEST: {
+        const [input] = args as IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['args'];
+        return runWebLocalAiTest(input, loadSettings()) as IpcInvokeMap[C]['result'];
+      }
 
       case IPC_CHANNELS.CALLS_LIST:
         return Array.from(webCalls.values()) as IpcInvokeMap[C]['result'];
@@ -3056,6 +3225,10 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
 
     input: {
       setTestMode: (enabled) => invoke(IPC_CHANNELS.INPUT_SET_TEST_MODE, enabled),
+    },
+
+    localAi: {
+      test: (input) => invoke(IPC_CHANNELS.LOCAL_AI_TEST, input),
     },
 
     events: {

@@ -67,6 +67,8 @@ export interface OpenFlowSettings {
   restoreClipboard: boolean;
   tone: ToneStyle;
   customTonePrompt: string;
+  localAiKeywords: string;
+  localAiTranslateTo: string;
 }
 
 export interface ConnectionTestResult {
@@ -172,7 +174,7 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   t3NoteBotTriggerPrefix: 'note:',
   t3NoteBotIncludeMetadata: true,
   hotkey: 'Control',
-  toggleHotkey: '',
+  toggleHotkey: 'DoubleControl',
   cancelHotkey: 'Escape',
   mouseButton: '',
   mouseSendButton: '',
@@ -188,7 +190,18 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   restoreClipboard: true,
   tone: 'natural',
   customTonePrompt: '',
+  localAiKeywords: '',
+  localAiTranslateTo: 'none',
 };
+
+const LOCAL_TRANSLATE_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: 'none', label: 'Off (Keep spoken language)' },
+  { value: 'en', label: 'English' },
+  { value: 'de', label: 'Deutsch (German)' },
+  { value: 'fr', label: 'Français (French)' },
+  { value: 'es', label: 'Español (Spanish)' },
+  { value: 'it', label: 'Italiano (Italian)' },
+] as const;
 
 const LANGUAGE_OPTIONS: readonly { value: string; label: string }[] = [
   { value: 'auto', label: 'Auto (Detect language)' },
@@ -385,6 +398,15 @@ function normalizeTriggerToken(raw: string): string {
   const cleaned = raw.trim();
   if (!cleaned) return '';
   const lower = cleaned.toLowerCase().replace(/\s+/g, '');
+  if (lower.startsWith('double') && lower.length > 6) {
+    const rest = cleaned
+      .replace(/^double[\s+-]*/i, '')
+      .trim();
+    const baseToken = normalizeTriggerToken(rest);
+    if (baseToken && !baseToken.startsWith('Double')) {
+      return `Double${baseToken}`;
+    }
+  }
   if (
     lower === 'ctrl+alt' ||
     lower === 'control+alt' ||
@@ -423,6 +445,13 @@ function normalizeTriggerToken(raw: string): string {
     return 'MouseMiddle';
   }
   if (lower === 'mouse6' || lower === 'button6') return 'Mouse6';
+  const extraMouseMatch = lower.match(/^(?:mouse|button)(\d+)$/);
+  if (extraMouseMatch) {
+    const num = Number.parseInt(extraMouseMatch[1], 10);
+    if (Number.isFinite(num) && num >= 3) {
+      return `Mouse${num}`;
+    }
+  }
 
   return cleaned
     .split('+')
@@ -491,13 +520,24 @@ function canonicalizeModifierCombo(tokens: Iterable<string>): string {
 }
 
 function isMouseTrigger(trigger: string): boolean {
-  return normalizeTriggerToken(trigger).startsWith('Mouse');
+  const tok = normalizeTriggerToken(trigger);
+  return tok.startsWith('Mouse') && tok !== 'MouseLeft' && tok !== 'MouseRight';
+}
+
+function mapNativeMouseButton(buttonNumber: number): string | null {
+  if (!Number.isFinite(buttonNumber) || buttonNumber < 2) return null;
+  if (buttonNumber === 2) return 'MouseMiddle';
+  if (buttonNumber === 3) return 'Mouse4';
+  if (buttonNumber === 4) return 'Mouse5';
+  if (buttonNumber === 5) return 'Mouse6';
+  return `Mouse${Math.round(buttonNumber) + 1}`;
 }
 
 function mapDomMouseButton(button: number): string | null {
   if (button === 3) return 'Mouse4';
   if (button === 4) return 'Mouse5';
   if (button === 1) return 'MouseMiddle';
+  if (button >= 5) return `Mouse${button + 1}`;
   return null;
 }
 
@@ -518,6 +558,11 @@ function resolvePhysicalKeyName(event: KeyboardEvent): string {
 function formatHotkeyDisplay(accelerator: string): string {
   const trimmed = accelerator.trim();
   if (!trimmed) return 'Not set';
+  const doubleMatch = trimmed.match(/^Double(.+)$/);
+  if (doubleMatch && doubleMatch[1]) {
+    const inner = formatHotkeyDisplay(doubleMatch[1]);
+    return `Double ${inner}`;
+  }
   if (trimmed === 'Control+Space') return 'Ctrl + Space';
   if (trimmed === 'Control+Alt') return 'Ctrl + Option';
   if (trimmed === 'Alt+Space') return 'Option + Space';
@@ -527,12 +572,16 @@ function formatHotkeyDisplay(accelerator: string): string {
   if (trimmed === 'RightControl') return 'Right Control';
   if (trimmed === 'RightCommand') return 'Right Command';
   if (trimmed === 'LeftCommand') return 'Left Command';
+  if (trimmed === 'CommandOrControl') return '⌘/Ctrl';
+  if (trimmed === 'Alt') return 'Option';
   if (trimmed === 'CapsLock') return 'Caps Lock';
   if (trimmed === 'Fn') return 'Fn';
   if (trimmed === 'Mouse4') return 'Mouse 4 (Back)';
   if (trimmed === 'Mouse5') return 'Mouse 5 (Forward)';
   if (trimmed === 'MouseMiddle') return 'Middle Click';
   if (trimmed === 'Mouse6') return 'Mouse 6 (Thumb)';
+  const extraMouse = trimmed.match(/^Mouse(\d+)$/);
+  if (extraMouse) return `Mouse ${extraMouse[1]}`;
   return trimmed
     .replace(/\bCommandOrControl\b/g, '⌘/Ctrl')
     .replace(/\bRightOption\b/g, 'Right Option')
@@ -752,6 +801,24 @@ function extractSettingsPayload(
       ? 'custom'
       : rawTone;
 
+  const rawLocalKeywords = raw.localAiKeywords ?? formatting?.localAiKeywords;
+  const localAiKeywords =
+    typeof rawLocalKeywords === 'string'
+      ? rawLocalKeywords
+      : Array.isArray(rawLocalKeywords)
+        ? rawLocalKeywords
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .join(', ')
+        : undefined;
+
+  const rawLocalTranslate = raw.localAiTranslateTo ?? formatting?.localAiTranslateTo;
+  const localAiTranslateTo =
+    typeof rawLocalTranslate === 'string' && rawLocalTranslate.trim()
+      ? rawLocalTranslate.trim()
+      : undefined;
+
   const t3NoteBotEnabled =
     typeof raw.t3NoteBotEnabled === 'boolean'
       ? raw.t3NoteBotEnabled
@@ -826,6 +893,8 @@ function extractSettingsPayload(
     ...(restoreClipboard !== undefined ? { restoreClipboard } : {}),
     ...(tone !== undefined ? { tone } : {}),
     ...(customTonePrompt !== undefined ? { customTonePrompt } : {}),
+    ...(localAiKeywords !== undefined ? { localAiKeywords } : {}),
+    ...(localAiTranslateTo !== undefined ? { localAiTranslateTo } : {}),
   };
 }
 
@@ -963,6 +1032,14 @@ function mergeSettings(
       typeof incoming.customTonePrompt === 'string'
         ? incoming.customTonePrompt
         : base.customTonePrompt,
+    localAiKeywords:
+      typeof incoming.localAiKeywords === 'string'
+        ? incoming.localAiKeywords
+        : base.localAiKeywords,
+    localAiTranslateTo:
+      typeof incoming.localAiTranslateTo === 'string' && incoming.localAiTranslateTo.trim()
+        ? incoming.localAiTranslateTo.trim()
+        : base.localAiTranslateTo,
   };
 }
 
@@ -1018,11 +1095,13 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       customEndpointUrl: next.customEndpointUrl,
     },
     formatting: {
-      llmProvider: next.sttEngine === 'whisper-local' ? 'none' : next.sttEngine,
+      llmProvider: next.sttEngine === 'whisper-local' ? 'local' : next.sttEngine,
       anthropicApiKey: next.anthropicApiKey,
       customLlmEndpointUrl: next.customEndpointUrl,
       defaultStyle: effectiveStyle,
       customPrompt: next.tone === 'custom' ? next.customTonePrompt : '',
+      localAiKeywords: parseTagsString(next.localAiKeywords),
+      localAiTranslateTo: next.localAiTranslateTo.trim() || 'none',
     },
     t3: {
       enabled: next.t3NoteBotEnabled,
@@ -1094,7 +1173,9 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
     a.autoPaste === b.autoPaste &&
     a.restoreClipboard === b.restoreClipboard &&
     a.tone === b.tone &&
-    a.customTonePrompt === b.customTonePrompt
+    a.customTonePrompt === b.customTonePrompt &&
+    a.localAiKeywords === b.localAiKeywords &&
+    a.localAiTranslateTo === b.localAiTranslateTo
   );
 }
 
@@ -1282,6 +1363,9 @@ export function SettingsView({
   const [webhookTest, setWebhookTest] = useState<KeyTestState>({ status: 'idle' });
   const [recordingTarget, setRecordingTarget] = useState<HotkeyRecordingTarget | null>(null);
   const [heldPreview, setHeldPreview] = useState<string>('');
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(
+    () => initialMerged.tone === 'custom' || initialMerged.sttEngine !== 'whisper-local',
+  );
   const [saving, setSaving] = useState(false);
   const [saveBanner, setSaveBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null,
@@ -1331,6 +1415,9 @@ export function SettingsView({
     const merged = mergeSettings(DEFAULT_SETTINGS, controlledSettings);
     setForm(merged);
     setSavedSnapshot(merged);
+    if (merged.tone === 'custom' || merged.sttEngine !== 'whisper-local') {
+      setAdvancedOpen(true);
+    }
   }, [controlledSettings]);
 
   // Hydrate from Electron / WebShim bridge on mount
@@ -1360,6 +1447,9 @@ export function SettingsView({
         const extracted = extractSettingsPayload(rawSettings, rawShortcuts);
         const merged = mergeSettings(localBase, extracted);
         setSavedSnapshot(merged);
+        if (merged.tone === 'custom' || merged.sttEngine !== 'whisper-local') {
+          setAdvancedOpen(true);
+        }
         setForm((prev) => {
           if (dirtyFieldsRef.current.size === 0) return merged;
           const preserved: OpenFlowSettings = { ...merged };
@@ -1690,7 +1780,17 @@ export function SettingsView({
     peakModifiersRef.current.clear();
     setHeldPreview('');
 
-    // Enable native macOS CGEvent test mode so single modifiers, Fn, CapsLock, and MX Mouse side buttons stream live!
+    let active = true;
+    let pendingSingleTap: { token: string; releasedAt: number; timer: number } | null = null;
+
+    const clearPendingSingleTap = () => {
+      if (pendingSingleTap !== null) {
+        window.clearTimeout(pendingSingleTap.timer);
+        pendingSingleTap = null;
+      }
+    };
+
+    // Enable native macOS CGEvent test mode so single modifiers, double-taps, Fn, CapsLock, and MX Mouse side buttons stream live!
     const setNativeTestMode = (enabled: boolean) => {
       if (bridge?.input?.setTestMode) {
         void bridge.input.setTestMode(enabled).catch(() => undefined);
@@ -1701,12 +1801,16 @@ export function SettingsView({
     setNativeTestMode(true);
 
     const stopRecording = () => {
+      active = false;
+      clearPendingSingleTap();
       peakModifiersRef.current.clear();
       setHeldPreview('');
       setRecordingTarget(null);
     };
 
     const commitKeyCombo = (rawCombo: string) => {
+      if (!active) return;
+      clearPendingSingleTap();
       const normalized = normalizeTriggerToken(rawCombo);
       if (!normalized || normalized === 'Escape') {
         stopRecording();
@@ -1720,7 +1824,7 @@ export function SettingsView({
       }
 
       if (recordingTarget === 'mouse') {
-        // Ignore keyboard keys while waiting for a mouse button click
+        // Ignore keyboard keys while waiting for a mouse side button click
         return;
       }
 
@@ -1759,7 +1863,52 @@ export function SettingsView({
       stopRecording();
     };
 
+    /**
+     * When capturing the Hands-Free Key (`toggle`), a quick second tap of the same
+     * key within 450ms commits `Double<Key>` (e.g. `DoubleControl`), while a single
+     * tap commits `<Key>` cleanly once the brief window elapses.
+     */
+    const handleToggleSingleTapRelease = (singleToken: string) => {
+      if (!active) return;
+      const normalized = normalizeTriggerToken(singleToken);
+      if (!normalized || normalized === 'Escape') {
+        stopRecording();
+        return;
+      }
+      if (normalized.startsWith('Double') || normalized.includes('+')) {
+        commitKeyCombo(normalized);
+        return;
+      }
+      clearPendingSingleTap();
+      const display = formatHotkeyDisplay(normalized);
+      setHeldPreview(`${display} — tap again for Double ${display}`);
+      const timer = window.setTimeout(() => {
+        pendingSingleTap = null;
+        if (active) {
+          commitKeyCombo(normalized);
+        }
+      }, 450);
+      pendingSingleTap = { token: normalized, releasedAt: Date.now(), timer };
+    };
+
+    const tryCompleteToggleDoubleTap = (candidateToken: string): boolean => {
+      if (recordingTarget !== 'toggle' || !pendingSingleTap) return false;
+      const normalized = normalizeTriggerToken(candidateToken);
+      if (
+        normalized &&
+        normalized === pendingSingleTap.token &&
+        Date.now() - pendingSingleTap.releasedAt >= 45
+      ) {
+        clearPendingSingleTap();
+        peakModifiersRef.current.clear();
+        commitKeyCombo(`Double${normalized}`);
+        return true;
+      }
+      return false;
+    };
+
     const handleNativeInput = (evt: NativeInputEvent) => {
+      if (!active) return;
       const trigger = normalizeTriggerToken(evt.trigger || '');
       const heldNorm = Array.isArray(evt.held)
         ? evt.held.map(normalizeTriggerToken).filter(Boolean)
@@ -1771,8 +1920,19 @@ export function SettingsView({
       }
 
       if (evt.kind === 'mouse' || isMouseTrigger(trigger)) {
-        if (evt.action === 'down' && trigger) {
-          applyMouseTalkButton(trigger, true);
+        if (evt.action !== 'down') return;
+        let resolvedMouse: string | null = null;
+        if (typeof evt.buttonNumber === 'number') {
+          // Only auto-capture mouse side / middle buttons (buttonNumber >= 2); ignore normal left/right clicks.
+          if (evt.buttonNumber < 2) return;
+          resolvedMouse = isMouseTrigger(trigger)
+            ? trigger
+            : mapNativeMouseButton(evt.buttonNumber);
+        } else if (isMouseTrigger(trigger)) {
+          resolvedMouse = trigger;
+        }
+        if (resolvedMouse) {
+          applyMouseTalkButton(resolvedMouse, true);
           stopRecording();
         }
         return;
@@ -1781,6 +1941,11 @@ export function SettingsView({
       if (recordingTarget === 'mouse') return;
 
       if (evt.action === 'down') {
+        if (trigger.startsWith('Double')) {
+          commitKeyCombo(trigger);
+          return;
+        }
+
         const rawTokens =
           heldNorm.length > 0
             ? heldNorm
@@ -1802,20 +1967,39 @@ export function SettingsView({
             peakModifiersRef.current.size > 0
               ? canonicalizeModifierCombo(peakModifiersRef.current)
               : '';
-          commitKeyCombo(modPrefix ? `${modPrefix}+${nonModifiers[0]}` : nonModifiers[0]);
+          const combo = modPrefix ? `${modPrefix}+${nonModifiers[0]}` : nonModifiers[0];
+          if (!modPrefix && tryCompleteToggleDoubleTap(combo)) {
+            return;
+          }
+          commitKeyCombo(combo);
         } else {
-          setHeldPreview(formatHotkeyDisplay(canonicalizeModifierCombo(peakModifiersRef.current)));
+          const combo = canonicalizeModifierCombo(peakModifiersRef.current);
+          if (peakModifiersRef.current.size === 1 && tryCompleteToggleDoubleTap(combo)) {
+            return;
+          }
+          if (pendingSingleTap && combo !== pendingSingleTap.token) {
+            clearPendingSingleTap();
+          }
+          setHeldPreview(formatHotkeyDisplay(combo));
         }
         return;
       }
 
       // action === 'up': commit single modifier or modifier chord on release
       if (peakModifiersRef.current.size > 0) {
-        commitKeyCombo(canonicalizeModifierCombo(peakModifiersRef.current));
+        const isSingle = peakModifiersRef.current.size === 1;
+        const combo = canonicalizeModifierCombo(peakModifiersRef.current);
+        peakModifiersRef.current.clear();
+        if (recordingTarget === 'toggle' && isSingle) {
+          handleToggleSingleTapRelease(combo);
+        } else {
+          commitKeyCombo(combo);
+        }
       }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!active) return;
       event.preventDefault();
       event.stopPropagation();
 
@@ -1825,6 +2009,8 @@ export function SettingsView({
       }
 
       if (recordingTarget === 'mouse') return;
+
+      if (event.repeat) return;
 
       if (event.metaKey || event.key === 'Meta') {
         peakModifiersRef.current.add(
@@ -1853,7 +2039,14 @@ export function SettingsView({
         event.code === 'Fn';
 
       if (isBareModifier) {
-        setHeldPreview(formatHotkeyDisplay(canonicalizeModifierCombo(peakModifiersRef.current)));
+        const combo = canonicalizeModifierCombo(peakModifiersRef.current);
+        if (peakModifiersRef.current.size === 1 && tryCompleteToggleDoubleTap(combo)) {
+          return;
+        }
+        if (pendingSingleTap && combo !== pendingSingleTap.token) {
+          clearPendingSingleTap();
+        }
+        setHeldPreview(formatHotkeyDisplay(combo));
         return;
       }
 
@@ -1887,12 +2080,19 @@ export function SettingsView({
         keyName === 'PageDown' ||
         /^F([1-9]|1[0-9]|2[0-4])$/.test(keyName);
       if (isSafeSingleKey) {
-        commitKeyCombo(keyName);
+        if (recordingTarget === 'toggle') {
+          if (tryCompleteToggleDoubleTap(keyName)) {
+            return;
+          }
+          handleToggleSingleTapRelease(keyName);
+        } else {
+          commitKeyCombo(keyName);
+        }
       }
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (recordingTarget === 'mouse') return;
+      if (!active || recordingTarget === 'mouse') return;
       event.preventDefault();
       event.stopPropagation();
 
@@ -1902,11 +2102,19 @@ export function SettingsView({
       }
 
       if (peakModifiersRef.current.size > 0) {
-        commitKeyCombo(canonicalizeModifierCombo(peakModifiersRef.current));
+        const isSingle = peakModifiersRef.current.size === 1;
+        const combo = canonicalizeModifierCombo(peakModifiersRef.current);
+        peakModifiersRef.current.clear();
+        if (recordingTarget === 'toggle' && isSingle) {
+          handleToggleSingleTapRelease(combo);
+        } else {
+          commitKeyCombo(combo);
+        }
       }
     };
 
     const handleMouseDown = (event: MouseEvent) => {
+      if (!active) return;
       const mapped = mapDomMouseButton(event.button);
       if (!mapped) return;
       event.preventDefault();
@@ -1916,7 +2124,7 @@ export function SettingsView({
     };
 
     const handleAuxClick = (event: MouseEvent) => {
-      if (event.button === 1 || event.button === 3 || event.button === 4) {
+      if (event.button === 1 || event.button >= 3) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -1939,6 +2147,8 @@ export function SettingsView({
     window.addEventListener('auxclick', handleAuxClick, true);
 
     return () => {
+      active = false;
+      clearPendingSingleTap();
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('mousedown', handleMouseDown, true);
@@ -1968,6 +2178,8 @@ export function SettingsView({
       mouseButton: current.mouseButton.trim(),
       mouseSendButton: current.mouseSendButton.trim(),
       customTonePrompt: current.customTonePrompt.trim(),
+      localAiKeywords: parseTagsString(current.localAiKeywords).join(', '),
+      localAiTranslateTo: current.localAiTranslateTo.trim() || 'none',
     };
 
     const customUrlCheck = validateHttpUrl(normalized.customEndpointUrl);
@@ -2347,7 +2559,7 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* Card 2: Your Shortcuts — ALWAYS Press Any Key or Mouse Button You Want */}
+        {/* Card 2: Your Shortcuts — Auto-Capture Any Key, Double-Press, or Mouse Side Button */}
         <section className="of-card" aria-labelledby={`${baseId}-shortcuts-heading`}>
           <div className="of-card-head">
             <div className="of-card-icon">
@@ -2358,22 +2570,25 @@ export function SettingsView({
                 Your Shortcuts
               </h2>
               <p className="of-card-subtitle">
-                Click a box and press any key or mouse button you want.
+                Click any box and press any key, double-tap, or mouse side button you want.
               </p>
             </div>
           </div>
 
-          {/* Keyboard Shortcut Press-Any-Key Box */}
+          {/* Quick Hold Key Capture Box */}
           <div
             className={`of-bind-box${recordingTarget === 'primary' ? ' is-recording' : ''}`}
           >
-            <div className="of-bind-info">
-              <span className="of-bind-label">Keyboard Talk Key</span>
-              <kbd className="of-kbd">
-                {recordingTarget === 'primary' && heldPreview
-                  ? heldPreview
-                  : formatHotkeyDisplay(form.hotkey)}
-              </kbd>
+            <div className="of-bind-meta">
+              <div className="of-bind-info">
+                <span className="of-bind-label">Quick Hold Key</span>
+                <kbd className="of-kbd">
+                  {recordingTarget === 'primary' && heldPreview
+                    ? heldPreview
+                    : formatHotkeyDisplay(form.hotkey)}
+                </kbd>
+              </div>
+              <span className="of-bind-sub">Hold to talk, release to paste.</span>
             </div>
             <button
               type="button"
@@ -2388,18 +2603,71 @@ export function SettingsView({
               }
             >
               {recordingTarget === 'primary'
-                ? 'Press any key… (Esc to cancel)'
-                : 'Press any key you want'}
+                ? 'Press any key… (Esc)'
+                : 'Press any key'}
             </button>
           </div>
 
-          {/* MX Mouse Button Press-Any-Button Box */}
+          {/* Hands-Free Key Capture Box (Double Control or Press Any Key) */}
+          <div
+            className={`of-bind-box${recordingTarget === 'toggle' ? ' is-recording' : ''}`}
+          >
+            <div className="of-bind-meta">
+              <div className="of-bind-info">
+                <span className="of-bind-label">Hands-Free Key</span>
+                <kbd className="of-kbd">
+                  {recordingTarget === 'toggle' && heldPreview
+                    ? heldPreview
+                    : form.toggleHotkey
+                      ? formatHotkeyDisplay(form.toggleHotkey)
+                      : 'Not set'}
+                </kbd>
+              </div>
+              <span className="of-bind-sub">
+                Double-tap (e.g. Double Control) or press any key to toggle hands-free.
+              </span>
+            </div>
+            <div className="of-bind-actions">
+              <button
+                type="button"
+                aria-label={
+                  recordingTarget === 'toggle'
+                    ? 'Listening — press or double-tap any key (Escape to cancel)'
+                    : 'Record hands-free shortcut'
+                }
+                className={`of-btn-secondary${recordingTarget === 'toggle' ? ' is-recording' : ''}`}
+                onClick={() =>
+                  setRecordingTarget((prev) => (prev === 'toggle' ? null : 'toggle'))
+                }
+              >
+                {recordingTarget === 'toggle'
+                  ? 'Press or double-tap… (Esc)'
+                  : 'Press or double-tap key'}
+              </button>
+              {form.toggleHotkey ? (
+                <button
+                  type="button"
+                  className="of-btn-ghost"
+                  onClick={() =>
+                    updateForm({ toggleHotkey: '' }, { hotkeys: { toggleDictation: '' } })
+                  }
+                >
+                  Clear
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {/* MX Mouse Side Button Capture Box (buttonNumber >= 2) */}
           <div className={`of-bind-box${recordingTarget === 'mouse' ? ' is-recording' : ''}`}>
-            <div className="of-bind-info">
-              <span className="of-bind-label">Mouse Talk Button</span>
-              <kbd className="of-kbd">
-                {form.mouseButton ? formatHotkeyDisplay(form.mouseButton) : 'Not set'}
-              </kbd>
+            <div className="of-bind-meta">
+              <div className="of-bind-info">
+                <span className="of-bind-label">MX Mouse Side Button</span>
+                <kbd className="of-kbd">
+                  {form.mouseButton ? formatHotkeyDisplay(form.mouseButton) : 'Not set'}
+                </kbd>
+              </div>
+              <span className="of-bind-sub">Click any side or middle button on your mouse.</span>
             </div>
             <div className="of-bind-actions">
               <button
@@ -2564,7 +2832,7 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* Card 4: Voice Engine & Language */}
+        {/* Card 4: Local Mac AI (100% Local-First Default) */}
         <section className="of-card" aria-labelledby={`${baseId}-voice-heading`}>
           <div className="of-card-head">
             <div className="of-card-icon">
@@ -2572,18 +2840,49 @@ export function SettingsView({
             </div>
             <div className="of-card-head-copy">
               <h2 id={`${baseId}-voice-heading`} className="of-card-title">
-                Voice &amp; Speech Engine
+                Local Mac AI
               </h2>
               <p className="of-card-subtitle">
-                Choose your language and how your voice turns into text.
+                Private on-device voice transcription, smart cleanup, and translation.
               </p>
             </div>
           </div>
 
+          {form.sttEngine === 'whisper-local' ? (
+            <div className="of-local-pill">
+              <span className="of-meter-dot is-live" aria-hidden="true" />
+              <span>100% Local · Whisper + Qwen2.5-0.5B · Fast &amp; Private · No API Key</span>
+            </div>
+          ) : (
+            <div className="of-local-pill of-local-pill--cloud">
+              <div className="of-local-pill-copy">
+                <span className="of-meter-dot is-live" aria-hidden="true" />
+                <span>
+                  Cloud override active ({form.sttEngine === 'openai' ? 'OpenAI' : 'Groq'}) — manage keys in Advanced.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="of-btn-ghost"
+                onClick={() =>
+                  updateForm(
+                    { sttEngine: 'whisper-local' },
+                    {
+                      transcription: { sttProvider: 'whisper-local' },
+                      formatting: { llmProvider: 'local' },
+                    },
+                  )
+                }
+              >
+                Use 100% Local
+              </button>
+            </div>
+          )}
+
           <div className="of-row-between of-row-between--top">
             <div>
               <label htmlFor={`${baseId}-language`} className="of-toggle-label">
-                Language
+                Spoken Language
               </label>
               <p className="of-toggle-desc">Auto detects whatever language you speak.</p>
             </div>
@@ -2607,163 +2906,232 @@ export function SettingsView({
             </select>
           </div>
 
-          <div className="of-row-between">
-            <div>
-              <span className="of-toggle-label">Voice Engine</span>
-              <p className="of-toggle-desc">Local Whisper is free &amp; stays on your Mac.</p>
+          {/* Short Keywords & Local Translation Row */}
+          <div className="of-local-grid">
+            <div className="of-local-field">
+              <label htmlFor={`${baseId}-local-keywords`} className="of-toggle-label">
+                Short Keywords
+              </label>
+              <p className="of-toggle-desc">
+                Names or short words your Local AI always spells right (comma-separated).
+              </p>
+              <input
+                id={`${baseId}-local-keywords`}
+                type="text"
+                aria-label="Short Keywords"
+                value={form.localAiKeywords}
+                placeholder="Open Flow, Anid, Orca, T3, Wispr"
+                className="of-input of-input--sans"
+                onChange={(event) => updateForm({ localAiKeywords: event.target.value })}
+                onBlur={(event) => {
+                  const normalized = parseTagsString(event.target.value);
+                  const joined = normalized.join(', ');
+                  if (joined !== savedSnapshot.localAiKeywords) {
+                    updateForm(
+                      { localAiKeywords: joined },
+                      { formatting: { localAiKeywords: normalized } },
+                    );
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    const normalized = parseTagsString(event.currentTarget.value);
+                    const joined = normalized.join(', ');
+                    updateForm(
+                      { localAiKeywords: joined },
+                      { formatting: { localAiKeywords: normalized } },
+                    );
+                  }
+                }}
+              />
+              {parseTagsString(form.localAiKeywords).length > 0 ? (
+                <div className="of-kw-chips" aria-label="Saved short keywords">
+                  {parseTagsString(form.localAiKeywords).map((kw) => (
+                    <span key={kw} className="of-kw-chip">
+                      {kw}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
             </div>
-            <div className="of-segmented" role="radiogroup" aria-label="Speech engine">
-              {(
-                [
-                  { id: 'whisper-local', label: 'Local Whisper' },
-                  { id: 'groq', label: 'Groq' },
-                  { id: 'openai', label: 'OpenAI' },
-                ] as const
-              ).map((eng) => {
-                const selected = form.sttEngine === eng.id;
-                return (
-                  <button
-                    key={eng.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-seg-btn${selected ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      const nextProvider: ApiProvider =
-                        eng.id === 'openai' || eng.id === 'groq' ? eng.id : form.provider;
-                      updateForm(
-                        { sttEngine: eng.id, provider: nextProvider },
-                        { transcription: { sttProvider: eng.id } },
-                      );
-                    }}
-                  >
-                    {eng.label}
-                  </button>
-                );
-              })}
+
+            <div className="of-local-field">
+              <label htmlFor={`${baseId}-local-translate`} className="of-toggle-label">
+                Local Translation
+              </label>
+              <p className="of-toggle-desc">
+                Translate dictated speech on your Mac automatically.
+              </p>
+              <select
+                id={`${baseId}-local-translate`}
+                aria-label="Local Translation"
+                className="of-select"
+                value={form.localAiTranslateTo}
+                onChange={(event) =>
+                  updateForm(
+                    { localAiTranslateTo: event.target.value },
+                    { formatting: { localAiTranslateTo: event.target.value } },
+                  )
+                }
+              >
+                {LOCAL_TRANSLATE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
-
-          {form.sttEngine === 'whisper-local' ? (
-            <div className="of-local-pill">
-              <span className="of-meter-dot is-live" aria-hidden="true" />
-              <span>Built-in Local Whisper — Free &amp; Private. No API key needed.</span>
-            </div>
-          ) : null}
-
-          {/* Clean masked cloud API key field — show ONLY the selected engine's key */}
-          {form.sttEngine !== 'whisper-local' ? (
-            <div className="of-keys-stack">
-              {CLOUD_PROVIDERS.map((meta) => {
-                const value = meta.id === 'openai' ? form.openaiApiKey : form.groqApiKey;
-                const savedVal =
-                  meta.id === 'openai' ? savedSnapshot.openaiApiKey : savedSnapshot.groqApiKey;
-                const isRevealed = revealedKeys[meta.id];
-                const testState = keyTests[meta.id];
-                const inputId = `${baseId}-key-${meta.id}`;
-                const isSelectedCloud = form.sttEngine === meta.id;
-
-                if (!isSelectedCloud && form.sttEngine === 'groq') {
-                  return null;
-                }
-
-                const isVisuallyHidden = !isSelectedCloud;
-
-                return (
-                  <div
-                    key={meta.id}
-                    data-hidden={isVisuallyHidden ? 'true' : undefined}
-                    className={`of-key-row${isSelectedCloud ? ' is-active' : ''}${
-                      isVisuallyHidden ? ' of-sr-hidden' : ''
-                    }`}
-                  >
-                    <label htmlFor={inputId} className="of-field-label">
-                      {meta.name} API Key
-                    </label>
-                    <div className="of-input-group">
-                      <input
-                        id={inputId}
-                        type={isRevealed ? 'text' : 'password'}
-                        tabIndex={isVisuallyHidden ? -1 : undefined}
-                        value={value}
-                        placeholder={meta.placeholder}
-                        autoComplete="off"
-                        spellCheck={false}
-                        className="of-input"
-                        onChange={(event) => {
-                          const nextVal = event.target.value;
-                          setKeyTests((prev) => ({ ...prev, [meta.id]: { status: 'idle' } }));
-                          updateForm(
-                            meta.id === 'openai'
-                              ? { openaiApiKey: nextVal }
-                              : { groqApiKey: nextVal },
-                          );
-                        }}
-                        onBlur={(event) => {
-                          const trimmed = event.target.value.trim();
-                          if (trimmed !== savedVal.trim()) {
-                            void persistApiKeyImmediately(meta.id, trimmed);
-                          }
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') {
-                            event.preventDefault();
-                            const trimmed = event.currentTarget.value.trim();
-                            void persistApiKeyImmediately(meta.id, trimmed);
-                            if (trimmed) {
-                              void handleTestKey(meta);
-                            }
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="of-icon-btn"
-                        tabIndex={isVisuallyHidden ? -1 : undefined}
-                        aria-label={
-                          isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`
-                        }
-                        aria-pressed={isRevealed}
-                        onClick={() =>
-                          setRevealedKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
-                        }
-                      >
-                        <IconEye open={isRevealed} />
-                      </button>
-                      <button
-                        type="button"
-                        className="of-btn-secondary"
-                        tabIndex={isVisuallyHidden ? -1 : undefined}
-                        disabled={testState.status === 'testing' || !value.trim()}
-                        onClick={() => void handleTestKey(meta)}
-                      >
-                        {testState.status === 'testing' ? 'Testing…' : 'Verify'}
-                      </button>
-                    </div>
-                    {testState.message ? (
-                      <p
-                        className={`of-hint ${
-                          testState.status === 'ok'
-                            ? 'of-hint-ok'
-                            : testState.status === 'error'
-                              ? 'of-hint-error'
-                              : ''
-                        }`}
-                      >
-                        {testState.message}
-                      </p>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
         </section>
 
-        {/* Collapsed Advanced Section (Hidden by default — zero clutter!) */}
-        <details className="of-advanced-details" open={form.tone === 'custom' ? true : undefined}>
+        {/* Collapsed Advanced Section (Hidden by default — cloud API keys & power options live quietly here!) */}
+        <details
+          className="of-advanced-details"
+          open={advancedOpen}
+          onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+        >
           <summary className="of-advanced-summary">Advanced</summary>
           <div className="of-advanced-body">
+            {/* Optional Cloud Speech Engine & API Keys (tucked cleanly inside Advanced) */}
+            <div className="of-adv-block">
+              <div className="of-row-between of-row-between--top">
+                <div>
+                  <span className="of-field-label">Optional Cloud Engine</span>
+                  <p className="of-toggle-desc">
+                    Default is 100% Local Mac AI. Switch to Groq or OpenAI only if you want cloud API keys.
+                  </p>
+                </div>
+                <div className="of-segmented" role="radiogroup" aria-label="Speech engine">
+                  {(
+                    [
+                      { id: 'whisper-local', label: 'Local Mac AI' },
+                      { id: 'groq', label: 'Groq' },
+                      { id: 'openai', label: 'OpenAI' },
+                    ] as const
+                  ).map((eng) => {
+                    const selected = form.sttEngine === eng.id;
+                    return (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`of-seg-btn${selected ? ' is-selected' : ''}`}
+                        onClick={() => {
+                          const nextProvider: ApiProvider =
+                            eng.id === 'openai' || eng.id === 'groq' ? eng.id : form.provider;
+                          updateForm(
+                            { sttEngine: eng.id, provider: nextProvider },
+                            {
+                              transcription: { sttProvider: eng.id },
+                              formatting: {
+                                llmProvider: eng.id === 'whisper-local' ? 'local' : eng.id,
+                              },
+                            },
+                          );
+                        }}
+                      >
+                        {eng.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="of-keys-stack">
+                {CLOUD_PROVIDERS.map((meta) => {
+                  const value = meta.id === 'openai' ? form.openaiApiKey : form.groqApiKey;
+                  const savedVal =
+                    meta.id === 'openai' ? savedSnapshot.openaiApiKey : savedSnapshot.groqApiKey;
+                  const isRevealed = revealedKeys[meta.id];
+                  const testState = keyTests[meta.id];
+                  const inputId = `${baseId}-key-${meta.id}`;
+                  const isSelectedCloud = form.sttEngine === meta.id;
+
+                  return (
+                    <div
+                      key={meta.id}
+                      className={`of-key-row${isSelectedCloud ? ' is-active' : ''}`}
+                    >
+                      <label htmlFor={inputId} className="of-field-label">
+                        {meta.name} API Key
+                      </label>
+                      <div className="of-input-group">
+                        <input
+                          id={inputId}
+                          type={isRevealed ? 'text' : 'password'}
+                          value={value}
+                          placeholder={meta.placeholder}
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="of-input"
+                          onChange={(event) => {
+                            const nextVal = event.target.value;
+                            setKeyTests((prev) => ({ ...prev, [meta.id]: { status: 'idle' } }));
+                            updateForm(
+                              meta.id === 'openai'
+                                ? { openaiApiKey: nextVal }
+                                : { groqApiKey: nextVal },
+                            );
+                          }}
+                          onBlur={(event) => {
+                            const trimmed = event.target.value.trim();
+                            if (trimmed !== savedVal.trim()) {
+                              void persistApiKeyImmediately(meta.id, trimmed);
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              const trimmed = event.currentTarget.value.trim();
+                              void persistApiKeyImmediately(meta.id, trimmed);
+                              if (trimmed) {
+                                void handleTestKey(meta);
+                              }
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="of-icon-btn"
+                          aria-label={
+                            isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`
+                          }
+                          aria-pressed={isRevealed}
+                          onClick={() =>
+                            setRevealedKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
+                          }
+                        >
+                          <IconEye open={isRevealed} />
+                        </button>
+                        <button
+                          type="button"
+                          className="of-btn-secondary"
+                          disabled={testState.status === 'testing' || !value.trim()}
+                          onClick={() => void handleTestKey(meta)}
+                        >
+                          {testState.status === 'testing' ? 'Testing…' : 'Verify'}
+                        </button>
+                      </div>
+                      {testState.message ? (
+                        <p
+                          className={`of-hint ${
+                            testState.status === 'ok'
+                              ? 'of-hint-ok'
+                              : testState.status === 'error'
+                                ? 'of-hint-error'
+                                : ''
+                          }`}
+                        >
+                          {testState.message}
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
             <ToggleSwitch
               id={`${baseId}-autopaste`}
               checked={form.autoPaste}
@@ -3208,6 +3576,13 @@ const SETTINGS_STYLES = `
   box-shadow: 0 0 0 3px var(--of-mint-soft);
 }
 
+.of-bind-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .of-bind-info {
   display: flex;
   align-items: center;
@@ -3217,7 +3592,12 @@ const SETTINGS_STYLES = `
 
 .of-bind-label {
   font-size: 13.5px;
-  font-weight: 520;
+  font-weight: 540;
+  color: var(--of-text);
+}
+
+.of-bind-sub {
+  font-size: 12px;
   color: var(--of-muted);
 }
 
@@ -3334,7 +3714,7 @@ const SETTINGS_STYLES = `
   font-weight: 600;
 }
 
-/* Voice Engine Status & Keys */
+/* Voice Engine Status, Local Keywords & Keys */
 .of-local-pill {
   display: flex;
   align-items: center;
@@ -3345,7 +3725,64 @@ const SETTINGS_STYLES = `
   border: 1px solid rgba(44, 232, 144, 0.28);
   color: var(--of-go);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 520;
+}
+
+.of-local-pill--cloud {
+  justify-content: space-between;
+  background: var(--of-mint-soft);
+  border-color: rgba(194, 234, 224, 0.28);
+  color: var(--of-mint);
+}
+
+.of-local-pill-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.of-local-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-local-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.of-local-field .of-toggle-desc {
+  margin: 0;
+}
+
+.of-input--sans {
+  font-family: inherit;
+  height: 42px;
+}
+
+.of-kw-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.of-kw-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  background: var(--of-mint-soft);
+  border: 1px solid rgba(194, 234, 224, 0.28);
+  color: var(--of-mint);
+  font-size: 11.5px;
+  font-weight: 520;
 }
 
 .of-keys-stack {
@@ -3684,7 +4121,8 @@ const SETTINGS_STYLES = `
 }
 
 @media (max-width: 640px) {
-  .of-two-col {
+  .of-two-col,
+  .of-local-grid {
     grid-template-columns: 1fr;
   }
 

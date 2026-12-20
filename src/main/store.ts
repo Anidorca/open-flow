@@ -32,7 +32,7 @@ export type StoreDomain =
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type ActivationMode = 'push-to-talk' | 'hands-free' | 'both';
 export type TranscriptionProvider = 'local-whisper' | 'openai' | 'groq' | 'deepgram' | 'custom';
-export type PostProcessingProvider = 'none' | 'openai' | 'anthropic' | 'groq' | 'ollama' | 'custom';
+export type PostProcessingProvider = 'none' | 'local' | 'openai' | 'anthropic' | 'groq' | 'ollama' | 'custom';
 export type TonePreset = 'natural' | 'casual' | 'formal' | 'concise' | 'technical' | 'email' | 'code';
 export type DictationMode = 'push-to-talk' | 'hands-free' | 'file';
 
@@ -70,6 +70,8 @@ export interface AppSettings {
   autoCapitalization: boolean;
   customEndpointUrl: string;
   customPrompt: string;
+  localAiKeywords?: string[];
+  localAiTranslateTo?: string;
   apiKeys: Record<string, string>;
 
   saveHistory: boolean;
@@ -91,8 +93,8 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   soundEffectsEnabled: true,
   theme: 'system',
 
-  pushToTalkHotkey: 'Alt+Space',
-  handsFreeHotkey: 'CommandOrControl+Shift+Space',
+  pushToTalkHotkey: 'Control',
+  handsFreeHotkey: 'DoubleControl',
   mouseButton: '',
   mouseSendButton: '',
   keyboardPreset: 'mx-keys',
@@ -107,14 +109,16 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   transcriptionModel: 'base.en',
 
   postProcessingEnabled: true,
-  postProcessingProvider: 'none',
-  postProcessingModel: '',
+  postProcessingProvider: 'local',
+  postProcessingModel: 'qwen2.5-0.5b-instruct',
   tone: 'natural',
   removeFillerWords: true,
   autoPunctuation: true,
   autoCapitalization: true,
   customEndpointUrl: '',
   customPrompt: '',
+  localAiKeywords: [],
+  localAiTranslateTo: 'none',
   apiKeys: {},
 
   saveHistory: true,
@@ -963,6 +967,7 @@ const VALID_TRANSCRIPTION_PROVIDERS = new Set<TranscriptionProvider>([
 ]);
 const VALID_POST_PROCESSING_PROVIDERS = new Set<PostProcessingProvider>([
   'none',
+  'local',
   'openai',
   'anthropic',
   'groq',
@@ -1214,6 +1219,24 @@ function sanitizeSettings(raw: unknown): AppSettings {
     autoCapitalization: normalizeBoolean(input.autoCapitalization, DEFAULT_SETTINGS.autoCapitalization),
     customEndpointUrl: normalizeString(input.customEndpointUrl, DEFAULT_SETTINGS.customEndpointUrl).trim(),
     customPrompt: normalizeString(input.customPrompt, DEFAULT_SETTINGS.customPrompt),
+    localAiKeywords: Array.isArray(input.localAiKeywords)
+      ? sanitizeUniqueStrings(input.localAiKeywords, true)
+      : isRecord(input.extensions) &&
+          isRecord(input.extensions.formatting) &&
+          Array.isArray(input.extensions.formatting.localAiKeywords)
+        ? sanitizeUniqueStrings(input.extensions.formatting.localAiKeywords, true)
+        : [],
+    localAiTranslateTo:
+      normalizeString(
+        input.localAiTranslateTo !== undefined
+          ? input.localAiTranslateTo
+          : isRecord(input.extensions) && isRecord(input.extensions.formatting)
+            ? input.extensions.formatting.localAiTranslateTo
+            : undefined,
+        DEFAULT_SETTINGS.localAiTranslateTo ?? 'none',
+      )
+        .trim()
+        .toLowerCase() || 'none',
     apiKeys,
 
     saveHistory: normalizeBoolean(input.saveHistory, DEFAULT_SETTINGS.saveHistory),

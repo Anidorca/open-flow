@@ -43,7 +43,7 @@ export const DEFAULT_OVERLAY_SIZE: Readonly<Size> = Object.freeze({
 
 export const BOTTOM_OVERLAY_SIZE: Readonly<Size> = Object.freeze({
   width: 440,
-  height: 260,
+  height: 360,
 });
 
 export const DEFAULT_HUB_SIZE: Readonly<Size> = Object.freeze({
@@ -1417,10 +1417,24 @@ export class WindowManager {
 
     const { bounds, notchTopInset } = this.computeOverlayPlacement();
     this.lastNotchTopInset = notchTopInset;
+    const currentBounds = typeof win.getBounds === 'function' ? win.getBounds() : null;
+    const sizeChanged =
+      !currentBounds ||
+      currentBounds.width !== bounds.width ||
+      currentBounds.height !== bounds.height;
+    const toggleResizable =
+      isMacOS() && sizeChanged && typeof win.setResizable === 'function';
+
     this.programmaticOverlayMove = true;
     try {
+      if (toggleResizable) {
+        win.setResizable(true);
+      }
       win.setBounds(bounds, false);
     } finally {
+      if (toggleResizable && !win.isDestroyed()) {
+        win.setResizable(false);
+      }
       this.programmaticOverlayMove = false;
     }
     if (this.overlayDomReady || this.overlayReady) {

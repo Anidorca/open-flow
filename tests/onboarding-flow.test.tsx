@@ -10,24 +10,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoot } from '../src/renderer/hub/main';
 import {
   AkaiOnboardingFlow,
+  ONBOARDING_STEPS,
   ONBOARDING_STORAGE_KEY,
   clearOnboardingState,
   loadOnboardingState,
+  normalizeOnboardingStep,
   resolveRouteOnboardingIntent,
 } from '../src/renderer/hub/onboarding/AkaiOnboardingFlow';
+import { OverlayApp } from '../src/renderer/overlay/OverlayApp';
 import { SettingsView } from '../src/renderer/hub/views/SettingsView';
 import { HomeView } from '../src/renderer/hub/views/HomeView';
 import { TransformView } from '../src/renderer/hub/views/TransformView';
 import { CallsView } from '../src/renderer/hub/views/CallsView';
 import { createWebOpenFlowApi, installWebShim } from '../src/renderer/shared/webShim';
-import { buildMilestoneSummary } from '../src/shared/milestones';
-import { IPC_CHANNELS, type NativeInputEvent } from '../src/shared/types';
+import {
+  buildMilestoneSummary,
+  detectNewlyUnlockedMilestone,
+} from '../src/shared/milestones';
+import { IPC_CHANNELS, type LastDictationOutcome, type NativeInputEvent } from '../src/shared/types';
 
 const require = createRequire(import.meta.url);
 const { createApp } = require('../server/index.js');
 
 const REMOTE_RELEASE_DMG_URL =
-  'https://github.com/Anidorca/open-flow/releases/download/v0.4.0/Open-Flow-0.4.0-arm64.dmg';
+  'https://github.com/Anidorca/open-flow/releases/download/v0.5.0/Open-Flow-0.5.0-arm64.dmg';
 
 function ensureMatchMedia(): void {
   if (!window.matchMedia) {
@@ -47,7 +53,7 @@ function ensureMatchMedia(): void {
   }
 }
 
-describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow', () => {
+describe('v0.5.0 Calm 10-Step Onboarding, MX Keys/Mouse, Local AI & Live Transcription Flow', () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -61,13 +67,13 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
           return new Response(
             JSON.stringify({
               available: true,
-              filename: 'Open Flow-0.4.0-arm64.dmg',
-              downloadFilename: 'Open-Flow-0.4.0-arm64.dmg',
-              version: '0.4.0',
+              filename: 'Open Flow-0.5.0-arm64.dmg',
+              downloadFilename: 'Open-Flow-0.5.0-arm64.dmg',
+              version: '0.5.0',
               arch: 'arm64',
               platform: 'darwin',
-              sizeBytes: 122183581,
-              sizeFormatted: '116.5 MB',
+              sizeBytes: 122241024,
+              sizeFormatted: '116.6 MB',
               signed: 'ad-hoc',
               sha256: 'a1b2c3d4e5f600112233445566778899',
               downloadUrl: '/download/mac',
@@ -92,7 +98,25 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     vi.restoreAllMocks();
   });
 
-  it('resolves 4-step web routes cleanly while ignoring Electron file://.../hub/index.html paths', () => {
+  it('defines the 10 ordered calm onboarding steps and resolves all v0.5.0 & legacy routes while ignoring Electron file://.../hub/index.html paths', () => {
+    expect(ONBOARDING_STEPS.map((s) => s.id)).toEqual([
+      'permissions',
+      'keyboard-hold',
+      'keyboard-tap',
+      'mouse-setup',
+      'bar-position',
+      'test-keyboard',
+      'test-mouse',
+      'local-ai',
+      'style',
+      'ready',
+    ]);
+
+    expect(normalizeOnboardingStep('shortcut')).toBe('keyboard-hold');
+    expect(normalizeOnboardingStep('test')).toBe('test-keyboard');
+    expect(normalizeOnboardingStep('install')).toBe('ready');
+    expect(normalizeOnboardingStep('account')).toBe('permissions');
+
     expect(
       resolveRouteOnboardingIntent(
         '/Applications/Open Flow.app/Contents/Resources/dist/renderer/hub/index.html',
@@ -115,14 +139,59 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(resolveRouteOnboardingIntent('/shortcut', '')).toEqual({
       forceShow: true,
       forceHub: false,
-      step: 'shortcut',
+      step: 'keyboard-hold',
+    });
+    expect(resolveRouteOnboardingIntent('/keyboard-hold', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'keyboard-hold',
+    });
+    expect(resolveRouteOnboardingIntent('/keyboard-tap', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'keyboard-tap',
+    });
+    expect(resolveRouteOnboardingIntent('/mouse-setup', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'mouse-setup',
+    });
+    expect(resolveRouteOnboardingIntent('/bar-position', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'bar-position',
     });
     expect(resolveRouteOnboardingIntent('/test', '')).toEqual({
       forceShow: true,
       forceHub: false,
-      step: 'test',
+      step: 'test-keyboard',
+    });
+    expect(resolveRouteOnboardingIntent('/test-keyboard', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'test-keyboard',
+    });
+    expect(resolveRouteOnboardingIntent('/test-mouse', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'test-mouse',
+    });
+    expect(resolveRouteOnboardingIntent('/local-ai', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'local-ai',
+    });
+    expect(resolveRouteOnboardingIntent('/style', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'style',
     });
     expect(resolveRouteOnboardingIntent('/install', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'ready',
+    });
+    expect(resolveRouteOnboardingIntent('/ready', '')).toEqual({
       forceShow: true,
       forceHub: false,
       step: 'ready',
@@ -138,11 +207,53 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     });
   });
 
-  it('runs the full 4-step Wispr onboarding with zero corporate fields, MX Keys + MX Mouse detection, Live Notch checking, remoteUrl download, and Hub Home transition', async () => {
+  it('runs the full 10-step calm onboarding walkthrough (permissions -> keyboard-hold -> keyboard-tap -> mouse-setup -> bar-position -> test-keyboard -> test-mouse -> local-ai -> style -> ready) and transitions to Hub Home', async () => {
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => [
+          {
+            deviceId: 'default',
+            kind: 'audioinput',
+            label: 'MacBook Pro Microphone',
+            groupId: 'g-default',
+          },
+          {
+            deviceId: 'mic-shure-mv7',
+            kind: 'audioinput',
+            label: 'Shure MV7 USB',
+            groupId: 'g-shure',
+          },
+          {
+            deviceId: 'mic-airpods',
+            kind: 'audioinput',
+            label: 'AirPods Pro',
+            groupId: 'g-airpods',
+          },
+          {
+            deviceId: 'spk-out',
+            kind: 'audiooutput',
+            label: 'MacBook Speakers',
+            groupId: 'g-out',
+          },
+        ]),
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: vi.fn() }],
+        })),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const localAiTestSpy = vi.spyOn(window.openflow.localAi, 'test');
+
     const { unmount } = render(<AppRoot webMode={true} />);
 
-    // First visit launches at Step 1: Permissions
+    // =========================================================================
+    // STEP 1: Permissions + Mic Picker (audio.inputDeviceId + audio.inputDeviceLabel)
+    // =========================================================================
     expect(screen.getByTestId('akai-onboarding-flow')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 1 of 10');
     expect(screen.getByRole('heading', { level: 1, name: /allow mic & typing/i })).toBeInTheDocument();
 
     // ZERO corporate fields anywhere in onboarding
@@ -152,12 +263,10 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(screen.queryByLabelText(/department/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/work email/i)).not.toBeInTheDocument();
 
-    // Wait for initial async hydration (settings + permissions + installer metadata)
     await act(async () => {
       await Promise.resolve();
     });
 
-    // Allow microphone in web mode and continue to Step 2
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /^allow$/i }));
     });
@@ -166,44 +275,137 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     });
     expect(screen.getByText(/needed after mac install/i)).toBeInTheDocument();
 
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'Shure MV7 USB' })).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'AirPods Pro' })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('option', { name: 'MacBook Speakers' })).not.toBeInTheDocument();
+
+    const micSelect = screen.getByLabelText(/choose microphone/i) as HTMLSelectElement;
+    fireEvent.change(micSelect, { target: { value: 'mic-shure-mv7' } });
+    expect(micSelect.value).toBe('mic-shure-mv7');
+    expect(screen.getByText(/saved ✓/i)).toBeInTheDocument();
+
+    const afterMicSettings = await window.openflow.settings.get();
+    expect(afterMicSettings.audio.inputDeviceId).toBe('mic-shure-mv7');
+    expect(afterMicSettings.audio.inputDeviceLabel).toBe('Shure MV7 USB');
+
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 
-    // Step 2: Press any key or mouse button you want (no presets required)
+    // =========================================================================
+    // STEP 2: Hold Key Capture (Control)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 2 of 10');
+    expect(screen.getByRole('heading', { level: 1, name: /pick your hold key/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Control', code: 'ControlLeft', ctrlKey: true });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding control… let go to save/i);
+    fireEvent.keyUp(window, { key: 'Control', code: 'ControlLeft', ctrlKey: false });
+    expect(screen.getByTestId('hold-key-captured-badge')).toHaveTextContent(/got it ✓ · control/i);
+    expect(screen.getByLabelText(/active shortcut control/i)).toBeInTheDocument();
+
+    const afterHoldSettings = await window.openflow.settings.get();
+    expect(afterHoldSettings.hotkeys.pushToTalk).toBe('Control');
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // =========================================================================
+    // STEP 3: Double-Press Hands-Free (DoubleControl)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 3 of 10');
     expect(
-      screen.getByRole('heading', { level: 1, name: /press any key or mouse button you want/i }),
+      screen.getByRole('heading', { level: 1, name: /pick your hands-free shortcut/i }),
+    ).toBeInTheDocument();
+    const doubleOption = screen.getByTestId('handsfree-option-double');
+    expect(doubleOption).toHaveAttribute('aria-checked', 'true');
+    expect(doubleOption).toHaveTextContent(/double-press control/i);
+
+    fireEvent.click(doubleOption);
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    const afterTapSettings = await window.openflow.settings.get();
+    expect(afterTapSettings.hotkeys.toggleDictation).toBe('DoubleControl');
+
+    // =========================================================================
+    // STEP 4: Mouse Side Button (Auto-Armed Bright Green "Mouse Connected ✓")
+    //         Tests Logi Options+ Cmd+[ AND Mouse5/Mouse4 buttons
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 4 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /press a button on the side of your mouse/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /listening right now… click a side button on your mouse/i,
+    );
+
+    // Logi Options+ remapped side button (Cmd+[) immediately turns card bright green
+    fireEvent.keyDown(window, { key: '[', code: 'BracketLeft', metaKey: true });
+    expect(screen.getByTestId('mouse-capture-stage')).toHaveClass('is-mouse-connected');
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 4 (Back))',
+    );
+    expect(screen.getByText(/detected via logi options\+ \(⌘\[\)/i)).toBeInTheDocument();
+    fireEvent.keyUp(window, { key: '[', code: 'BracketLeft', metaKey: false });
+
+    // Switching to Mouse 5 (Forward) and back to Mouse 4 (Back) works directly without re-arming
+    fireEvent.mouseDown(window, { button: 4 });
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 5 (Forward))',
+    );
+    fireEvent.mouseUp(window, { button: 4 });
+
+    fireEvent.mouseDown(window, { button: 3 });
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 4 (Back))',
+    );
+    fireEvent.mouseUp(window, { button: 3 });
+
+    const afterMouseSettings = await window.openflow.settings.get();
+    expect(afterMouseSettings.hotkeys.mouseButton).toBe('Mouse4');
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // =========================================================================
+    // STEP 5: Voice Bar Position (Bottom Bar vs Top Notch)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 5 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /where should your voice bar live/i }),
     ).toBeInTheDocument();
 
-    // Live keyboard shortcut capture (Control+Alt)
-    fireEvent.keyDown(window, { key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
-    expect(screen.getByRole('status')).toHaveTextContent(/holding ctrl \+ option/i);
-    fireEvent.keyUp(window, { key: 'Alt', code: 'AltLeft', ctrlKey: false, altKey: false });
-    expect(screen.getByRole('status')).toHaveTextContent(/saved ctrl \+ option ✓/i);
-    expect(screen.getByLabelText(/active shortcut ctrl \+ option/i)).toBeInTheDocument();
+    const bottomBarBtn = screen.getByTestId('bar-pos-bottom');
+    const topNotchBtn = screen.getByTestId('bar-pos-top');
+    expect(bottomBarBtn).toHaveAttribute('aria-checked', 'true');
+    expect(topNotchBtn).toHaveAttribute('aria-checked', 'false');
 
-    // Live MX Mouse side button capture (Mouse 4) directly on the same screen
-    fireEvent.mouseDown(window, { button: 3 });
-    expect(screen.getByRole('status')).toHaveTextContent(/clicked mouse 4 \(back\) ✓/i);
-    fireEvent.mouseUp(window, { button: 3 });
-    expect(screen.getByRole('status')).toHaveTextContent(/saved mouse 4 \(back\) ✓/i);
-    expect(screen.getByText('Mouse 4 (Back)')).toBeInTheDocument();
+    fireEvent.click(topNotchBtn);
+    expect(topNotchBtn).toHaveAttribute('aria-checked', 'true');
+    expect(bottomBarBtn).toHaveAttribute('aria-checked', 'false');
+    expect((await window.openflow.settings.get()).general.overlayPosition).toBe('top');
+    expect((await window.openflow.settings.get()).general.notchStyle).toBe('notch');
+
+    fireEvent.click(bottomBarBtn);
+    expect(bottomBarBtn).toHaveAttribute('aria-checked', 'true');
+    expect(topNotchBtn).toHaveAttribute('aria-checked', 'false');
+    expect((await window.openflow.settings.get()).general.overlayPosition).toBe('bottom');
+    expect((await window.openflow.settings.get()).general.notchStyle).toBe('pill');
 
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 
-    // Step 3: Test Voice & Live Bottom Pill (defaults to Bottom Bar, Top Notch still available)
-    expect(screen.getByRole('heading', { level: 1, name: /try speaking now/i })).toBeInTheDocument();
+    // =========================================================================
+    // STEP 6: Try Keyboard Shortcuts (Quick Hold + Hands-Free Live Test)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 6 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /try your keyboard shortcuts/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/mic: shure mv7 usb/i)).toBeInTheDocument();
+
     const notch = screen.getByTestId('live-transcription-notch');
     expect(notch).toHaveAttribute('data-notch-state', 'ready');
-    expect(screen.getByRole('radio', { name: /bottom bar/i })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'false');
 
-    // Toggle Top Notch and back to Bottom Bar to confirm placement selector works
-    fireEvent.click(screen.getByRole('radio', { name: /top notch/i }));
-    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'true');
-    fireEvent.click(screen.getByRole('radio', { name: /bottom bar/i }));
-    expect(screen.getByRole('radio', { name: /bottom bar/i })).toHaveAttribute('aria-checked', 'true');
-
-    // Run Simulate Voice Test and verify Bottom Pill (× | 10-bar white waveform | ✓) -> Checking -> Checked + Outcome Card
     vi.useFakeTimers();
+    // 1) Quick Hold simulation
     fireEvent.click(screen.getByRole('button', { name: /simulate voice test/i }));
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
     expect(screen.getByRole('button', { name: /cancel voice test/i })).toBeInTheDocument();
@@ -227,16 +429,123 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(
       screen.getByText(/Heard: “Umm hey, let's meet Friday at 3, no actually 4”/i),
     ).toBeInTheDocument();
+    expect(screen.getByTestId('task-quick-hold')).toHaveTextContent('Quick Hold ✓');
+
+    // 2) Hands-Free simulation (automatically targets hands-free once Quick Hold passes)
+    fireEvent.click(screen.getByRole('button', { name: /simulate voice test/i }));
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    act(() => {
+      vi.advanceTimersByTime(2250);
+    });
+    expect(screen.getByTestId('task-hands-free')).toHaveTextContent('Hands-Free ✓');
     vi.useRealTimers();
 
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 
-    // Step 4: Ready & Direct GitHub Release download URL (remoteUrl)
-    expect(screen.getByRole('heading', { level: 1, name: /you’re ready to flow/i })).toBeInTheDocument();
-    expect(screen.getByText(/152 WPM/i)).toBeInTheDocument();
-    expect(screen.getByText(/\+ Mouse 4 \(Back\)/i)).toBeInTheDocument();
+    // =========================================================================
+    // STEP 7: Try Mouse Button
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 7 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /now try your mouse button/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('mouse-test-box')).toBeInTheDocument();
+    expect(screen.getByText(/ready · press mouse 4 \(back\) on your mouse/i)).toBeInTheDocument();
 
-    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.4\.0\)/i });
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: /simulate mouse test/i }));
+    expect(screen.getByTestId('live-transcription-notch')).toHaveAttribute(
+      'data-notch-state',
+      'listening',
+    );
+    act(() => {
+      vi.advanceTimersByTime(2250);
+    });
+    expect(screen.getByTestId('mouse-works-badge')).toHaveTextContent('Mouse Works ✓');
+    vi.useRealTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // =========================================================================
+    // STEP 8: Local AI Keywords, Local Translation & "Test Local AI" Button
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 8 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /local ai & short keywords/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('local-ai-privacy-pill')).toHaveTextContent(
+      /100% local on your mac · fast & private · no api key needed/i,
+    );
+
+    const kwInput = screen.getByLabelText(/short keywords/i);
+    fireEvent.change(kwInput, { target: { value: 'Orca, Kazaar' } });
+    fireEvent.click(screen.getByRole('button', { name: /^add$/i }));
+    expect(screen.getByText('Orca')).toBeInTheDocument();
+    expect(screen.getByText('Kazaar')).toBeInTheDocument();
+
+    const translateSelect = screen.getByLabelText(
+      /translate my voice locally to/i,
+    ) as HTMLSelectElement;
+    fireEvent.change(translateSelect, { target: { value: 'de' } });
+    expect(translateSelect.value).toBe('de');
+
+    const afterLocalAiSettings = await window.openflow.settings.get();
+    expect(afterLocalAiSettings.formatting.localAiKeywords).toEqual(['Orca', 'Kazaar']);
+    expect(afterLocalAiSettings.formatting.localAiTranslateTo).toBe('de');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /test local ai/i }));
+    });
+    expect(localAiTestSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        keywords: ['Orca', 'Kazaar'],
+        translateTo: 'de',
+        style: 'work',
+      }),
+    );
+    const localAiCard = await screen.findByTestId('local-ai-test-result');
+    expect(localAiCard).toHaveTextContent(/local/i);
+    expect(localAiCard).toHaveTextContent(/before:/i);
+    expect(localAiCard).toHaveTextContent(/after:/i);
+    expect(localAiCard).toHaveTextContent(/Orca/);
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // =========================================================================
+    // STEP 9: Writing Style (activeStyleCategory + defaultStyle)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 9 of 10');
+    expect(
+      screen.getByRole('heading', { level: 1, name: /how should your text sound/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('style-card-work')).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(screen.getByTestId('style-card-email'));
+    expect(screen.getByTestId('style-card-email')).toHaveAttribute('aria-checked', 'true');
+
+    const afterStyleSettings = await window.openflow.settings.get();
+    expect(afterStyleSettings.formatting.activeStyleCategory).toBe('email');
+    expect(afterStyleSettings.formatting.defaultStyle).toBe('email');
+    expect(afterStyleSettings.styles?.activeCategory).toBe('email');
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // =========================================================================
+    // STEP 10: Ready & Completion (persisting whisper-local + local LLM)
+    // =========================================================================
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 10 of 10');
+    expect(screen.getByRole('heading', { level: 1, name: /you’re ready to flow/i })).toBeInTheDocument();
+
+    const summary = screen.getByLabelText(/setup summary/i);
+    expect(summary).toHaveTextContent('Shure MV7 USB');
+    expect(summary).toHaveTextContent('Control');
+    expect(summary).toHaveTextContent('Double Control');
+    expect(summary).toHaveTextContent('Mouse 4 (Back)');
+    expect(summary).toHaveTextContent('Bottom Bar');
+    expect(summary).toHaveTextContent('100% Local · 2 kw · German');
+    expect(summary).toHaveTextContent('Polite Email');
+
+    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.5\.0\)/i });
     expect(downloadLink).toHaveAttribute('href', REMOTE_RELEASE_DMG_URL);
     expect(downloadLink).not.toHaveAttribute('download');
     downloadLink.addEventListener('click', (event) => event.preventDefault(), { once: true });
@@ -251,13 +560,13 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       expect(screen.getByRole('heading', { level: 1, name: 'Home' })).toBeInTheDocument();
     });
     await waitFor(() => {
-      expect(screen.getByTestId('home-keyboard-shortcut')).toHaveTextContent('Ctrl + Option');
+      expect(screen.getByTestId('home-keyboard-shortcut')).toHaveTextContent('Control');
       expect(screen.getByTestId('home-mouse-shortcut')).toHaveTextContent('Mouse 4 (Back)');
       expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Bottom Bar');
       expect(screen.getByTestId('home-milestone-card')).toBeInTheDocument();
     });
 
-    // Verify persisted onboarding record and settings
+    // Verify persisted onboarding record and ALL v0.5.0 settings
     const saved = loadOnboardingState();
     expect(saved?.completed).toBe(true);
     expect(saved?.hotkeyVerified).toBe(true);
@@ -266,13 +575,21 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(saved?.testedTranscript).toBe("Hey, let's meet Friday at 4.");
 
     const settings = await window.openflow.settings.get();
-    expect(settings.hotkeys.pushToTalk).toBe('Control+Alt');
+    expect(settings.audio.inputDeviceId).toBe('mic-shure-mv7');
+    expect(settings.audio.inputDeviceLabel).toBe('Shure MV7 USB');
+    expect(settings.hotkeys.pushToTalk).toBe('Control');
+    expect(settings.hotkeys.toggleDictation).toBe('DoubleControl');
     expect(settings.hotkeys.mouseButton).toBe('Mouse4');
     expect(settings.hotkeys.mouseSendButton).toBe('');
-    expect(settings.hotkeys.keyboardPreset).toBe('mx-keys');
     expect(settings.general.overlayPosition).toBe('bottom');
     expect(settings.general.notchStyle).toBe('pill');
     expect(settings.general.overlayAlwaysVisible).toBe(true);
+    expect(settings.transcription.sttProvider).toBe('whisper-local');
+    expect(settings.formatting.llmProvider).toBe('local');
+    expect(settings.formatting.localAiKeywords).toEqual(['Orca', 'Kazaar']);
+    expect(settings.formatting.localAiTranslateTo).toBe('de');
+    expect(settings.formatting.activeStyleCategory).toBe('email');
+    expect(settings.formatting.defaultStyle).toBe('email');
     expect(settings.onboarding?.completed).toBe(true);
 
     // Clicking "Setup" in the Hub header re-opens onboarding at Step 1
@@ -288,7 +605,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     });
   });
 
-  it('streams native CGEvent input in Electron mode, handles corrupted localStorage, and persists SettingsView MX/Notch options', async () => {
+  it('streams native CGEvent input in Electron across Steps 2-4 (Hold Key, Custom Hands-Free, native Mouse4/Mouse5 + Logi Options+ Cmd+[/]), handles corrupted localStorage, and persists SettingsView MX/Notch options', async () => {
     window.localStorage.setItem(ONBOARDING_STORAGE_KEY, '{corrupt-json!!!');
     expect(loadOnboardingState()).toBeNull();
 
@@ -319,7 +636,13 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       settings: {
         get: vi.fn(async () => ({
           general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
-          hotkeys: { pushToTalk: 'Control+Alt', mouseButton: '', mouseSendButton: '', keyboardPreset: 'mx-keys' },
+          hotkeys: {
+            pushToTalk: 'Fn',
+            toggleDictation: 'DoubleFn',
+            mouseButton: '',
+            mouseSendButton: '',
+            keyboardPreset: 'macbook',
+          },
         })),
         update: updateSpy,
       },
@@ -327,12 +650,126 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
 
     const onComplete = vi.fn();
     const { unmount } = render(
-      <AkaiOnboardingFlow initialStep="shortcut" webMode={false} onComplete={onComplete} />,
+      <AkaiOnboardingFlow initialStep="keyboard-hold" webMode={false} onComplete={onComplete} />,
     );
 
     expect(setTestModeSpy).toHaveBeenCalledWith(true);
 
-    // Native CGEvent Mouse 4 press detected cleanly on Step 2 capture screen (no tab switch needed)
+    // Hydrates existing Fn shortcut
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/current hold key: fn \(globe\)/i);
+    });
+
+    // 1. Escape via DOM and native CGEvent never overwrites shortcut with "Escape"
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Escape',
+        held: ['Escape'],
+        keyCode: 53,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(/current hold key: fn \(globe\)/i);
+
+    // 2. Bare Control captured via DOM release
+    fireEvent.keyDown(window, { key: 'Control', code: 'ControlLeft', ctrlKey: true });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding control… let go to save/i);
+    fireEvent.keyUp(window, { key: 'Control', code: 'ControlLeft', ctrlKey: false });
+    expect(screen.getByTestId('hold-key-captured-badge')).toHaveTextContent(/got it ✓ · control/i);
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          pushToTalk: 'Control',
+          toggleDictation: 'DoubleControl',
+          keyboardPreset: 'custom',
+        }),
+      }),
+    );
+
+    // 3. Multi-key Control+Alt via native CGEvent
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Ctrl',
+        held: ['Ctrl'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding control… let go to save/i);
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Ctrl+Alt',
+        held: ['Ctrl', 'Alt'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding ctrl \+ option… let go to save/i);
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'Alt',
+        held: ['Ctrl'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByLabelText(/active shortcut ctrl \+ option/i)).toBeInTheDocument();
+
+    // 4. RightAlt recorded on modifier release
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'RightAlt',
+        held: ['RightAlt'],
+        timestamp: Date.now(),
+      });
+    });
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'RightAlt',
+        held: [],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByLabelText(/active shortcut right option/i)).toBeInTheDocument();
+
+    // 5. Step 3: Hands-Free custom key capture & Escape cancel
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 3 of 10');
+    expect(screen.getByTestId('handsfree-option-double')).toHaveTextContent(
+      /double-press right option/i,
+    );
+
+    fireEvent.click(screen.getByTestId('handsfree-option-custom'));
+    expect(screen.getByRole('status')).toHaveTextContent(/listening… press any key or combo now/i);
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(screen.getByRole('status')).toHaveTextContent(/click here to pick your own custom key/i);
+
+    fireEvent.click(screen.getByTestId('handsfree-option-custom'));
+    fireEvent.keyDown(window, { key: 'CapsLock', code: 'CapsLock' });
+    expect(screen.getByRole('status')).toHaveTextContent(/got it ✓ · tap caps lock/i);
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          toggleDictation: 'CapsLock',
+        }),
+      }),
+    );
+
+    // 6. Step 4: Auto-armed native Mouse4, Mouse5, Logi Options+ Cmd+[ and Cmd+], and Clear
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 4 of 10');
+
+    // Native CGEvent Mouse4
     act(() => {
       nativeListener?.({
         kind: 'mouse',
@@ -343,7 +780,10 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
         timestamp: Date.now(),
       });
     });
-    expect(screen.getByRole('status')).toHaveTextContent(/clicked mouse 4 \(back\) ✓/i);
+    expect(screen.getByTestId('mouse-capture-stage')).toHaveClass('is-mouse-connected');
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 4 (Back))',
+    );
     act(() => {
       nativeListener?.({
         kind: 'mouse',
@@ -354,22 +794,111 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
         timestamp: Date.now(),
       });
     });
-    expect(screen.getByRole('status')).toHaveTextContent(/saved mouse 4 \(back\) ✓/i);
-    expect(screen.getByText('Mouse 4 (Back)')).toBeInTheDocument();
 
-    // Jump to Ready step in Electron mode (no Download Mac App link)
-    fireEvent.click(screen.getByRole('button', { name: /^done$/i }));
+    // Native CGEvent Mouse5
+    act(() => {
+      nativeListener?.({
+        kind: 'mouse',
+        action: 'down',
+        trigger: 'Mouse5',
+        held: ['Mouse5'],
+        buttonNumber: 4,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 5 (Forward))',
+    );
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          mouseButton: 'Mouse5',
+          mouseSendButton: '',
+        }),
+      }),
+    );
+
+    // Native CGEvent Logi Options+ Cmd+[ -> Mouse4 with Logi hint
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Command+[',
+        held: ['Command'],
+        keyCode: 33,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 4 (Back))',
+    );
+    expect(screen.getByText(/detected via logi options\+ \(⌘\[\)/i)).toBeInTheDocument();
+
+    // Native CGEvent Logi Options+ Cmd+] -> Mouse5 with Logi hint
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Command+]',
+        held: ['Command'],
+        keyCode: 30,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByTestId('mouse-connected-badge')).toHaveTextContent(
+      'Mouse Connected ✓ (Mouse 5 (Forward))',
+    );
+    expect(screen.getByText(/detected via logi options\+ \(⌘\]\)/i)).toBeInTheDocument();
+
+    // Clear resets cleanly and persists empty mouseButton + mouseVerified: false
+    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
+    expect(screen.queryByTestId('mouse-connected-badge')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^clear$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /skip mouse/i })).toBeInTheDocument();
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          mouseButton: '',
+          mouseSendButton: '',
+        }),
+      }),
+    );
+
+    // Step 7 displays friendly empty-mouse card when mouse was skipped/cleared
+    fireEvent.click(screen.getByRole('listitem', { name: /step 7 of 10: try mouse/i }));
+    expect(screen.getByTestId('no-mouse-set-card')).toHaveTextContent(
+      /no mouse button set — skip or go back to add one/i,
+    );
+
+    // Jump to Step 10 Ready in Electron mode (no Download Mac App link)
+    fireEvent.click(screen.getByRole('listitem', { name: /step 10 of 10: done/i }));
     expect(screen.queryByRole('link', { name: /download mac app/i })).not.toBeInTheDocument();
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /start using open flow/i }));
     });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          pushToTalk: 'RightAlt',
+          toggleDictation: 'CapsLock',
+          mouseButton: '',
+          mouseSendButton: '',
+        }),
+        transcription: expect.objectContaining({
+          sttProvider: 'whisper-local',
+        }),
+        formatting: expect.objectContaining({
+          llmProvider: 'local',
+        }),
+      }),
+    );
     expect(onComplete).toHaveBeenCalledWith(
       expect.objectContaining({
         onboarding: expect.objectContaining({
           completed: true,
           macAppInstalled: true,
-          mouseVerified: true,
+          mouseVerified: false,
         }),
       }),
     );
@@ -408,7 +937,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     );
   });
 
-  it('Onboarding Step 1 Microphone Picker lists devices and persists audio.inputDeviceId across steps', async () => {
+  it('Onboarding Step 1 Microphone Picker lists devices and persists both audio.inputDeviceId and audio.inputDeviceLabel across Steps 6 and 10', async () => {
     const updateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
 
     Object.defineProperty(navigator, 'mediaDevices', {
@@ -459,10 +988,11 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       },
       settings: {
         get: vi.fn(async () => ({
-          audio: { inputDeviceId: 'default' },
+          audio: { inputDeviceId: 'default', inputDeviceLabel: '' },
           general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
           hotkeys: {
             pushToTalk: 'Control',
+            toggleDictation: 'DoubleControl',
             mouseButton: '',
             mouseSendButton: '',
             keyboardPreset: 'custom',
@@ -480,14 +1010,13 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     const micSelect = screen.getByLabelText(/choose microphone/i) as HTMLSelectElement;
     expect(screen.getByRole('meter', { name: /microphone input level/i })).toBeInTheDocument();
 
-    // Wait for enumerated devices to populate the select
     await waitFor(() => {
       expect(screen.getByRole('option', { name: 'Shure MV7 USB' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'AirPods Pro' })).toBeInTheDocument();
     });
     expect(screen.queryByRole('option', { name: 'MacBook Speakers' })).not.toBeInTheDocument();
 
-    // Selecting a microphone immediately persists audio.inputDeviceId
+    // Selecting a microphone immediately persists audio.inputDeviceId + audio.inputDeviceLabel
     fireEvent.change(micSelect, { target: { value: 'mic-shure-mv7' } });
     expect(micSelect.value).toBe('mic-shure-mv7');
     expect(screen.getByText(/saved ✓/i)).toBeInTheDocument();
@@ -495,16 +1024,17 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       expect.objectContaining({
         audio: expect.objectContaining({
           inputDeviceId: 'mic-shure-mv7',
+          inputDeviceLabel: 'Shure MV7 USB',
         }),
       }),
     );
 
-    // Step 3 shows the exact chosen microphone
-    fireEvent.click(screen.getByRole('button', { name: /test voice/i }));
+    // Step 6 (Try Keys) displays the exact chosen microphone
+    fireEvent.click(screen.getByRole('listitem', { name: /step 6 of 10: try keys/i }));
     expect(screen.getByText(/mic: shure mv7 usb/i)).toBeInTheDocument();
 
-    // Step 4 summary shows the chosen microphone and final completion persists audio.inputDeviceId
-    fireEvent.click(screen.getByRole('button', { name: /^done$/i }));
+    // Step 10 summary shows the chosen microphone and final completion persists both fields
+    fireEvent.click(screen.getByRole('listitem', { name: /step 10 of 10: done/i }));
     expect(screen.getByText('Shure MV7 USB')).toBeInTheDocument();
 
     await act(async () => {
@@ -514,214 +1044,20 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       expect.objectContaining({
         audio: expect.objectContaining({
           inputDeviceId: 'mic-shure-mv7',
+          inputDeviceLabel: 'Shure MV7 USB',
         }),
+        transcription: expect.objectContaining({ sttProvider: 'whisper-local' }),
+        formatting: expect.objectContaining({ llmProvider: 'local' }),
       }),
     );
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
-  it('Onboarding Step 2 "Press any key or mouse button you want" captures bare Control and Mouse5 without presets, clears MX Mouse button, and cancels on Escape', async () => {
-    let nativeListener: ((event: NativeInputEvent) => void) | undefined;
-    const updateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
-
-    (window as unknown as Record<string, unknown>).openflow = {
-      app: {
-        checkPermissions: vi.fn(async () => ({ microphone: 'granted', accessibility: 'granted' })),
-        requestPermission: vi.fn(async () => true),
-        openPermissionSettings: vi.fn(async () => true),
-      },
-      input: {
-        setTestMode: vi.fn(async (enabled: boolean) => ({ active: enabled, helperAvailable: true })),
-      },
-      events: {
-        onNativeInput: (cb: (event: NativeInputEvent) => void) => {
-          nativeListener = cb;
-          return () => {
-            nativeListener = undefined;
-          };
-        },
-      },
-      settings: {
-        get: vi.fn(async () => ({
-          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
-          hotkeys: {
-            pushToTalk: 'Fn',
-            mouseButton: '',
-            mouseSendButton: '',
-            keyboardPreset: 'macbook',
-          },
-        })),
-        update: updateSpy,
-      },
-    };
-
-    const onComplete = vi.fn();
-    render(<AkaiOnboardingFlow initialStep="shortcut" webMode={false} onComplete={onComplete} />);
-
-    // Heading & initial settings hydration (pushToTalk: 'Fn')
-    expect(
-      screen.getByRole('heading', { level: 1, name: /press any key or mouse button you want/i }),
-    ).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
-    });
-
-    const captureZone = screen.getByTestId('shortcut-test-stage');
-
-    // 1. Escape via DOM cancels explicit capture without saving "Escape"
-    fireEvent.click(captureZone);
-    expect(screen.getByRole('status')).toHaveTextContent(
-      /listening… press any key or mouse button \(esc to cancel\)/i,
-    );
-    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
-    expect(screen.getByRole('status')).not.toHaveTextContent(/listening…/i);
-    expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
-
-    // 2. Escape via native CGEvent also cancels cleanly without saving "Escape"
-    fireEvent.click(captureZone);
-    expect(screen.getByRole('status')).toHaveTextContent(/listening…/i);
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'down',
-        trigger: 'Escape',
-        held: ['Escape'],
-        keyCode: 53,
-        timestamp: Date.now(),
-      });
-    });
-    expect(screen.getByRole('status')).not.toHaveTextContent(/listening…/i);
-    expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
-
-    // 3. Bare Control captured directly on key release (no preset tabs required!)
-    fireEvent.keyDown(window, { key: 'Control', code: 'ControlLeft', ctrlKey: true });
-    expect(screen.getByRole('status')).toHaveTextContent(/holding control… release to save/i);
-    fireEvent.keyUp(window, { key: 'Control', code: 'ControlLeft', ctrlKey: false });
-    expect(screen.getByLabelText(/active shortcut control/i)).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/saved control ✓/i);
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hotkeys: expect.objectContaining({
-          pushToTalk: 'Control',
-          keyboardPreset: 'custom',
-        }),
-      }),
-    );
-
-    // 4. Multi-key Control+Alt via native CGEvent: first modifier down waits, release commits Control+Alt
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'down',
-        trigger: 'Ctrl',
-        held: ['Ctrl'],
-        timestamp: Date.now(),
-      });
-    });
-    expect(screen.getByRole('status')).toHaveTextContent(/holding control… release to save/i);
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'down',
-        trigger: 'Ctrl+Alt',
-        held: ['Ctrl', 'Alt'],
-        timestamp: Date.now(),
-      });
-    });
-    expect(screen.getByRole('status')).toHaveTextContent(/holding ctrl \+ option… release to save/i);
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'up',
-        trigger: 'Alt',
-        held: ['Ctrl'],
-        timestamp: Date.now(),
-      });
-    });
-    expect(screen.getByLabelText(/active shortcut ctrl \+ option/i)).toBeInTheDocument();
-
-    // 5. RightAlt recorded on modifier release
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'down',
-        trigger: 'RightAlt',
-        held: ['RightAlt'],
-        timestamp: Date.now(),
-      });
-    });
-    act(() => {
-      nativeListener?.({
-        kind: 'key',
-        action: 'up',
-        trigger: 'RightAlt',
-        held: [],
-        timestamp: Date.now(),
-      });
-    });
-    expect(screen.getByLabelText(/active shortcut right option/i)).toBeInTheDocument();
-
-    // 6. Capture Mouse5 directly without requiring presets, then cancel mouse listening with Escape
-    fireEvent.click(screen.getByRole('button', { name: /click a mouse button/i }));
-    expect(screen.getByText(/click a side button now/i)).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
-    expect(screen.getByText('Optional')).toBeInTheDocument();
-
-    fireEvent.mouseDown(window, { button: 4 });
-    expect(screen.getByRole('status')).toHaveTextContent(/clicked mouse 5 \(forward\) ✓/i);
-    fireEvent.mouseUp(window, { button: 4 });
-    expect(screen.getByRole('status')).toHaveTextContent(/saved mouse 5 \(forward\) ✓/i);
-    expect(screen.getByText('Mouse 5 (Forward)')).toBeInTheDocument();
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hotkeys: expect.objectContaining({
-          mouseButton: 'Mouse5',
-          mouseSendButton: '',
-        }),
-      }),
-    );
-
-    // 7. Clear MX Mouse button resets cleanly and persists empty mouseButton + mouseVerified: false
-    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
-    expect(screen.getByText('Optional')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/mouse button cleared/i);
-    expect(screen.queryByRole('button', { name: /^clear$/i })).not.toBeInTheDocument();
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hotkeys: expect.objectContaining({
-          mouseButton: '',
-          mouseSendButton: '',
-        }),
-      }),
-    );
-
-    // Complete setup and confirm mouseButton is empty & mouseVerified is false
-    fireEvent.click(screen.getByRole('button', { name: /^done$/i }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /start using open flow/i }));
-    });
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hotkeys: expect.objectContaining({
-          pushToTalk: 'RightAlt',
-          mouseButton: '',
-          mouseSendButton: '',
-        }),
-      }),
-    );
-    expect(onComplete).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onboarding: expect.objectContaining({
-          mouseVerified: false,
-        }),
-      }),
-    );
-  });
-
-  it('Step 1 Electron does not double-open System Settings and applies desktop safe-area class; Step 3 supports hold (>=260ms), tap toggle, Electron IPC dictation, API key saving, and multi-key native release', async () => {
+  it('Step 1 Electron avoids double-opening System Settings & applies desktop safe-area; Step 6 verifies hold (>=280ms), double-press Hands-Free & IPC dictation; Step 7 verifies native Mouse4 and Logi Cmd+[ dictation', async () => {
     const requestPermissionSpy = vi.fn(async () => false);
     const openPermissionSettingsSpy = vi.fn(async () => true);
     const dictationStartSpy = vi.fn(async () => undefined);
+    const dictationCancelSpy = vi.fn(async () => undefined);
     const dictationStopSpy = vi
       .fn<() => Promise<{ rawText?: string; formattedText?: string; wpm?: number } | null>>()
       .mockResolvedValueOnce(null)
@@ -731,14 +1067,23 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
         wpm: 164,
       })
       .mockResolvedValueOnce({
-        rawText: 'Uh ship the build now',
-        formattedText: 'Ship the build now.',
-        wpm: 145,
+        rawText: 'Uh ship the hands-free build now',
+        formattedText: 'Ship the hands-free build now.',
+        wpm: 156,
+      })
+      .mockResolvedValueOnce({
+        rawText: 'Mouse dictation works great',
+        formattedText: 'Mouse dictation works great.',
+        wpm: 149,
+      })
+      .mockResolvedValueOnce({
+        rawText: 'Logi side button confirmed',
+        formattedText: 'Logi side button confirmed.',
+        wpm: 151,
       });
-    const settingsUpdateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
     let nativeListener: ((event: NativeInputEvent) => void) | undefined;
 
-    // Install a fake webkitSpeechRecognition & fetch spy to PROVE Electron mode never uses either!
+    // Install fake webkitSpeechRecognition & fetch spy to PROVE Electron mode never uses either!
     const fakeSpeechCtor = vi.fn();
     (window as unknown as Record<string, unknown>).webkitSpeechRecognition = fakeSpeechCtor;
     const fetchSpy = vi.fn();
@@ -759,7 +1104,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       dictation: {
         start: dictationStartSpy,
         stop: dictationStopSpy,
-        cancel: vi.fn(async () => undefined),
+        cancel: dictationCancelSpy,
       },
       events: {
         onNativeInput: (cb: (event: NativeInputEvent) => void) => {
@@ -776,14 +1121,15 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
         get: vi.fn(async () => ({
           general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
           hotkeys: {
-            pushToTalk: 'Control+Alt',
-            mouseButton: '',
+            pushToTalk: 'Control',
+            toggleDictation: 'DoubleControl',
+            mouseButton: 'Mouse4',
             mouseSendButton: '',
-            keyboardPreset: 'mx-keys',
+            keyboardPreset: 'custom',
           },
           transcription: {
-            sttProvider: 'openai',
-            sttModel: 'whisper-1',
+            sttProvider: 'whisper-local',
+            sttModel: '',
             language: 'auto',
             openaiApiKey: '',
             groqApiKey: '',
@@ -792,7 +1138,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
             customEndpointUrl: '',
           },
         })),
-        update: settingsUpdateSpy,
+        update: vi.fn(async (patch: Record<string, unknown>) => patch),
       },
     };
 
@@ -809,8 +1155,8 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(requestPermissionSpy).toHaveBeenCalledWith('accessibility');
     expect(openPermissionSettingsSpy).not.toHaveBeenCalled();
 
-    // Jump to Step 3: Test Voice
-    fireEvent.click(screen.getByRole('button', { name: /test voice/i }));
+    // Jump to Step 6: Try Keyboard Shortcuts
+    fireEvent.click(screen.getByRole('listitem', { name: /step 6 of 10: try keys/i }));
     await act(async () => {
       await Promise.resolve();
     });
@@ -818,18 +1164,17 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     const speakBtn = screen.getByRole('button', { name: /hold or click to speak/i });
     const notch = screen.getByTestId('live-transcription-notch');
 
-    // 1. Hold >= 260ms press-and-hold starts on pointerDown and stops & checks on pointerUp!
+    // 1. Hold >= 280ms press-and-hold starts on pointerDown and stops & checks on pointerUp!
     vi.useFakeTimers();
     fireEvent.pointerDown(speakBtn, { pointerId: 1, button: 0, pointerType: 'mouse' });
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
-    expect(dictationStartSpy).toHaveBeenCalledTimes(1);
+    expect(dictationStartSpy).toHaveBeenCalledWith({ mode: 'hold' });
     expect(fakeSpeechCtor).not.toHaveBeenCalled();
 
     act(() => {
       vi.advanceTimersByTime(320);
     });
     fireEvent.pointerUp(speakBtn, { pointerId: 1, button: 0, pointerType: 'mouse' });
-    // Trailing browser click after pointerUp must be ignored
     fireEvent.click(speakBtn);
 
     expect(dictationStopSpy).toHaveBeenCalledTimes(1);
@@ -838,17 +1183,10 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     await act(async () => {
       await vi.advanceTimersByTimeAsync(700);
     });
-    // Missing API key is NEVER swallowed as "No words were heard" — opens key box with clear message!
-    expect(screen.getByRole('alert')).toHaveTextContent(/add an openai or groq api key/i);
-    expect(screen.getByLabelText(/openai or groq api key/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/no words heard yet/i);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // 2. Paste Groq API key -> auto-saved via settings.update before transcribing!
-    // Quick tap (< 260ms) toggles listening ON, second tap toggles OFF!
-    fireEvent.change(screen.getByLabelText(/openai or groq api key/i), {
-      target: { value: 'gsk_test_onboarding_key_123' },
-    });
-
+    // 2. Quick tap (< 280ms) keeps listening ON; second tap stops & verifies Quick Hold!
     await act(async () => {
       fireEvent.pointerDown(screen.getByRole('button', { name: /hold or click to speak/i }), {
         pointerId: 2,
@@ -857,17 +1195,8 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       });
       await Promise.resolve();
     });
-    expect(settingsUpdateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        transcription: expect.objectContaining({
-          sttProvider: 'groq',
-          groqApiKey: 'gsk_test_onboarding_key_123',
-        }),
-      }),
-    );
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
 
-    // Quick release (80ms < 260ms) keeps listening ON!
     act(() => {
       vi.advanceTimersByTime(80);
     });
@@ -880,7 +1209,6 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
     expect(dictationStopSpy).toHaveBeenCalledTimes(1);
 
-    // Second quick tap stops & checks!
     act(() => {
       vi.advanceTimersByTime(150);
     });
@@ -903,45 +1231,171 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(notch).toHaveAttribute('data-notch-state', 'checked');
     expect(notch).toHaveTextContent(/164 WPM/i);
     expect(screen.getByText("Hey, let's meet Friday at 4.")).toBeInTheDocument();
-    expect(screen.getAllByText(/164 WPM/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByTestId('task-quick-hold')).toHaveTextContent('Quick Hold ✓');
 
-    // 3. Multi-key native release: holding Control+Alt starts, releasing constituent 'Control' stops & checks!
+    // 3. Double-press Control via native CGEvent locks Hands-Free ON, releasing keeps listening, next tap finishes!
     await act(async () => {
       nativeListener?.({
         kind: 'key',
         action: 'down',
-        trigger: 'Ctrl+Alt',
-        held: ['Ctrl', 'Alt'],
+        trigger: 'Control',
+        held: ['Control'],
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    act(() => {
+      vi.advanceTimersByTime(80);
+    });
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'Control',
+        held: [],
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    // First quick tap arms double-press window and returns notch to ready
+    expect(notch).toHaveAttribute('data-notch-state', 'ready');
+
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Control',
+        held: ['Control'],
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    expect(dictationStartSpy).toHaveBeenLastCalledWith({ mode: 'toggle' });
+    expect(screen.getByTestId('task-hands-free')).toHaveTextContent('Locked ON');
+
+    // Releasing second tap keeps Hands-Free locked ON
+    act(() => {
+      vi.advanceTimersByTime(80);
+    });
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'Control',
+        held: [],
         timestamp: Date.now(),
       });
       await Promise.resolve();
     });
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
 
+    // Third press stops & checks Hands-Free
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     await act(async () => {
       nativeListener?.({
         kind: 'key',
-        action: 'up',
-        trigger: 'Ctrl',
-        held: ['Alt'],
+        action: 'down',
+        trigger: 'Control',
+        held: ['Control'],
         timestamp: Date.now(),
       });
       await Promise.resolve();
     });
     expect(dictationStopSpy).toHaveBeenCalledTimes(3);
-    expect(notch).toHaveAttribute('data-notch-state', 'checking');
-
     await act(async () => {
       await vi.advanceTimersByTimeAsync(700);
     });
-    expect(notch).toHaveAttribute('data-notch-state', 'checked');
-    expect(screen.getByText('Ship the build now.')).toBeInTheDocument();
+    expect(screen.getByText('Ship the hands-free build now.')).toBeInTheDocument();
+    expect(screen.getByTestId('task-hands-free')).toHaveTextContent('Hands-Free ✓');
+
+    // 4. Step 7 (Try Mouse): native Mouse4 press-and-hold + Logi Options+ Cmd+[ toggle dictation
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 7 of 10');
+
+    await act(async () => {
+      nativeListener?.({
+        kind: 'mouse',
+        action: 'down',
+        trigger: 'Mouse4',
+        held: ['Mouse4'],
+        buttonNumber: 3,
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('live-transcription-notch')).toHaveAttribute(
+      'data-notch-state',
+      'listening',
+    );
+    act(() => {
+      vi.advanceTimersByTime(340);
+    });
+    await act(async () => {
+      nativeListener?.({
+        kind: 'mouse',
+        action: 'up',
+        trigger: 'Mouse4',
+        held: [],
+        buttonNumber: 3,
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(dictationStopSpy).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(screen.getByTestId('mouse-works-badge')).toHaveTextContent('Mouse Works ✓');
+    expect(screen.getByText('Mouse dictation works great.')).toBeInTheDocument();
+
+    // Logi Options+ Cmd+[ toggles mouse dictation ON then OFF on second press
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Command+[',
+        held: ['Command'],
+        keyCode: 33,
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('live-transcription-notch')).toHaveAttribute(
+      'data-notch-state',
+      'listening',
+    );
+    act(() => {
+      vi.advanceTimersByTime(220);
+    });
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Command+[',
+        held: ['Command'],
+        keyCode: 33,
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(dictationStopSpy).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(screen.getByText('Logi side button confirmed.')).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
+
     vi.useRealTimers();
     delete (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
   });
 
-  it('Step 3 Web mode joins SpeechRecognition segments with spaces and handles 401 MISSING_API_KEY clearly', async () => {
+  it('Step 6 Web mode joins SpeechRecognition segments with spaces and displays 401 MISSING_API_KEY errors clearly', async () => {
     let createdRec: {
       onresult: ((e: unknown) => void) | null;
       onerror: ((e: unknown) => void) | null;
@@ -976,7 +1430,6 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       },
     });
 
-    // Mock MediaRecorder so /api/transcribe 401 path is exercised when no Web Speech text was produced
     class MockMediaRecorder {
       state: 'inactive' | 'recording' = 'inactive';
       mimeType = 'audio/webm';
@@ -998,7 +1451,10 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
         if (String(input).includes('/api/transcribe')) {
           return new Response(
             JSON.stringify({
-              error: { code: 'MISSING_API_KEY', message: 'Missing API key for transcription provider "groq".' },
+              error: {
+                code: 'MISSING_API_KEY',
+                message: 'Missing API key for transcription provider "groq".',
+              },
             }),
             { status: 401, headers: { 'Content-Type': 'application/json' } },
           );
@@ -1010,7 +1466,9 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       }),
     );
 
+    // Passing legacy initialStep="test" normalizes cleanly to Step 6 ('test-keyboard')
     render(<AkaiOnboardingFlow initialStep="test" webMode={true} onComplete={vi.fn()} />);
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 6 of 10');
 
     vi.useFakeTimers();
     await act(async () => {
@@ -1039,7 +1497,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     });
     expect(screen.getByText("Hey let's meet Friday.")).toBeInTheDocument();
 
-    // Second run: SpeechRecognition produces no text -> /api/transcribe returns 401 MISSING_API_KEY -> helpful alert + key input shown!
+    // Second run: SpeechRecognition produces no text -> /api/transcribe returns 401 -> helpful alert shown!
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /hold or click to speak/i }));
       await Promise.resolve();
@@ -1051,11 +1509,108 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       vi.advanceTimersByTime(700);
       await Promise.resolve();
     });
-    expect(screen.getByRole('alert')).toHaveTextContent(/requires an openai or groq api key/i);
-    expect(screen.getByLabelText(/openai or groq api key/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /missing api key for transcription provider "groq".*simulate voice test/i,
+    );
 
     vi.useRealTimers();
     delete (window as unknown as Record<string, unknown>).SpeechRecognition;
+  });
+
+  it('Step 8 Local AI deduplicates & removes keywords, persists translation, and calls Electron localAi.test IPC', async () => {
+    const updateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
+    const localAiTestMock = vi.fn(async () => ({
+      ok: true,
+      output: 'Bonjour, envoyons la mise à jour Orca avant vendredi à 16 h.',
+      engine: 'local-llama' as const,
+      model: 'qwen2.5-1.5b-q4',
+      latencyMs: 42,
+    }));
+
+    (window as unknown as Record<string, unknown>).openflow = {
+      app: {
+        checkPermissions: vi.fn(async () => ({ microphone: 'granted', accessibility: 'granted' })),
+      },
+      localAi: {
+        test: localAiTestMock,
+      },
+      settings: {
+        get: vi.fn(async () => ({
+          formatting: {
+            llmProvider: 'local',
+            localAiKeywords: [],
+            localAiTranslateTo: 'none',
+            activeStyleCategory: 'work',
+            defaultStyle: 'natural',
+          },
+        })),
+        update: updateSpy,
+      },
+    };
+
+    render(<AkaiOnboardingFlow initialStep="local-ai" webMode={false} onComplete={vi.fn()} />);
+
+    expect(screen.getByTestId('onboarding-step-counter')).toHaveTextContent('Step 8 of 10');
+
+    // Add comma-separated keywords with case-insensitive duplicate ("orca")
+    const kwInput = screen.getByLabelText(/short keywords/i);
+    fireEvent.change(kwInput, { target: { value: 'Orca, Kazaar, orca' } });
+    fireEvent.keyDown(kwInput, { key: 'Enter' });
+
+    expect(screen.getByText('Orca')).toBeInTheDocument();
+    expect(screen.getByText('Kazaar')).toBeInTheDocument();
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        formatting: expect.objectContaining({
+          llmProvider: 'local',
+          localAiKeywords: ['Orca', 'Kazaar'],
+        }),
+      }),
+    );
+
+    // Remove Kazaar chip
+    fireEvent.click(screen.getByRole('button', { name: /remove kazaar/i }));
+    expect(screen.queryByText('Kazaar')).not.toBeInTheDocument();
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        formatting: expect.objectContaining({
+          localAiKeywords: ['Orca'],
+        }),
+      }),
+    );
+
+    // Choose French local translation
+    fireEvent.change(screen.getByLabelText(/translate my voice locally to/i), {
+      target: { value: 'fr' },
+    });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        formatting: expect.objectContaining({
+          localAiKeywords: ['Orca'],
+          localAiTranslateTo: 'fr',
+        }),
+      }),
+    );
+
+    // Trigger 1-click Local AI Test
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /test local ai/i }));
+    });
+    expect(localAiTestMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('orca'),
+        keywords: ['Orca'],
+        translateTo: 'fr',
+        style: 'work',
+      }),
+    );
+
+    const resultBox = await screen.findByTestId('local-ai-test-result');
+    expect(resultBox).toHaveTextContent('42ms · Local');
+    expect(resultBox).toHaveTextContent('qwen2.5-1.5b-q4');
+    expect(resultBox).toHaveTextContent(
+      'Bonjour, envoyons la mise à jour Orca avant vendredi à 16 h.',
+    );
   });
 });
 
@@ -1073,13 +1628,13 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     tempDirs.push(tmpRoot);
     const tmpDir = path.join(tmpRoot, '.t3-dotdir-test');
 
-    const fakeDmgDir = path.join(tmpDir, 'release', '0.4.0');
+    const fakeDmgDir = path.join(tmpDir, 'release', '0.5.0');
     const fakeDistDir = path.join(tmpDir, 'dist-web');
     fs.mkdirSync(fakeDmgDir, { recursive: true });
     fs.mkdirSync(fakeDistDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDistDir, 'index.html'), '<!doctype html><title>Open Flow</title>');
-    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.4.0-arm64.dmg');
-    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.4.0');
+    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.5.0-arm64.dmg');
+    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.5.0');
     fs.writeFileSync(fakeDmgPath, dmgBytes);
 
     const { app } = createApp({
@@ -1096,10 +1651,14 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports onboarding + macInstaller capabilities
+      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.0
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
-      const health = (await healthRes.json()) as { capabilities: Record<string, boolean> };
+      const health = (await healthRes.json()) as {
+        version: string;
+        capabilities: Record<string, boolean>;
+      };
+      expect(health.version).toBe('0.5.0');
       expect(health.capabilities.onboarding).toBe(true);
       expect(health.capabilities.macInstaller).toBe(true);
 
@@ -1108,6 +1667,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
+      expect(info.version).toBe('0.5.0');
       expect(info.sizeBytes).toBe(dmgBytes.length);
       expect(typeof info.sha256).toBe('string');
       expect((info.sha256 as string).length).toBe(64);
@@ -1116,7 +1676,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       // 3. DMG download streams exact bytes with attachment header
       const dlRes = await fetch(`${base}/download/mac`);
       expect(dlRes.status).toBe(200);
-      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.4.0-arm64.dmg');
+      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.5.0-arm64.dmg');
       const dlBuf = Buffer.from(await dlRes.arrayBuffer());
       expect(dlBuf.equals(dmgBytes)).toBe(true);
 
@@ -1211,7 +1771,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     const { app } = createApp({
       releaseDir: emptyDir,
       macDmgFallbackUrl: remoteUrl,
-      macDmgFallbackSizeBytes: 122174919,
+      macDmgFallbackSizeBytes: 122241024,
       macDmgFallbackSha256: 'c4806044647c855e3975754e1873260c1aa67224226fd617587d094784ca4cf0',
     });
     const server = await new Promise<import('node:http').Server>((resolve) => {
@@ -1224,7 +1784,8 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
-      expect(info.sizeBytes).toBe(122174919);
+      expect(info.version).toBe('0.5.0');
+      expect(info.sizeBytes).toBe(122241024);
       expect(info.remoteUrl).toBe(remoteUrl);
 
       const dlRes = await fetch(`http://127.0.0.1:${port}/download/mac`, { redirect: 'manual' });
@@ -1245,8 +1806,8 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     }
   });
 
-  it('preserves v0.4.0 onboarding fields (lastStep, mouseVerified, testWpm, testedTranscript) and returns 0.4.0 defaults when no DMG exists', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-v040-srv-'));
+  it('preserves onboarding fields (lastStep, mouseVerified, testWpm, testedTranscript) and returns 0.5.0 defaults across server/index.js when no DMG exists', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-v050-srv-'));
     tempDirs.push(tmpDir);
     const emptyReleaseDir = path.join(tmpDir, 'empty-release');
     fs.mkdirSync(emptyReleaseDir, { recursive: true });
@@ -1263,22 +1824,31 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports SERVICE_VERSION 0.4.0
+      // 1. Health reports SERVICE_VERSION 0.5.0
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('0.4.0');
+      expect(health.version).toBe('0.5.0');
 
-      // 2. /api/installer/info returns 0.4.0 defaults when no DMG exists
+      // 2. /api/installer/info returns 0.5.0 defaults when no DMG exists
       const infoRes = await fetch(`${base}/api/installer/info`);
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(false);
-      expect(info.version).toBe('0.4.0');
-      expect(info.filename).toBe('Open-Flow-0.4.0-arm64.dmg');
+      expect(info.version).toBe('0.5.0');
+      expect(info.filename).toBe('Open-Flow-0.5.0-arm64.dmg');
 
       // 3. POST /api/onboarding preserves step IDs + mouseVerified + testWpm + testedTranscript
-      for (const stepId of ['permissions', 'shortcut', 'test', 'ready', 'account', 'profile', 'engine', 'install']) {
+      for (const stepId of [
+        'permissions',
+        'shortcut',
+        'test',
+        'ready',
+        'account',
+        'profile',
+        'engine',
+        'install',
+      ]) {
         const stepRes = await fetch(`${base}/api/onboarding`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1338,7 +1908,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
   });
 });
 
-describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
+describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v0.5.0', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -1385,7 +1955,6 @@ describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
     expect(comic.next?.title).toBe('Short Story');
     expect(comic.wordsToNext).toBe(420);
     expect(comic.progressPct).toBe(58);
-    // 1080 / 45 = 24 min typing, 1080 / 148 = 7.3 min speaking -> ~17 min saved -> round(17/4) = 4 espressos
     expect(comic.timeSavedMinutes).toBe(17);
     expect(comic.espressosSaved).toBe(4);
     expect(comic.funFact).toBe('Saved ~17 min so far — enough time to brew 4 espressos.');
@@ -1422,6 +1991,288 @@ describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
     expect(invalid.current.title).toBe('Sticky Note');
   });
 
+  it('detectNewlyUnlockedMilestone detects first-words, postcard, comic-book, speed-burst, and no-op cases accurately', () => {
+    // No word growth -> null
+    expect(
+      detectNewlyUnlockedMilestone({
+        previousTotalWords: 50,
+        newTotalWords: 50,
+        sessionWpm: 160,
+        streakDays: 2,
+        sessionCount: 5,
+      }),
+    ).toBeNull();
+    expect(
+      detectNewlyUnlockedMilestone({
+        previousTotalWords: 100,
+        newTotalWords: 90,
+        sessionWpm: 140,
+        streakDays: 1,
+        sessionCount: 1,
+      }),
+    ).toBeNull();
+
+    // 1. first-words (0 -> >0)
+    const firstWords = detectNewlyUnlockedMilestone({
+      previousTotalWords: 0,
+      newTotalWords: 14,
+      sessionWpm: 145,
+      streakDays: 1,
+      sessionCount: 1,
+    });
+    expect(firstWords).toEqual({
+      id: 'first-words',
+      emoji: '🎉',
+      title: 'First Voice Note!',
+      headline: 'Your voice just typed for you!',
+      funFact: 'That was 145 WPM — way faster than typing.',
+    });
+
+    const firstWordsZeroWpm = detectNewlyUnlockedMilestone({
+      previousTotalWords: 0,
+      newTotalWords: 5,
+      sessionWpm: 0,
+      streakDays: 1,
+      sessionCount: 1,
+    });
+    expect(firstWordsZeroWpm?.id).toBe('first-words');
+    expect(firstWordsZeroWpm?.funFact).toContain('Postcard & Comic Book');
+
+    // 2. postcard (crossing 50 words)
+    const postcard = detectNewlyUnlockedMilestone({
+      previousTotalWords: 42,
+      newTotalWords: 55,
+      sessionWpm: 140,
+      streakDays: 1,
+      sessionCount: 3,
+    });
+    expect(postcard).toEqual(
+      expect.objectContaining({
+        id: 'postcard',
+        emoji: '✉️',
+        title: 'Postcard Unlocked!',
+        headline: 'You already talked as much as a postcard!',
+      }),
+    );
+    expect(postcard?.funFact).toContain('55 words spoken');
+
+    // 3. comic-book (crossing 500 words — also checks highest crossed tier wins on big jump)
+    const comicBook = detectNewlyUnlockedMilestone({
+      previousTotalWords: 480,
+      newTotalWords: 515,
+      sessionWpm: 152,
+      streakDays: 3,
+      sessionCount: 12,
+    });
+    expect(comicBook).toEqual(
+      expect.objectContaining({
+        id: 'comic-book',
+        emoji: '💬',
+        title: 'Comic Book Unlocked!',
+        headline: 'You already talked as much as a comic book!',
+      }),
+    );
+    expect(comicBook?.funFact).toContain('515 words spoken');
+
+    const jumpedToComic = detectNewlyUnlockedMilestone({
+      previousTotalWords: 40,
+      newTotalWords: 520,
+      sessionWpm: 140,
+      streakDays: 2,
+      sessionCount: 2,
+    });
+    expect(jumpedToComic?.id).toBe('comic-book');
+
+    // 4. speed-burst (150+ WPM on every 5th session when no word tier is crossed)
+    const speedBurst = detectNewlyUnlockedMilestone({
+      previousTotalWords: 110,
+      newTotalWords: 130,
+      sessionWpm: 162,
+      streakDays: 2,
+      sessionCount: 5,
+    });
+    expect(speedBurst).toEqual({
+      id: 'speed-burst',
+      emoji: '⚡',
+      title: 'Speed Demon!',
+      headline: 'You just spoke at 162 WPM!',
+      funFact: 'That is 3.6× faster than average typing speed.',
+    });
+
+    // Does not trigger speed-burst on non-multiple-of-5 sessions or under 150 WPM
+    expect(
+      detectNewlyUnlockedMilestone({
+        previousTotalWords: 110,
+        newTotalWords: 130,
+        sessionWpm: 162,
+        streakDays: 2,
+        sessionCount: 4,
+      }),
+    ).toBeNull();
+    expect(
+      detectNewlyUnlockedMilestone({
+        previousTotalWords: 110,
+        newTotalWords: 130,
+        sessionWpm: 149,
+        streakDays: 2,
+        sessionCount: 5,
+      }),
+    ).toBeNull();
+
+    // 5. Mini 250-word check-in between major milestones
+    const checkIn250 = detectNewlyUnlockedMilestone({
+      previousTotalWords: 240,
+      newTotalWords: 260,
+      sessionWpm: 130,
+      streakDays: 2,
+      sessionCount: 3,
+    });
+    expect(checkIn250?.id).toBe('words-250');
+    expect(checkIn250?.title).toBe('260 Words!');
+  });
+
+  it('OverlayApp renders the bottom Milestone Celebration Banner when lastOutcome.milestoneUnlocked is present and hides it when absent or dismissed', async () => {
+    const unlockedComic = detectNewlyUnlockedMilestone({
+      previousTotalWords: 485,
+      newTotalWords: 515,
+      sessionWpm: 152,
+      streakDays: 4,
+      sessionCount: 12,
+    });
+    expect(unlockedComic?.id).toBe('comic-book');
+
+    const outcomeWithMilestone: LastDictationOutcome = {
+      text: 'Ship Open Flow 0.5.0 with local AI and milestone banners.',
+      injected: true,
+      wpm: 152,
+      wordCount: 10,
+      totalWords: 515,
+      averageWpm: 148,
+      streakDays: 4,
+      milestoneUnlocked: unlockedComic,
+      timestamp: 1734720000000,
+    };
+
+    // 1. Controlled Bottom Pill with milestoneUnlocked -> renders celebration banner + outcome card
+    const { container, rerender, unmount } = render(
+      <OverlayApp
+        position="bottom"
+        state={{
+          status: 'done',
+          transcript: outcomeWithMilestone.text,
+          lastOutcome: outcomeWithMilestone,
+        }}
+      />,
+    );
+
+    const rootEl = container.querySelector('.of-overlay-root');
+    expect(rootEl).toHaveAttribute('data-bar-position', 'bottom');
+    expect(rootEl).toHaveAttribute('data-has-milestone', 'true');
+
+    const banner = screen.getByRole('region', {
+      name: /milestone unlocked: comic book unlocked!/i,
+    });
+    expect(banner).toHaveClass('of-milestone-banner');
+    expect(banner).toHaveTextContent('💬');
+    expect(banner).toHaveTextContent('Comic Book Unlocked!');
+    expect(banner).toHaveTextContent('Milestone');
+    expect(banner).toHaveTextContent('You already talked as much as a comic book!');
+    expect(banner).toHaveTextContent('515 words spoken');
+
+    const outcomeCard = screen.getByRole('region', { name: /latest transcription/i });
+    expect(outcomeCard).toHaveClass('of-outcome-card--with-milestone');
+    expect(outcomeCard).toHaveTextContent('Pasted ✓ · 152 WPM');
+    expect(outcomeCard).toHaveTextContent(outcomeWithMilestone.text);
+
+    // 2. Without milestoneUnlocked -> banner disappears while outcome card remains
+    rerender(
+      <OverlayApp
+        position="bottom"
+        state={{
+          status: 'done',
+          transcript: outcomeWithMilestone.text,
+          lastOutcome: {
+            ...outcomeWithMilestone,
+            milestoneUnlocked: null,
+            timestamp: outcomeWithMilestone.timestamp + 1000,
+          },
+        }}
+      />,
+    );
+    expect(rootEl).not.toHaveAttribute('data-has-milestone', 'true');
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: /latest transcription/i })).not.toHaveClass(
+      'of-outcome-card--with-milestone',
+    );
+    unmount();
+
+    // 3. Uncontrolled mode via window.openflow.events.onStateChanged pops up celebration banner & dismisses cleanly
+    let stateChangedListener: ((payload: unknown) => void) | undefined;
+    (window as unknown as Record<string, unknown>).openflow = {
+      app: {
+        getState: vi.fn(async () => ({ status: 'idle' })),
+      },
+      settings: {
+        get: vi.fn(async () => ({
+          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
+        })),
+      },
+      events: {
+        onStateChanged: (cb: (payload: unknown) => void) => {
+          stateChangedListener = cb;
+          return () => {
+            stateChangedListener = undefined;
+          };
+        },
+        onAudioLevel: vi.fn(() => () => undefined),
+        onPartialTranscript: vi.fn(() => () => undefined),
+        onTranscriptCreated: vi.fn(() => () => undefined),
+        onSettingsChanged: vi.fn(() => () => undefined),
+        onError: vi.fn(() => () => undefined),
+      },
+    };
+
+    const firstWordsMilestone = detectNewlyUnlockedMilestone({
+      previousTotalWords: 0,
+      newTotalWords: 9,
+      sessionWpm: 165,
+      streakDays: 1,
+      sessionCount: 1,
+    });
+
+    render(<OverlayApp initialState={{ status: 'idle' }} position="bottom" />);
+
+    act(() => {
+      stateChangedListener?.({
+        status: 'idle',
+        lastOutcome: {
+          text: 'Hello from my very first Open Flow voice note.',
+          injected: true,
+          wpm: 165,
+          wordCount: 9,
+          totalWords: 9,
+          averageWpm: 165,
+          streakDays: 1,
+          milestoneUnlocked: firstWordsMilestone,
+          timestamp: Date.now(),
+        },
+      });
+    });
+
+    const liveBanner = screen.getByRole('region', {
+      name: /milestone unlocked: first voice note!/i,
+    });
+    expect(liveBanner).toHaveTextContent('🎉');
+    expect(liveBanner).toHaveTextContent('Your voice just typed for you!');
+    expect(liveBanner).toHaveTextContent('165 WPM');
+
+    fireEvent.click(screen.getByRole('button', { name: /dismiss transcript/i }));
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+
+    delete (window as unknown as Record<string, unknown>).openflow;
+  });
+
   it('renders the HomeView Milestone & Fun Stats Card with Comic Book progress, speed, espressos, and Bottom Bar badge', () => {
     render(
       <HomeView
@@ -1446,7 +2297,7 @@ describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
     expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Bottom Bar');
   });
 
-  it('configures webShim v0.4.0 Bottom Pill defaults and populates appState.lastOutcome after web dictation', async () => {
+  it('configures webShim v0.5.0 defaults, supports localAi.test, and populates appState.lastOutcome + milestoneUnlocked after web dictation', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/api/transcribe')) {
@@ -1484,14 +2335,30 @@ describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
 
     try {
       const version = await shim.invoke(IPC_CHANNELS.APP_GET_VERSION);
-      expect(version).toBe('0.4.0');
+      expect(version).toBe('0.5.0');
 
       const settings = await shim.settings.get();
       expect(settings.general.overlayPosition).toBe('bottom');
       expect(settings.general.notchStyle).toBe('pill');
       expect(settings.general.overlayAlwaysVisible).toBe(true);
+      expect(settings.hotkeys.pushToTalk).toBe('Control');
+      expect(settings.hotkeys.toggleDictation).toBe('DoubleControl');
       expect(settings.hotkeys.mouseButton).toBe('');
       expect(settings.hotkeys.mouseSendButton).toBe('');
+      expect(settings.transcription.sttProvider).toBe('whisper-local');
+      expect(settings.formatting.llmProvider).toBe('local');
+      expect(settings.formatting.localAiKeywords).toEqual([]);
+      expect(settings.formatting.localAiTranslateTo).toBe('none');
+
+      // Exercise localAi.test through webShim
+      const aiRes = await shim.localAi.test({
+        text: 'um send the orca update to kazaar',
+        keywords: ['Orca', 'Kazaar'],
+        style: 'natural',
+      });
+      expect(aiRes.ok).toBe(true);
+      expect(aiRes.engine).toBe('local-rules');
+      expect(aiRes.output).toBe('Send the Orca update to Kazaar.');
 
       await shim.dictation.start({ mode: 'toggle' });
       const pcm = new Int16Array(1600);
@@ -1520,13 +2387,20 @@ describe('Fun Milestones, Home Showcase & WebShim v0.4.0', () => {
       expect(state.lastOutcome?.wpm).toBeGreaterThan(0);
       expect(state.lastOutcome?.averageWpm).toBeGreaterThan(0);
       expect(state.lastOutcome?.streakDays).toBeGreaterThanOrEqual(1);
+      expect(state.lastOutcome?.milestoneUnlocked).toEqual(
+        expect.objectContaining({
+          id: 'first-words',
+          emoji: '🎉',
+          title: 'First Voice Note!',
+        }),
+      );
     } finally {
       shim.dispose();
     }
   });
 });
 
-describe('v0.4.0 TransformView & CallsView Regressions', () => {
+describe('v0.5.0 TransformView & CallsView Regressions', () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -1600,7 +2474,7 @@ describe('v0.4.0 TransformView & CallsView Regressions', () => {
     expect(screen.getByRole('button', { name: /try “meeting summary”/i })).toBeInTheDocument();
 
     fireEvent.change(speechInput, {
-      target: { value: 'meeting summary ship v0.4.0 and share mac installer' },
+      target: { value: 'meeting summary ship v0.5.0 and share mac installer' },
     });
     expect(screen.getByTestId('transform-changed-badge')).toHaveTextContent(
       /changed by keyword: “meeting summary”/i,
@@ -1626,7 +2500,7 @@ describe('v0.4.0 TransformView & CallsView Regressions', () => {
             speakerLabel: 'You',
             startMs: 0,
             endMs: 3000,
-            text: 'Let us ship Open Flow 0.4.0 today.',
+            text: 'Let us ship Open Flow 0.5.0 today.',
           },
         ],
       },
@@ -1740,6 +2614,6 @@ describe('v0.4.0 TransformView & CallsView Regressions', () => {
     expect(screen.getByRole('status')).toHaveTextContent(
       /listening for zoom, meet, teams, slack, facetime/i,
     );
-    expect(screen.getByText('Let us ship Open Flow 0.4.0 today.')).toBeInTheDocument();
+    expect(screen.getByText('Let us ship Open Flow 0.5.0 today.')).toBeInTheDocument();
   });
 });

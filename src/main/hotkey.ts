@@ -251,6 +251,15 @@ const NATIVE_TRIGGER_KEY_ALIASES: Record<string, string> = {
   mousethumb: 'Mouse6',
   thumbbutton: 'Mouse6',
   mouse7: 'Mouse7',
+  mouse8: 'Mouse8',
+  mouse9: 'Mouse9',
+  mouse10: 'Mouse10',
+  mouse11: 'Mouse11',
+  mouse12: 'Mouse12',
+  mouse13: 'Mouse13',
+  mouse14: 'Mouse14',
+  mouse15: 'Mouse15',
+  mouse16: 'Mouse16',
 };
 
 const NATIVE_ONLY_CANONICAL_TOKENS = new Set<string>([
@@ -321,6 +330,31 @@ export function normalizeAccelerator(rawAccelerator: string): string {
   const trimmed = rawAccelerator.trim();
   if (!trimmed) {
     throw new Error('Accelerator cannot be empty.');
+  }
+
+  // Support Double<Key> native hands-free triggers (e.g. "DoubleControl", "DoubleFn",
+  // "DoubleAlt", "DoubleRightAlt", "DoubleCommand", "DoubleShift", "DoubleSpace",
+  // "DoubleMouse4".."DoubleMouse16", "DoubleMouseMiddle").
+  if (/^double[\s+_-]*$/i.test(trimmed)) {
+    throw new Error(
+      `Invalid accelerator "${rawAccelerator}": double-press trigger must target a single key or mouse button.`,
+    );
+  }
+  const doubleMatch = /^double(?:[\s+_-]+)?(.+)$/i.exec(trimmed);
+  if (doubleMatch) {
+    const innerRaw = doubleMatch[1]!.trim();
+    if (!innerRaw || /^double/i.test(innerRaw) || innerRaw.includes('+')) {
+      throw new Error(
+        `Invalid accelerator "${rawAccelerator}": double-press trigger must target a single key or mouse button.`,
+      );
+    }
+    const innerNormalized = normalizeAccelerator(innerRaw);
+    if (innerNormalized.includes('+') || innerNormalized.startsWith('Double')) {
+      throw new Error(
+        `Invalid accelerator "${rawAccelerator}": double-press trigger must target a single key or mouse button.`,
+      );
+    }
+    return `Double${innerNormalized}`;
   }
 
   // Preserve '+' only when used as a literal trailing key token (e.g. "CommandOrControl++").
@@ -421,6 +455,10 @@ export function isNativeOnlyTrigger(accelerator: string): boolean {
     return false;
   }
 
+  if (normalized.startsWith('Double')) {
+    return true;
+  }
+
   const tokens = normalized.endsWith('++')
     ? [...normalized.slice(0, -2).split('+'), '+']
     : normalized.split('+');
@@ -442,6 +480,40 @@ export function isNativeOnlyTrigger(accelerator: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Returns the base key/button name for a `Double<Key>` trigger (e.g. `'DoubleControl'` -> `'Control'`),
+ * or `null` if the trigger is not a double-press trigger.
+ */
+export function getDoubleTriggerBase(accelerator: string): string | null {
+  if (typeof accelerator !== 'string' || !accelerator.trim()) {
+    return null;
+  }
+  try {
+    const normalized = normalizeAccelerator(accelerator);
+    if (normalized.startsWith('Double') && normalized.length > 6) {
+      return normalized.slice(6);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns `true` when the trigger is a single mouse button (`MouseMiddle`, `Mouse4`..`Mouse16`).
+ */
+export function isMouseTrigger(accelerator: string): boolean {
+  if (typeof accelerator !== 'string' || !accelerator.trim()) {
+    return false;
+  }
+  try {
+    const normalized = normalizeAccelerator(accelerator);
+    return normalized === 'MouseMiddle' || /^Mouse([4-9]|[1-9]\d+)$/.test(normalized);
+  } catch {
+    return false;
+  }
 }
 
 /**
