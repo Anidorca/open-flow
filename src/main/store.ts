@@ -40,6 +40,7 @@ export interface AppSettings {
   launchAtLogin: boolean;
   showDockIcon: boolean;
   showFloatingWidget: boolean;
+  overlayAlwaysVisible?: boolean;
   overlayPosition?: OverlayPosition;
   notchStyle?: NotchStyle;
   soundEffectsEnabled: boolean;
@@ -84,8 +85,9 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   launchAtLogin: false,
   showDockIcon: true,
   showFloatingWidget: true,
-  overlayPosition: 'top',
-  notchStyle: 'notch',
+  overlayAlwaysVisible: true,
+  overlayPosition: 'bottom',
+  notchStyle: 'pill',
   soundEffectsEnabled: true,
   theme: 'system',
 
@@ -204,6 +206,12 @@ export interface HistoryStats {
   totalDurationMs: number;
   starredCount: number;
   topApps: Array<{ appName: string; count: number }>;
+}
+
+export interface StoreStats extends HistoryStats {
+  totalTranscripts: number;
+  averageWpm: number;
+  streakDays: number;
 }
 
 export interface DictionaryEntry {
@@ -1099,6 +1107,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function toLocalDayKey(timestamp: number): string {
+  const d = new Date(timestamp);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function computeDailyStreakDays(entries: readonly HistoryEntry[], now = Date.now()): number {
+  if (entries.length === 0) {
+    return 0;
+  }
+  const activeDays = new Set<string>();
+  for (const entry of entries) {
+    if (Number.isFinite(entry.createdAt)) {
+      activeDays.add(toLocalDayKey(entry.createdAt));
+    }
+  }
+  if (activeDays.size === 0) {
+    return 0;
+  }
+  const cursor = new Date(now);
+  cursor.setHours(12, 0, 0, 0);
+  if (!activeDays.has(toLocalDayKey(cursor.getTime()))) {
+    cursor.setDate(cursor.getDate() - 1);
+    if (!activeDays.has(toLocalDayKey(cursor.getTime()))) {
+      return 0;
+    }
+  }
+  let streak = 0;
+  while (activeDays.has(toLocalDayKey(cursor.getTime()))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
 function sanitizeSettings(raw: unknown): AppSettings {
   const input = isRecord(raw) ? raw : {};
   const rawApiKeys = isRecord(input.apiKeys) ? input.apiKeys : {};
@@ -1113,7 +1158,14 @@ function sanitizeSettings(raw: unknown): AppSettings {
   return {
     launchAtLogin: normalizeBoolean(input.launchAtLogin, DEFAULT_SETTINGS.launchAtLogin),
     showDockIcon: normalizeBoolean(input.showDockIcon, DEFAULT_SETTINGS.showDockIcon),
-    showFloatingWidget: normalizeBoolean(input.showFloatingWidget, DEFAULT_SETTINGS.showFloatingWidget),
+    showFloatingWidget: normalizeBoolean(
+      input.showFloatingWidget !== undefined ? input.showFloatingWidget : input.overlayAlwaysVisible,
+      DEFAULT_SETTINGS.showFloatingWidget,
+    ),
+    overlayAlwaysVisible: normalizeBoolean(
+      input.overlayAlwaysVisible !== undefined ? input.overlayAlwaysVisible : input.showFloatingWidget,
+      DEFAULT_SETTINGS.overlayAlwaysVisible ?? DEFAULT_SETTINGS.showFloatingWidget,
+    ),
     overlayPosition:
       input.overlayPosition === 'top' ||
       input.overlayPosition === 'bottom' ||
@@ -2215,9 +2267,18 @@ export class LocalStore {
     const { settingsPath } = await this.getStorePaths();
 
     return this.enqueueFileTask(settingsPath, async () => {
+      const syncedPatch: Partial<AppSettings> = { ...patch };
+      if (patch.overlayAlwaysVisible !== undefined && patch.showFloatingWidget === undefined) {
+        syncedPatch.showFloatingWidget = patch.overlayAlwaysVisible;
+      } else if (
+        patch.showFloatingWidget !== undefined &&
+        patch.overlayAlwaysVisible === undefined
+      ) {
+        syncedPatch.overlayAlwaysVisible = patch.showFloatingWidget;
+      }
       const merged: AppSettings = sanitizeSettings({
         ...this.settings,
-        ...patch,
+        ...syncedPatch,
         apiKeys: patch.apiKeys !== undefined ? patch.apiKeys : this.settings.apiKeys,
         extensions:
           patch.extensions !== undefined
@@ -2506,6 +2567,19 @@ export class LocalStore {
       totalDurationMs,
       starredCount,
       topApps,
+    };
+  }
+
+  public async getStats(): Promise<StoreStats> {
+    const historyStats = await this.getHistoryStats();
+    const minutes = historyStats.totalDurationMs > 0 ? historyStats.totalDurationMs / 60_000 : 0;
+    const averageWpm = minutes > 0 ? Math.round(historyStats.totalWords / minutes) : 0;
+    const streakDays = computeDailyStreakDays(this.history);
+    return {
+      ...historyStats,
+      totalTranscripts: historyStats.totalEntries,
+      averageWpm,
+      streakDays,
     };
   }
 

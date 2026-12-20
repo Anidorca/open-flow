@@ -102,6 +102,19 @@ export interface AppError {
   timestamp: number;
 }
 
+/** Summary of the most recent dictation outcome for the floating bottom pill popup card. */
+export interface LastDictationOutcome {
+  text: string;
+  injected: boolean;
+  reason?: string;
+  wpm: number;
+  wordCount: number;
+  totalWords: number;
+  averageWpm: number;
+  streakDays: number;
+  timestamp: number;
+}
+
 /** Live application state synchronized from main to renderer windows. */
 export interface AppState {
   status: DictationStatus;
@@ -114,6 +127,7 @@ export interface AppState {
   activeApp: ActiveAppContext | null;
   permissions: PermissionsState;
   lastTranscript: TranscriptItem | null;
+  lastOutcome?: LastDictationOutcome | null;
   activeCallId?: string | null;
   activeStyleCategory?: StyleCategory;
   error: AppError | null;

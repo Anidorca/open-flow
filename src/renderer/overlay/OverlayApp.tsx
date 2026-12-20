@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IPC_CHANNELS,
   type AudioChunk,
+  type DictationStartOptions,
+  type LastDictationOutcome,
   type NotchStyle,
   type OverlayPosition,
 } from '../../shared/types';
+import { buildMilestoneSummary } from '../../shared/milestones';
 import {
   computeWaveformFromAnalyser,
   computeWaveformFromTimeDomain,
@@ -35,6 +38,8 @@ export interface OverlayState {
   errorMessage?: string;
   /** Optional label override shown in the listening state. */
   modeLabel?: string;
+  /** Optional rich outcome summary for the floating bottom pill transcript/milestone card. */
+  lastOutcome?: LastDictationOutcome | null;
 }
 
 /** Props for {@link OverlayApp}. */
@@ -66,7 +71,9 @@ type Unsubscribe = () => void;
 interface DictationBridge {
   getState?: () => Promise<unknown>;
   cancel?: () => Promise<void> | void;
-  start?: () => Promise<void> | void;
+  start?: (options?: DictationStartOptions) => Promise<void> | void;
+  stop?: () => Promise<unknown> | void;
+  toggle?: (options?: DictationStartOptions) => Promise<void> | void;
   onStateChange?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   onAudioLevel?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   onTranscript?: (cb: (payload: unknown) => void) => Unsubscribe | void;
@@ -154,6 +161,11 @@ const EMA_PREV_WEIGHT = 0.85;
 const EMA_NEXT_WEIGHT = 0.15;
 const MAX_TRANSCRIPT_PREVIEW_CHARS = 72;
 const DONE_AUTO_MORPH_MS = 2200;
+const OUTCOME_CARD_AUTO_DISMISS_MS = 9000;
+const OUTCOME_CARD_TICK_MS = 100;
+const OUTCOME_RING_RADIUS = 9.5;
+const OUTCOME_RING_CIRCUMFERENCE = 2 * Math.PI * OUTCOME_RING_RADIUS;
+const COPIED_FEEDBACK_MS = 1800;
 const DEFAULT_STATE: OverlayState = { status: 'listening' };
 const CAPTURE_SAMPLE_RATE = 16_000;
 const CAPTURE_SILENCE_RMS_THRESHOLD = 0.015;
@@ -567,6 +579,120 @@ function StatusGlyph({ status }: { status: OverlayStatus }): React.ReactElement 
   }
 }
 
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+function toNonNegativeNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return fallback;
+}
+
+function parseLastOutcome(raw: unknown): LastDictationOutcome | null {
+  if (!isRecord(raw) || typeof raw.text !== 'string') return null;
+  const text = raw.text.trim();
+  if (!text) return null;
+
+  const fallbackWords = countWords(text);
+  const wordCount = Math.round(toNonNegativeNumber(raw.wordCount, fallbackWords));
+  const wpm = Math.round(toNonNegativeNumber(raw.wpm, 0));
+  const totalWords = Math.round(toNonNegativeNumber(raw.totalWords, wordCount));
+  const averageWpm = Math.round(toNonNegativeNumber(raw.averageWpm, wpm));
+  const streakDays = Math.round(toNonNegativeNumber(raw.streakDays, 0));
+  const timestamp =
+    typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp)
+      ? raw.timestamp
+      : Date.now();
+
+  return {
+    text,
+    injected: raw.injected === true,
+    ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+    wpm,
+    wordCount,
+    totalWords,
+    averageWpm,
+    streakDays,
+    timestamp,
+  };
+}
+
+function buildOutcomeFromTranscriptItem(
+  raw: unknown,
+  fallbackInjected = false,
+): LastDictationOutcome | null {
+  if (!isRecord(raw)) return null;
+  const rawText =
+    typeof raw.formattedText === 'string' && raw.formattedText.trim().length > 0
+      ? raw.formattedText
+      : typeof raw.rawText === 'string' && raw.rawText.trim().length > 0
+        ? raw.rawText
+        : typeof raw.text === 'string'
+          ? raw.text
+          : '';
+  const text = rawText.trim();
+  if (!text) return null;
+
+  const fallbackWords = countWords(text);
+  const wordCount = Math.round(toNonNegativeNumber(raw.wordCount, fallbackWords));
+  const wpm = Math.round(toNonNegativeNumber(raw.wpm, 0));
+  const injected = typeof raw.injected === 'boolean' ? raw.injected : fallbackInjected;
+  const timestamp =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+      ? raw.createdAt
+      : typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp)
+        ? raw.timestamp
+        : Date.now();
+
+  return {
+    text,
+    injected,
+    ...(typeof raw.error === 'string' && raw.error ? { reason: raw.error } : {}),
+    wpm,
+    wordCount,
+    totalWords: wordCount,
+    averageWpm: wpm,
+    streakDays: 0,
+    timestamp,
+  };
+}
+
+function getOutcomeKey(outcome: LastDictationOutcome): string {
+  return `${outcome.timestamp}:${outcome.text}`;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea copy.
+    }
+  }
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function CloseIcon(): React.ReactElement {
   return (
     <svg
@@ -575,11 +701,70 @@ function CloseIcon(): React.ReactElement {
       viewBox="0 0 12 12"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.75"
+      strokeWidth="1.9"
       strokeLinecap="round"
       aria-hidden="true"
     >
       <path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" />
+    </svg>
+  );
+}
+
+function CheckIcon(): React.ReactElement {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.75 7.25 5.65 10.15 11.25 4.15" />
+    </svg>
+  );
+}
+
+function MicIcon(): React.ReactElement {
+  return (
+    <svg
+      className="of-mic-icon"
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5.75" y="2" width="4.5" height="7.25" rx="2.25" fill="currentColor" stroke="none" />
+      <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0" />
+      <path d="M8 12v2.25" />
+      <path d="M6 14.25h4" />
+    </svg>
+  );
+}
+
+function MiniWaveformIcon(): React.ReactElement {
+  return (
+    <svg
+      className="of-outcome-wave-icon"
+      width="18"
+      height="16"
+      viewBox="0 0 18 16"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <rect x="1.5" y="5.5" width="2" height="5" rx="1" />
+      <rect x="5" y="3.5" width="2" height="9" rx="1" />
+      <rect x="8.5" y="1.5" width="2" height="13" rx="1" />
+      <rect x="12" y="3.5" width="2" height="9" rx="1" />
+      <rect x="15.5" y="5.5" width="2" height="5" rx="1" />
     </svg>
   );
 }
@@ -608,12 +793,18 @@ export function OverlayApp({
   const [internalState, setInternalState] = useState<OverlayState>(
     () => initialState ?? DEFAULT_STATE,
   );
-  const [hydratedPosition, setHydratedPosition] = useState<OverlayPosition>('top');
+  const [hydratedPosition, setHydratedPosition] = useState<OverlayPosition>('bottom');
   const [hydratedNotchStyle, setHydratedNotchStyle] = useState<NotchStyle | undefined>(undefined);
-  const [hydratedAlwaysVisible, setHydratedAlwaysVisible] = useState<boolean>(false);
+  const [hydratedAlwaysVisible, setHydratedAlwaysVisible] = useState<boolean>(true);
 
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [phaseStep, setPhaseStep] = useState<number>(0);
+  const [isPillHovered, setIsPillHovered] = useState<boolean>(false);
+  const [cardOutcome, setCardOutcome] = useState<LastDictationOutcome | null>(null);
+  const [cardRemainingMs, setCardRemainingMs] = useState<number>(OUTCOME_CARD_AUTO_DISMISS_MS);
+  const [isCardHovered, setIsCardHovered] = useState<boolean>(false);
+  const [copied, setCopied] = useState<boolean>(false);
+  const [controlledDismissedKey, setControlledDismissedKey] = useState<string | null>(null);
 
   const listenStartedAtRef = useRef<number | null>(null);
   const emaScalesRef = useRef<number[] | null>(null);
@@ -621,7 +812,25 @@ export function OverlayApp({
   const lastRawScalesRef = useRef<number[] | null>(null);
   const doneLingerUntilRef = useRef<number>(0);
   const doneTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const isInteractiveRef = useRef<boolean>(false);
+  const pillHoveredRef = useRef<boolean>(false);
+  const cardHoveredRef = useRef<boolean>(false);
+  const prevStatusRef = useRef<OverlayStatus>(initialState?.status ?? DEFAULT_STATE.status);
+  const lastTranscriptMetaRef = useRef<{ id: string; text: string } | null>(null);
+  const activeCardMetaRef = useRef<{
+    key: string;
+    text: string;
+    openedAt: number;
+    source: 'outcome' | 'transcript';
+  } | null>(null);
+  const dismissedCardMetaRef = useRef<{
+    key: string;
+    text: string;
+    dismissedAt: number;
+  } | null>(null);
+  const seenOutcomeKeyRef = useRef<string | null>(null);
+  const seenTranscriptKeyRef = useRef<string | null>(null);
   const audioSettingsRef = useRef<HydratedAudioSettings>({});
   const barCountRef = useRef<number>(barCount);
   barCountRef.current = barCount;
@@ -641,6 +850,7 @@ export function OverlayApp({
   const activeNotchStyle: NotchStyle =
     controlledNotchStyle ?? hydratedNotchStyle ?? (activePosition === 'top' ? 'notch' : 'pill');
   const showIdle = controlledShowIdle ?? hydratedAlwaysVisible;
+  const isBottomPill = activePosition === 'bottom';
 
   const setOverlayInteractive = useCallback((interactive: boolean) => {
     if (typeof window === 'undefined') return;
@@ -665,30 +875,167 @@ export function OverlayApp({
 
   const handlePillMouseEnter = useCallback(() => {
     if (status === 'idle' && !showIdle) return;
+    pillHoveredRef.current = true;
+    setIsPillHovered(true);
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive, showIdle, status]);
+
+  const handlePillMouseMove = useCallback(() => {
+    if (status === 'idle' && !showIdle) return;
+    if (!pillHoveredRef.current) {
+      pillHoveredRef.current = true;
+      setIsPillHovered(true);
+    }
     setOverlayInteractive(true);
   }, [setOverlayInteractive, showIdle, status]);
 
   const handlePillMouseLeave = useCallback(() => {
-    setOverlayInteractive(false);
-  }, [setOverlayInteractive]);
-
-  // Always release click-through when entering idle state so a hidden or shrunk pill never traps clicks.
-  useEffect(() => {
-    if (status === 'idle') {
+    pillHoveredRef.current = false;
+    setIsPillHovered(false);
+    if (!cardHoveredRef.current) {
       setOverlayInteractive(false);
     }
-  }, [setOverlayInteractive, status]);
+  }, [setOverlayInteractive]);
+
+  const handleCardMouseEnter = useCallback(() => {
+    cardHoveredRef.current = true;
+    setIsCardHovered(true);
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive]);
+
+  const handleCardMouseMove = useCallback(() => {
+    if (!cardHoveredRef.current) {
+      cardHoveredRef.current = true;
+      setIsCardHovered(true);
+    }
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive]);
+
+  const handleCardMouseLeave = useCallback(() => {
+    cardHoveredRef.current = false;
+    setIsCardHovered(false);
+    if (!pillHoveredRef.current) {
+      setOverlayInteractive(false);
+    }
+  }, [setOverlayInteractive]);
+
+  // Release pill click-through when shrinking from a wide state into idle so clicks are never trapped.
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = status;
+    if (status === 'idle') {
+      const shrunkFromWideState =
+        !showIdle ||
+        prevStatus === 'listening' ||
+        prevStatus === 'transcribing' ||
+        prevStatus === 'error' ||
+        (!isBottomPill && prevStatus === 'done');
+      if (shrunkFromWideState) {
+        pillHoveredRef.current = false;
+        setIsPillHovered(false);
+        if (!cardHoveredRef.current) {
+          setOverlayInteractive(false);
+        }
+      }
+    }
+  }, [isBottomPill, setOverlayInteractive, showIdle, status]);
 
   // Reset overlay mouse pass-through on blur or unmount.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
-    const onBlur = () => setOverlayInteractive(false);
+    const onBlur = () => {
+      pillHoveredRef.current = false;
+      cardHoveredRef.current = false;
+      setIsPillHovered(false);
+      setIsCardHovered(false);
+      setOverlayInteractive(false);
+    };
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('blur', onBlur);
+      pillHoveredRef.current = false;
+      cardHoveredRef.current = false;
       setOverlayInteractive(false);
     };
   }, [setOverlayInteractive]);
+
+  const clearCopiedTimer = useCallback(() => {
+    if (copiedTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearCopiedTimer();
+    };
+  }, [clearCopiedTimer]);
+
+  const clearOutcomeCard = useCallback(() => {
+    activeCardMetaRef.current = null;
+    setCardOutcome(null);
+    setCopied(false);
+    clearCopiedTimer();
+    cardHoveredRef.current = false;
+    setIsCardHovered(false);
+    if (!pillHoveredRef.current) {
+      setOverlayInteractive(false);
+    }
+  }, [clearCopiedTimer, setOverlayInteractive]);
+
+  const openOutcomeCard = useCallback(
+    (incoming: LastDictationOutcome, source: 'outcome' | 'transcript') => {
+      const key = getOutcomeKey(incoming);
+      if (source === 'outcome' && seenOutcomeKeyRef.current === key) {
+        return;
+      }
+      if (source === 'transcript' && seenTranscriptKeyRef.current === key) {
+        return;
+      }
+
+      const now = Date.now();
+      const dismissed = dismissedCardMetaRef.current;
+      if (dismissed && dismissed.text === incoming.text && now - dismissed.dismissedAt < 5000) {
+        if (source === 'outcome') seenOutcomeKeyRef.current = key;
+        else seenTranscriptKeyRef.current = key;
+        return;
+      }
+
+      const currentMeta = activeCardMetaRef.current;
+      if (currentMeta && currentMeta.text === incoming.text && now - currentMeta.openedAt < 5000) {
+        if (source === 'outcome') {
+          seenOutcomeKeyRef.current = key;
+          activeCardMetaRef.current = {
+            key,
+            text: incoming.text,
+            openedAt: currentMeta.openedAt,
+            source: 'outcome',
+          };
+          // Seamlessly upgrade stats (totalWords, averageWpm, streakDays, injected) without restarting countdown.
+          setCardOutcome(incoming);
+        } else {
+          seenTranscriptKeyRef.current = key;
+        }
+        return;
+      }
+
+      if (source === 'outcome') seenOutcomeKeyRef.current = key;
+      else seenTranscriptKeyRef.current = key;
+
+      activeCardMetaRef.current = {
+        key,
+        text: incoming.text,
+        openedAt: now,
+        source,
+      };
+      clearCopiedTimer();
+      setCopied(false);
+      setCardOutcome(incoming);
+      setCardRemainingMs(OUTCOME_CARD_AUTO_DISMISS_MS);
+    },
+    [clearCopiedTimer],
+  );
 
   const canCancel = Boolean(onCancel) || isUncontrolled;
   const canRetry = Boolean(onRetry) || isUncontrolled;
@@ -849,6 +1196,42 @@ export function OverlayApp({
     const handleStatePayload = (payload: unknown) => {
       if (!isMounted) return;
       const parsed = parseOverlayPayload(payload);
+      const incomingOutcome = isRecord(payload) ? parseLastOutcome(payload.lastOutcome) : null;
+      if (
+        isRecord(payload) &&
+        isRecord(payload.lastTranscript) &&
+        typeof payload.lastTranscript.id === 'string' &&
+        typeof payload.lastTranscript.formattedText === 'string'
+      ) {
+        lastTranscriptMetaRef.current = {
+          id: payload.lastTranscript.id,
+          text: payload.lastTranscript.formattedText.trim(),
+        };
+      }
+      if (!parsed && !incomingOutcome) return;
+
+      const nextStatus = parsed?.status;
+      if (nextStatus === 'listening' || nextStatus === 'transcribing' || nextStatus === 'error') {
+        clearOutcomeCard();
+      } else if (incomingOutcome) {
+        openOutcomeCard(incomingOutcome, 'outcome');
+      } else if (nextStatus === 'done') {
+        const wasInjecting =
+          isRecord(payload) && (payload.status === 'injecting' || payload.status === 'inserting');
+        const transcriptOutcome =
+          isRecord(payload) && isRecord(payload.lastTranscript)
+            ? buildOutcomeFromTranscriptItem(payload.lastTranscript, wasInjecting)
+            : parsed?.transcript?.trim()
+              ? buildOutcomeFromTranscriptItem(
+                  { formattedText: parsed.transcript, injected: wasInjecting },
+                  wasInjecting,
+                )
+              : null;
+        if (transcriptOutcome) {
+          openOutcomeCard(transcriptOutcome, 'transcript');
+        }
+      }
+
       if (!parsed) return;
 
       // When main emits `idle` with `lastTranscript` milliseconds after `transcript-created`,
@@ -905,6 +1288,13 @@ export function OverlayApp({
           : typeof item.rawText === 'string'
             ? item.rawText
             : undefined;
+      if (typeof item.id === 'string' && text?.trim()) {
+        lastTranscriptMetaRef.current = { id: item.id, text: text.trim() };
+      }
+      const outcome = buildOutcomeFromTranscriptItem(item, false);
+      if (outcome) {
+        openOutcomeCard(outcome, 'transcript');
+      }
       if (text) {
         doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
         applyPatch({ status: 'done', transcript: text });
@@ -937,6 +1327,15 @@ export function OverlayApp({
           if (!isMounted || !isRecord(event)) return;
           const text = typeof event.text === 'string' ? event.text : undefined;
           if (event.isFinal === true) {
+            if (text?.trim()) {
+              const outcome = buildOutcomeFromTranscriptItem(
+                { formattedText: text, injected: event.injected === true },
+                false,
+              );
+              if (outcome) {
+                openOutcomeCard(outcome, 'transcript');
+              }
+            }
             doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
             applyPatch({ status: 'done', ...(text !== undefined ? { transcript: text } : {}) });
           } else if (text) {
@@ -949,6 +1348,7 @@ export function OverlayApp({
           if (!isMounted) return;
           doneLingerUntilRef.current = 0;
           clearDoneTimer();
+          clearOutcomeCard();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           } else if (typeof err === 'string') {
@@ -984,6 +1384,7 @@ export function OverlayApp({
           if (!isMounted) return;
           doneLingerUntilRef.current = 0;
           clearDoneTimer();
+          clearOutcomeCard();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           }
@@ -1011,6 +1412,7 @@ export function OverlayApp({
           if (!isMounted) return;
           doneLingerUntilRef.current = 0;
           clearDoneTimer();
+          clearOutcomeCard();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           }
@@ -1097,7 +1499,7 @@ export function OverlayApp({
       window.removeEventListener('open-flow:audio-level', onCustomLevelEvent);
       window.removeEventListener('message', onWindowMessage);
     };
-  }, [applyPatch, clearDoneTimer, controlledState]);
+  }, [applyPatch, clearDoneTimer, clearOutcomeCard, controlledState, openOutcomeCard]);
 
   // Electron global audio capture: the Overlay window stays alive in the background,
   // so it captures 16kHz mono PCM on `event:recording-start`, streams chunks to main
@@ -1631,20 +2033,208 @@ export function OverlayApp({
     [applyPatch, clearDoneTimer, isUncontrolled, onCancel, onDismiss, onRetry],
   );
 
-  // Allow Escape to cancel listening or dismiss errors/done.
+  const handleStartDictation = useCallback(() => {
+    clearOutcomeCard();
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as WindowWithBridges;
+
+    const bridges = [win.openflow, win.openFlow, win.openFlowOverlay, win.electronAPI];
+    for (const bridge of bridges) {
+      if (typeof bridge?.dictation?.start === 'function') {
+        void Promise.resolve(bridge.dictation.start({ mode: 'toggle' })).catch(() => undefined);
+        return;
+      }
+      if (typeof bridge?.invoke === 'function') {
+        void Promise.resolve(
+          bridge.invoke(IPC_CHANNELS.DICTATION_START, { mode: 'toggle' }),
+        ).catch(() => undefined);
+        return;
+      }
+    }
+  }, [clearOutcomeCard]);
+
+  const handleFinishDictation = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as WindowWithBridges;
+
+    const bridges = [win.openflow, win.openFlow, win.openFlowOverlay, win.electronAPI];
+    for (const bridge of bridges) {
+      if (typeof bridge?.dictation?.stop === 'function') {
+        void Promise.resolve(bridge.dictation.stop()).catch(() => undefined);
+        return;
+      }
+      if (typeof bridge?.invoke === 'function') {
+        void Promise.resolve(bridge.invoke(IPC_CHANNELS.DICTATION_STOP)).catch(() => undefined);
+        return;
+      }
+    }
+  }, []);
+
+  const controlledOutcome = useMemo<LastDictationOutcome | null>(() => {
+    if (controlledState === undefined) return null;
+    if (controlledState.lastOutcome) {
+      return parseLastOutcome(controlledState.lastOutcome);
+    }
+    if (controlledState.status === 'done' && controlledState.transcript?.trim()) {
+      return buildOutcomeFromTranscriptItem(
+        { formattedText: controlledState.transcript, injected: false, createdAt: 0 },
+        false,
+      );
+    }
+    return null;
+  }, [controlledState]);
+
+  const controlledOutcomeKey = controlledOutcome ? getOutcomeKey(controlledOutcome) : null;
+
+  const visibleOutcome = useMemo<LastDictationOutcome | null>(() => {
+    if (!isBottomPill || status === 'listening' || status === 'transcribing' || status === 'error') {
+      return null;
+    }
+    if (controlledState !== undefined) {
+      if (!controlledOutcome || (controlledOutcomeKey && controlledDismissedKey === controlledOutcomeKey)) {
+        return null;
+      }
+      return controlledOutcome;
+    }
+    return cardOutcome;
+  }, [
+    cardOutcome,
+    controlledDismissedKey,
+    controlledOutcome,
+    controlledOutcomeKey,
+    controlledState,
+    isBottomPill,
+    status,
+  ]);
+
+  const visibleOutcomeKey = visibleOutcome ? getOutcomeKey(visibleOutcome) : null;
+
+  // Reset countdown when a new controlled outcome appears.
+  useEffect(() => {
+    if (controlledState !== undefined && visibleOutcomeKey) {
+      setCardRemainingMs(OUTCOME_CARD_AUTO_DISMISS_MS);
+      setCopied(false);
+    }
+  }, [controlledState, visibleOutcomeKey]);
+
+  const dismissOutcomeCard = useCallback(() => {
+    if (activeCardMetaRef.current) {
+      dismissedCardMetaRef.current = {
+        key: activeCardMetaRef.current.key,
+        text: activeCardMetaRef.current.text,
+        dismissedAt: Date.now(),
+      };
+    }
+    if (controlledState !== undefined && visibleOutcomeKey) {
+      setControlledDismissedKey(visibleOutcomeKey);
+      onDismiss?.();
+    }
+    clearOutcomeCard();
+    if (isUncontrolled && status === 'done') {
+      doneLingerUntilRef.current = 0;
+      clearDoneTimer();
+      applyPatch({ status: 'idle' });
+    }
+  }, [
+    applyPatch,
+    clearDoneTimer,
+    clearOutcomeCard,
+    controlledState,
+    isUncontrolled,
+    onDismiss,
+    status,
+    visibleOutcomeKey,
+  ]);
+
+  // Auto-dismiss floating transcript/milestone card after 9 seconds (paused while hovering).
+  useEffect(() => {
+    if (!visibleOutcome || isCardHovered || typeof window === 'undefined') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      setCardRemainingMs((prev) => {
+        const next = prev - OUTCOME_CARD_TICK_MS;
+        return next <= 0 ? 0 : next;
+      });
+    }, OUTCOME_CARD_TICK_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isCardHovered, visibleOutcome, visibleOutcomeKey]);
+
+  useEffect(() => {
+    if (visibleOutcome && cardRemainingMs <= 0) {
+      dismissOutcomeCard();
+    }
+  }, [cardRemainingMs, dismissOutcomeCard, visibleOutcome]);
+
+  // Release card hover interactivity if card hides for any reason.
+  useEffect(() => {
+    if (!visibleOutcome && cardHoveredRef.current) {
+      cardHoveredRef.current = false;
+      setIsCardHovered(false);
+      if (!pillHoveredRef.current) {
+        setOverlayInteractive(false);
+      }
+    }
+  }, [setOverlayInteractive, visibleOutcome]);
+
+  const handleCopyOutcome = useCallback(() => {
+    if (!visibleOutcome) return;
+    const textToCopy = visibleOutcome.text;
+    void copyTextToClipboard(textToCopy).then(async (ok) => {
+      let copiedOk = ok;
+      if (!copiedOk && typeof window !== 'undefined') {
+        const meta = lastTranscriptMetaRef.current;
+        const transcriptsApi = (
+          window as unknown as { openflow?: { transcripts?: { copy?: (id: string) => Promise<boolean> } } }
+        ).openflow?.transcripts;
+        if (meta && meta.text === textToCopy && typeof transcriptsApi?.copy === 'function') {
+          try {
+            copiedOk = Boolean(await transcriptsApi.copy(meta.id));
+          } catch {
+            copiedOk = false;
+          }
+        }
+      }
+      if (!copiedOk) return;
+      clearCopiedTimer();
+      setCopied(true);
+      if (typeof window !== 'undefined') {
+        copiedTimerRef.current = window.setTimeout(() => {
+          copiedTimerRef.current = null;
+          setCopied(false);
+        }, COPIED_FEEDBACK_MS);
+      }
+    });
+  }, [clearCopiedTimer, visibleOutcome]);
+
+  const outcomeMilestone = useMemo(() => {
+    if (!visibleOutcome) return null;
+    return buildMilestoneSummary({
+      totalWords: visibleOutcome.totalWords,
+      averageWpm: visibleOutcome.averageWpm || visibleOutcome.wpm,
+      streakDays: visibleOutcome.streakDays,
+    });
+  }, [visibleOutcome]);
+
+  // Allow Escape to cancel listening or dismiss errors/done/floating outcome card.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (status === 'listening' && canCancel) {
         invokeAction('cancel');
+      } else if (visibleOutcome) {
+        dismissOutcomeCard();
       } else if ((status === 'error' || status === 'done') && canDismiss) {
         invokeAction('dismiss');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canCancel, canDismiss, invokeAction, status]);
+  }, [canCancel, canDismiss, dismissOutcomeCard, invokeAction, status, visibleOutcome]);
 
   // Compute raw target bar scales while listening, then apply Wispr EMA (0.85 * prev + 0.15 * next).
   const rawBarScales = useMemo(
@@ -1711,10 +2301,14 @@ export function OverlayApp({
     (status === 'listening' && canCancel) ||
     (status === 'error' && (canRetry || canDismiss));
 
+  const isBottomCardResting = isBottomPill && status === 'done' && Boolean(visibleOutcome);
+
   const pillClasses = [
     'of-pill',
     `of-pill--${status}`,
     status === 'idle' && showIdle ? 'of-pill--visible' : '',
+    isBottomCardResting ? 'of-pill--card-resting' : '',
+    isPillHovered ? 'of-pill--hovered' : '',
     hasActions ? 'of-pill--has-actions' : '',
   ]
     .filter(Boolean)
@@ -1730,6 +2324,11 @@ export function OverlayApp({
     .join(' ');
 
   const rootClasses = ['of-overlay-root', className].filter(Boolean).join(' ');
+  const countdownProgress = Math.max(
+    0,
+    Math.min(1, cardRemainingMs / OUTCOME_CARD_AUTO_DISMISS_MS),
+  );
+  const countdownDashOffset = OUTCOME_RING_CIRCUMFERENCE * (1 - countdownProgress);
 
   return (
     <div
@@ -1738,140 +2337,335 @@ export function OverlayApp({
       data-notch-style={activeNotchStyle}
       data-electron-mac={isElectronMac ? 'true' : undefined}
     >
-      <div
-        className={pillClasses}
-        data-state={status}
-        data-bar-position={activePosition}
-        data-notch-style={activeNotchStyle}
-        role="status"
-        aria-hidden={status === 'idle' && !showIdle}
-        aria-live={status === 'error' ? 'assertive' : 'polite'}
-        aria-label={`Dictation status: ${statusText}`}
-        onMouseEnter={handlePillMouseEnter}
-        onMouseLeave={handlePillMouseLeave}
-      >
-        {status === 'idle' && <span className="of-resting-indicator" aria-hidden="true" />}
-
-        {status === 'listening' && (
-          <>
-            <span className="of-status-badge of-status-badge--listening">
-              <StatusGlyph status="listening" />
+      {visibleOutcome && outcomeMilestone && (
+        <section
+          className="of-outcome-card"
+          role="region"
+          aria-label="Latest transcription"
+          onMouseEnter={handleCardMouseEnter}
+          onMouseMove={handleCardMouseMove}
+          onMouseLeave={handleCardMouseLeave}
+        >
+          <div className="of-outcome-header">
+            <span className="of-outcome-brand" aria-hidden="true">
+              <MiniWaveformIcon />
             </span>
 
-            <div className={waveformClasses} aria-hidden="true">
-              {Array.from({ length: barCount }, (_, index) => {
-                const envelope = getBellEnvelope(index, barCount);
-                const delayMs = Math.round(Math.abs(index - (barCount - 1) / 2) * 75);
-                const barStyle = {
-                  '--bar-envelope': envelope.toFixed(3),
-                  '--bar-delay': `${delayMs}ms`,
-                  ...(activeBarScales ? { '--bar-scale': activeBarScales[index].toFixed(3) } : {}),
-                } as React.CSSProperties;
-
-                return <span key={index} className="of-wave-bar" style={barStyle} />;
-              })}
-            </div>
-
-            <div className="of-content of-content--listening">
-              {customModeLabel && (
-                <span className="of-label of-label--mode" title={customModeLabel}>
-                  {customModeLabel}
-                </span>
-              )}
-              <span className="of-timer" aria-label="Recording duration">
-                {formatDuration(shownDurationMs)}
+            <div className="of-outcome-header-right">
+              <span
+                className={
+                  visibleOutcome.injected
+                    ? 'of-outcome-status of-outcome-status--pasted'
+                    : 'of-outcome-status of-outcome-status--hint'
+                }
+              >
+                {visibleOutcome.injected
+                  ? visibleOutcome.wpm > 0
+                    ? `Pasted ✓ · ${Math.round(visibleOutcome.wpm)} WPM`
+                    : 'Pasted ✓'
+                  : 'Select a textbox first, then dictate'}
               </span>
-            </div>
 
-            {canCancel && (
               <button
                 type="button"
-                className="of-action-btn of-action-btn--icon"
-                onClick={() => invokeAction('cancel')}
-                aria-label="Cancel dictation"
-                title="Cancel (Esc)"
+                className="of-outcome-dismiss"
+                onClick={dismissOutcomeCard}
+                aria-label="Dismiss transcript"
+                title="Dismiss (Esc)"
               >
-                <CloseIcon />
+                <svg
+                  className="of-outcome-countdown"
+                  width="22"
+                  height="22"
+                  viewBox="0 0 22 22"
+                  aria-hidden="true"
+                >
+                  <circle
+                    className="of-outcome-countdown-track"
+                    cx="11"
+                    cy="11"
+                    r={OUTCOME_RING_RADIUS}
+                  />
+                  <circle
+                    className="of-outcome-countdown-ring"
+                    cx="11"
+                    cy="11"
+                    r={OUTCOME_RING_RADIUS}
+                    strokeDasharray={OUTCOME_RING_CIRCUMFERENCE}
+                    strokeDashoffset={countdownDashOffset}
+                  />
+                </svg>
+                <span className="of-outcome-dismiss-icon">
+                  <CloseIcon />
+                </span>
               </button>
-            )}
-          </>
-        )}
+            </div>
+          </div>
 
-        {status === 'transcribing' && (
-          <>
-            <div className={waveformClasses} aria-hidden="true">
-              {Array.from({ length: barCount }, (_, index) => {
-                const envelope = getBellEnvelope(index, barCount);
-                const barStyle = {
-                  '--bar-envelope': envelope.toFixed(3),
-                  '--bar-scale': (activeBarScales?.[index] ?? envelope).toFixed(3),
-                } as React.CSSProperties;
+          <p className="of-outcome-body" title={visibleOutcome.text}>
+            {visibleOutcome.text}
+          </p>
 
-                return <span key={index} className="of-wave-bar" style={barStyle} />;
-              })}
+          <div className="of-outcome-footer">
+            <div
+              className="of-outcome-milestone"
+              title={`${outcomeMilestone.headline} ${outcomeMilestone.speedLine}`}
+            >
+              {visibleOutcome.totalWords > 0 ? (
+                <>
+                  <div className="of-outcome-milestone-main">
+                    <span className="of-outcome-milestone-emoji" aria-hidden="true">
+                      {outcomeMilestone.current.emoji}
+                    </span>
+                    <span className="of-outcome-milestone-text">
+                      {visibleOutcome.totalWords.toLocaleString()} words ·{' '}
+                      {outcomeMilestone.headline}
+                    </span>
+                  </div>
+                  <div className="of-outcome-milestone-speed">{outcomeMilestone.speedLine}</div>
+                </>
+              ) : (
+                <div className="of-outcome-milestone-main">
+                  <span className="of-outcome-milestone-emoji" aria-hidden="true">
+                    {outcomeMilestone.current.emoji}
+                  </span>
+                  <span className="of-outcome-milestone-text">{outcomeMilestone.headline}</span>
+                </div>
+              )}
             </div>
 
-            <div className="of-checking-group">
-              <span className="of-status-badge of-status-badge--transcribing">
-                <StatusGlyph status="transcribing" />
-              </span>
-              <span className="of-label of-label--checking" title="Checking text…">
-                Checking text…
-              </span>
-            </div>
-          </>
-        )}
+            <button
+              type="button"
+              className={
+                copied
+                  ? 'of-outcome-copy-btn of-outcome-copy-btn--copied'
+                  : 'of-outcome-copy-btn'
+              }
+              onClick={handleCopyOutcome}
+              aria-label={copied ? 'Copied transcript' : 'Copy transcript'}
+            >
+              {copied ? 'Copied ✓' : 'Copy'}
+            </button>
+          </div>
+        </section>
+      )}
 
-        {status === 'done' && (
-          <div className="of-done-group">
-            <span className="of-checked-badge">Checked ✓</span>
-            {transcriptPreview && (
-              <span
-                className="of-label of-transcript-preview"
-                title={fullTranscriptTrimmed}
-              >
-                {transcriptPreview}
-              </span>
-            )}
+      <div className="of-pill-anchor">
+        {isBottomPill && status === 'idle' && showIdle && isPillHovered && !visibleOutcome && (
+          <div className="of-hover-tooltip" role="tooltip">
+            Click or press shortcut
           </div>
         )}
 
-        {status === 'error' && (
-          <>
-            <span className="of-status-badge of-status-badge--error">
-              <StatusGlyph status="error" />
-            </span>
+        <div
+          className={pillClasses}
+          data-state={status}
+          data-bar-position={activePosition}
+          data-notch-style={activeNotchStyle}
+          role="status"
+          aria-hidden={status === 'idle' && !showIdle}
+          aria-live={status === 'error' ? 'assertive' : 'polite'}
+          aria-label={`Dictation status: ${statusText}`}
+          onMouseEnter={handlePillMouseEnter}
+          onMouseMove={handlePillMouseMove}
+          onMouseLeave={handlePillMouseLeave}
+        >
+          {status === 'idle' &&
+            (isBottomPill ? (
+              <button
+                type="button"
+                className="of-idle-trigger"
+                onClick={handleStartDictation}
+                aria-label="Start dictation"
+                title="Click or press shortcut"
+              >
+                <span className="of-idle-mic" aria-hidden="true">
+                  <MicIcon />
+                </span>
+              </button>
+            ) : (
+              <span className="of-resting-indicator" aria-hidden="true" />
+            ))}
 
-            <div className="of-content">
-              <span className="of-label of-label--error" title={statusText}>
-                {statusText}
+          {status === 'listening' &&
+            (isBottomPill ? (
+              <>
+                <button
+                  type="button"
+                  className="of-bottom-circle-btn of-bottom-circle-btn--cancel"
+                  onClick={() => invokeAction('cancel')}
+                  aria-label="Cancel dictation"
+                  title="Cancel (Esc)"
+                >
+                  <CloseIcon />
+                </button>
+
+                <div className={waveformClasses} aria-hidden="true">
+                  {Array.from({ length: barCount }, (_, index) => {
+                    const envelope = getBellEnvelope(index, barCount);
+                    const delayMs = Math.round(Math.abs(index - (barCount - 1) / 2) * 75);
+                    const barStyle = {
+                      '--bar-envelope': envelope.toFixed(3),
+                      '--bar-delay': `${delayMs}ms`,
+                      ...(activeBarScales
+                        ? { '--bar-scale': activeBarScales[index].toFixed(3) }
+                        : {}),
+                    } as React.CSSProperties;
+
+                    return <span key={index} className="of-wave-bar" style={barStyle} />;
+                  })}
+                </div>
+
+                <span className="of-sr-only" aria-label="Recording duration">
+                  {formatDuration(shownDurationMs)}
+                </span>
+
+                <button
+                  type="button"
+                  className="of-bottom-circle-btn of-bottom-circle-btn--finish"
+                  onClick={handleFinishDictation}
+                  aria-label="Finish dictation"
+                  title="Finish dictation"
+                >
+                  <CheckIcon />
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="of-status-badge of-status-badge--listening">
+                  <StatusGlyph status="listening" />
+                </span>
+
+                <div className={waveformClasses} aria-hidden="true">
+                  {Array.from({ length: barCount }, (_, index) => {
+                    const envelope = getBellEnvelope(index, barCount);
+                    const delayMs = Math.round(Math.abs(index - (barCount - 1) / 2) * 75);
+                    const barStyle = {
+                      '--bar-envelope': envelope.toFixed(3),
+                      '--bar-delay': `${delayMs}ms`,
+                      ...(activeBarScales
+                        ? { '--bar-scale': activeBarScales[index].toFixed(3) }
+                        : {}),
+                    } as React.CSSProperties;
+
+                    return <span key={index} className="of-wave-bar" style={barStyle} />;
+                  })}
+                </div>
+
+                <div className="of-content of-content--listening">
+                  {customModeLabel && (
+                    <span className="of-label of-label--mode" title={customModeLabel}>
+                      {customModeLabel}
+                    </span>
+                  )}
+                  <span className="of-timer" aria-label="Recording duration">
+                    {formatDuration(shownDurationMs)}
+                  </span>
+                </div>
+
+                {canCancel && (
+                  <button
+                    type="button"
+                    className="of-action-btn of-action-btn--icon"
+                    onClick={() => invokeAction('cancel')}
+                    aria-label="Cancel dictation"
+                    title="Cancel (Esc)"
+                  >
+                    <CloseIcon />
+                  </button>
+                )}
+              </>
+            ))}
+
+          {status === 'transcribing' && (
+            <>
+              <div className={waveformClasses} aria-hidden="true">
+                {Array.from({ length: barCount }, (_, index) => {
+                  const envelope = getBellEnvelope(index, barCount);
+                  const barStyle = {
+                    '--bar-envelope': envelope.toFixed(3),
+                    '--bar-scale': (activeBarScales?.[index] ?? envelope).toFixed(3),
+                  } as React.CSSProperties;
+
+                  return <span key={index} className="of-wave-bar" style={barStyle} />;
+                })}
+              </div>
+
+              <div className="of-checking-group">
+                <span className="of-status-badge of-status-badge--transcribing">
+                  <StatusGlyph status="transcribing" />
+                </span>
+                <span className="of-label of-label--checking" title="Checking text…">
+                  Checking text…
+                </span>
+              </div>
+            </>
+          )}
+
+          {status === 'done' &&
+            (isBottomCardResting ? (
+              <button
+                type="button"
+                className="of-idle-trigger"
+                onClick={handleStartDictation}
+                aria-label="Start dictation"
+                title="Click or press shortcut"
+              >
+                <span className="of-idle-mic" aria-hidden="true">
+                  <MicIcon />
+                </span>
+              </button>
+            ) : (
+              <div className="of-done-group">
+                <span className="of-checked-badge">Checked ✓</span>
+                {transcriptPreview && (
+                  <span
+                    className="of-label of-transcript-preview"
+                    title={fullTranscriptTrimmed}
+                  >
+                    {transcriptPreview}
+                  </span>
+                )}
+              </div>
+            ))}
+
+          {status === 'error' && (
+            <>
+              <span className="of-status-badge of-status-badge--error">
+                <StatusGlyph status="error" />
               </span>
-            </div>
 
-            {canRetry && (
-              <button
-                type="button"
-                className="of-action-btn of-action-btn--retry"
-                onClick={() => invokeAction('retry')}
-                aria-label="Retry transcription"
-              >
-                Retry
-              </button>
-            )}
+              <div className="of-content">
+                <span className="of-label of-label--error" title={statusText}>
+                  {statusText}
+                </span>
+              </div>
 
-            {canDismiss && (
-              <button
-                type="button"
-                className="of-action-btn of-action-btn--icon"
-                onClick={() => invokeAction('dismiss')}
-                aria-label="Dismiss error"
-                title="Dismiss (Esc)"
-              >
-                <CloseIcon />
-              </button>
-            )}
-          </>
-        )}
+              {canRetry && (
+                <button
+                  type="button"
+                  className="of-action-btn of-action-btn--retry"
+                  onClick={() => invokeAction('retry')}
+                  aria-label="Retry transcription"
+                >
+                  Retry
+                </button>
+              )}
+
+              {canDismiss && (
+                <button
+                  type="button"
+                  className="of-action-btn of-action-btn--icon"
+                  onClick={() => invokeAction('dismiss')}
+                  aria-label="Dismiss error"
+                  title="Dismiss (Esc)"
+                >
+                  <CloseIcon />
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AVERAGE_TYPING_WPM, buildMilestoneSummary } from '../../../shared/milestones';
 
 export type PermissionState =
   | 'granted'
@@ -217,7 +218,7 @@ interface QuickPromptPreset {
   sample: string;
 }
 
-const DEFAULT_BASELINE_TYPING_WPM = 40;
+const DEFAULT_BASELINE_TYPING_WPM = AVERAGE_TYPING_WPM;
 const DEFAULT_SHORTCUT_LABEL = 'Fn';
 const DEFAULT_MAX_RECENT_ITEMS = 5;
 const RECENT_FETCH_LIMIT = 60;
@@ -556,10 +557,10 @@ function extractInputAndNotchFromSettings(raw: unknown): InputAndNotchSummary | 
 
   const rawPos = general?.overlayPosition ?? raw.overlayPosition;
   const overlayPosition: 'top' | 'bottom' | 'cursor' =
-    rawPos === 'top' || rawPos === 'bottom' || rawPos === 'cursor' ? rawPos : 'top';
+    rawPos === 'top' || rawPos === 'bottom' || rawPos === 'cursor' ? rawPos : 'bottom';
 
   const rawStyle = general?.notchStyle ?? raw.notchStyle;
-  const notchStyle: 'notch' | 'pill' = rawStyle === 'pill' ? 'pill' : 'notch';
+  const notchStyle: 'notch' | 'pill' = rawStyle === 'notch' ? 'notch' : 'pill';
 
   return {
     shortcut,
@@ -1433,6 +1434,156 @@ const SCOPED_STYLES = `
   gap: 12px;
 }
 
+.of-home-milestone-card {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, var(--of-surface) 0%, var(--of-surface-muted) 100%);
+  border: 1px solid var(--of-border);
+  box-shadow: var(--of-shadow);
+}
+
+.of-home-milestone-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.of-home-milestone-lead {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.of-home-milestone-emoji {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--of-brand-soft);
+  border: 1px solid var(--of-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.of-home-milestone-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.of-home-milestone-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.of-home-milestone-rank {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  background: var(--of-brand-soft);
+  color: var(--of-brand);
+}
+
+.of-home-milestone-tagline {
+  font-size: 11.5px;
+  color: var(--of-text-tertiary);
+}
+
+.of-home-milestone-headline {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--of-text);
+}
+
+.of-home-milestone-speed {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--of-text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.of-home-milestone-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: var(--of-surface);
+  border: 1px solid var(--of-border);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--of-text);
+  line-height: 1.35;
+  align-self: center;
+}
+
+.of-home-milestone-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.of-home-milestone-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--of-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.of-home-milestone-progress-next {
+  font-weight: 560;
+  color: var(--of-text-muted);
+}
+
+.of-home-milestone-progress-pct {
+  font-weight: 650;
+  color: var(--of-text);
+}
+
+.of-home-milestone-track {
+  height: 7px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--of-surface-muted);
+  border: 1px solid var(--of-border);
+  overflow: hidden;
+}
+
+.of-home-milestone-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--of-brand), var(--of-success));
+  transition: width 280ms ease;
+}
+
 .of-home-stats-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2173,7 +2324,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [bridgeShortcut, setBridgeShortcut] = useState<string | null>(null);
   const [bridgeMouseButton, setBridgeMouseButton] = useState<string | null>(null);
   const [bridgeMouseSendButton, setBridgeMouseSendButton] = useState<string | null>(null);
-  const [bridgeOverlayPosition, setBridgeOverlayPosition] = useState<'top' | 'bottom' | 'cursor'>('top');
+  const [bridgeOverlayPosition, setBridgeOverlayPosition] = useState<'top' | 'bottom' | 'cursor'>('bottom');
   const [engineSummary, setEngineSummary] = useState<EngineSummary | null>(null);
   const [isRefreshingPerms, setIsRefreshingPerms] = useState(false);
   const [isRefreshingActivity, setIsRefreshingActivity] = useState(false);
@@ -3093,6 +3244,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const streakDays = stats.dailyStreakDays ?? 0;
   const todayWords = stats.todayWords ?? 0;
+
+  const milestone = useMemo(
+    () =>
+      buildMilestoneSummary({
+        totalWords: stats.wordsDictated,
+        averageWpm: stats.averageWpm,
+        totalSessions: stats.dictationCount,
+        streakDays,
+      }),
+    [stats.averageWpm, stats.dictationCount, stats.wordsDictated, streakDays]
+  );
   const maxWeeklyWords = useMemo(
     () => Math.max(1, ...activitySummary.weeklyPoints.map((p) => p.words)),
     [activitySummary.weeklyPoints]
@@ -3180,7 +3342,70 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </header>
 
         <section className="of-home-stats-section" aria-label="Dictation statistics">
+          <article
+            className="of-home-milestone-card"
+            data-testid="home-milestone-card"
+            aria-label="Voice milestone progress"
+          >
+            <div className="of-home-milestone-top">
+              <div className="of-home-milestone-lead">
+                <span className="of-home-milestone-emoji" aria-hidden="true">
+                  {milestone.current.emoji}
+                </span>
+                <div className="of-home-milestone-copy">
+                  <div className="of-home-milestone-eyebrow">
+                    <span className="of-home-milestone-rank">{milestone.current.title}</span>
+                    <span className="of-home-milestone-tagline">{milestone.current.tagline}</span>
+                  </div>
+                  <h2 className="of-home-milestone-headline">
+                    {milestone.current.emoji} {milestone.headline}
+                  </h2>
+                  <p className="of-home-milestone-speed">
+                    <span aria-hidden="true">⚡</span>
+                    <span>{milestone.speedLine}</span>
+                  </p>
+                </div>
+              </div>
+              <div className="of-home-milestone-fact" data-testid="home-milestone-fun-fact">
+                <span aria-hidden="true">{milestone.timeSavedMinutes >= 4 ? '☕' : '✨'}</span>
+                <span>{milestone.funFact}</span>
+              </div>
+            </div>
+
+            <div className="of-home-milestone-progress">
+              <div className="of-home-milestone-progress-meta">
+                <span className="of-home-milestone-progress-next">
+                  {milestone.next
+                    ? `Next: ${milestone.next.title} · ${formatNumber(milestone.wordsToNext)} words to go`
+                    : 'All voice milestones unlocked 🏆'}
+                </span>
+                <span className="of-home-milestone-progress-pct">{milestone.progressPct}%</span>
+              </div>
+              <div
+                className="of-home-milestone-track"
+                role="progressbar"
+                aria-label="Progress toward next voice milestone"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={milestone.progressPct}
+              >
+                <div
+                  className="of-home-milestone-fill"
+                  style={{ width: `${Math.max(milestone.totalWords > 0 ? 4 : 0, milestone.progressPct)}%` }}
+                />
+              </div>
+            </div>
+          </article>
+
           <div className="of-home-stats-grid">
+            <StatCard
+              label="Total words"
+              value={formatNumber(stats.wordsDictated)}
+              badge={todayWords > 0 ? `+${formatNumber(todayWords)} today` : undefined}
+              badgeTone="success"
+              detail={wordsDetail}
+              icon={<TextIcon />}
+            />
             <StatCard
               label="Average speed"
               value={stats.averageWpm > 0 ? `${Math.round(stats.averageWpm)} WPM` : '—'}
@@ -3200,23 +3425,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
               }
             />
             <StatCard
-              label="Words dictated"
-              value={formatNumber(stats.wordsDictated)}
-              badge={todayWords > 0 ? `+${formatNumber(todayWords)} today` : undefined}
-              badgeTone="success"
-              detail={wordsDetail}
-              icon={<TextIcon />}
-            />
-            <StatCard
               label="Time saved"
               value={formatTimeSaved(stats.timeSavedSeconds)}
-              badge={stats.timeSavedSeconds >= 3600 ? 'Hours saved' : undefined}
+              badge={
+                milestone.timeSavedMinutes >= 4
+                  ? `☕ ${milestone.espressosSaved} ${milestone.espressosSaved === 1 ? 'espresso' : 'espressos'}`
+                  : stats.timeSavedSeconds >= 3600
+                    ? 'Hours saved'
+                    : undefined
+              }
               badgeTone="brand"
               detail="Estimated time saved over typing"
               icon={<ClockIcon />}
             />
             <StatCard
-              label="Sessions & streak"
+              label="Day streak"
               value={streakDays > 0 ? `${streakDays}d` : '0d'}
               badge={
                 typeof stats.dictationCount === 'number' && stats.dictationCount > 0

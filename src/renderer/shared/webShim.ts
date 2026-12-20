@@ -20,6 +20,7 @@ import {
   type IpcSendChannel,
   type IpcSendMap,
   type KeywordRule,
+  type LastDictationOutcome,
   type LlmProvider,
   type PartialSettings,
   type PermissionKind,
@@ -56,7 +57,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.3.0';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -291,6 +292,31 @@ function countWords(text: string): number {
   return trimmed.split(/\s+/).length;
 }
 
+function computeWebStreakDays(items: readonly TranscriptItem[], now = Date.now()): number {
+  if (items.length === 0) return 0;
+  const toKey = (ts: number): string => {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const dayKeys = new Set<string>();
+  for (const item of items) {
+    if (Number.isFinite(item.createdAt) && item.createdAt > 0) {
+      dayKeys.add(toKey(item.createdAt));
+    }
+  }
+  const cursor = new Date(now);
+  cursor.setHours(0, 0, 0, 0);
+  if (!dayKeys.has(toKey(cursor.getTime()))) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  let streak = 0;
+  while (dayKeys.has(toKey(cursor.getTime()))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
 function detectBrowserPlatform(): NodeJS.Platform {
   if (typeof navigator === 'undefined') {
     return 'darwin';
@@ -307,9 +333,9 @@ function createDefaultSettings(): Settings {
       launchAtLogin: false,
       showDockIcon: true,
       showInMenuBar: true,
-      overlayPosition: 'top',
-      notchStyle: 'notch',
-      overlayAlwaysVisible: false,
+      overlayPosition: 'bottom',
+      notchStyle: 'pill',
+      overlayAlwaysVisible: true,
       soundEffects: true,
       theme: 'system',
     },
@@ -1241,7 +1267,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
 
   const eventListeners = new Map<IpcEventChannel, Set<(payload: unknown) => void>>();
   let micPermissionCache: PermissionStatus | null = null;
-  let overlayVisible = false;
+  let overlayVisible = true;
   let disposed = false;
 
   let activeRecorder: AudioRecorder | null = null;
@@ -1269,6 +1295,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       accessibility: 'unknown',
     },
     lastTranscript: null,
+    lastOutcome: null,
     error: null,
     updatedAt: Date.now(),
   };
@@ -1847,11 +1874,37 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         error: null,
       };
 
+      const existingTranscripts = loadTranscripts();
+      const updatedTranscripts = [transcriptItem, ...existingTranscripts];
       if (settings.privacy.saveHistory) {
-        const current = loadTranscripts();
-        saveTranscripts([transcriptItem, ...current]);
+        saveTranscripts(updatedTranscripts);
         void pushSyncSnapshot();
       }
+
+      let totalWords = 0;
+      let totalDurationMs = 0;
+      for (const item of updatedTranscripts) {
+        totalWords += item.wordCount;
+        totalDurationMs += item.durationMs;
+      }
+      const totalMinutes = totalDurationMs > 0 ? totalDurationMs / 60_000 : 0;
+      const averageWpm = totalMinutes > 0 ? Math.round(totalWords / totalMinutes) : wpm;
+      const streakDays = Math.max(
+        1,
+        computeWebStreakDays(updatedTranscripts, transcriptItem.createdAt),
+      );
+
+      const lastOutcome: LastDictationOutcome = {
+        text: formattedText || rawText,
+        injected: false,
+        reason: 'Ready to copy in web staging',
+        wpm,
+        wordCount,
+        totalWords,
+        averageWpm: averageWpm || wpm,
+        streakDays,
+        timestamp: transcriptItem.createdAt,
+      };
 
       emitLocalEvent(IPC_CHANNELS.EVENT_TRANSCRIPT_CREATED, transcriptItem);
       updateAppState({
@@ -1861,6 +1914,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         partialTranscript: '',
         audioLevel: 0,
         lastTranscript: transcriptItem,
+        lastOutcome,
         error: null,
       });
 

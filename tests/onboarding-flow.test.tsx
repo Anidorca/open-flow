@@ -16,14 +16,16 @@ import {
   resolveRouteOnboardingIntent,
 } from '../src/renderer/hub/onboarding/AkaiOnboardingFlow';
 import { SettingsView } from '../src/renderer/hub/views/SettingsView';
-import { installWebShim } from '../src/renderer/shared/webShim';
-import type { NativeInputEvent } from '../src/shared/types';
+import { HomeView } from '../src/renderer/hub/views/HomeView';
+import { createWebOpenFlowApi, installWebShim } from '../src/renderer/shared/webShim';
+import { buildMilestoneSummary } from '../src/shared/milestones';
+import { IPC_CHANNELS, type NativeInputEvent } from '../src/shared/types';
 
 const require = createRequire(import.meta.url);
 const { createApp } = require('../server/index.js');
 
 const REMOTE_RELEASE_DMG_URL =
-  'https://github.com/Anidorca/open-flow/releases/download/v0.2.0/Open-Flow-0.2.0-arm64.dmg';
+  'https://github.com/Anidorca/open-flow/releases/download/v0.3.0/Open-Flow-0.3.0-arm64.dmg';
 
 function ensureMatchMedia(): void {
   if (!window.matchMedia) {
@@ -57,9 +59,9 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
           return new Response(
             JSON.stringify({
               available: true,
-              filename: 'Open Flow-0.2.0-arm64.dmg',
-              downloadFilename: 'Open-Flow-0.2.0-arm64.dmg',
-              version: '0.2.0',
+              filename: 'Open Flow-0.3.0-arm64.dmg',
+              downloadFilename: 'Open-Flow-0.3.0-arm64.dmg',
+              version: '0.3.0',
               arch: 'arm64',
               platform: 'darwin',
               sizeBytes: 122183581,
@@ -190,23 +192,26 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
 
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 
-    // Step 3: Test Voice & Live Transcription Notch
+    // Step 3: Test Voice & Live Bottom Pill (defaults to Bottom Bar, Top Notch still available)
     expect(screen.getByRole('heading', { level: 1, name: /try speaking now/i })).toBeInTheDocument();
     const notch = screen.getByTestId('live-transcription-notch');
     expect(notch).toHaveAttribute('data-notch-state', 'ready');
-    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'true');
-
-    // Toggle Bottom Bar and back to Top Notch to confirm placement selector works
-    fireEvent.click(screen.getByRole('radio', { name: /bottom bar/i }));
     expect(screen.getByRole('radio', { name: /bottom bar/i })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'false');
+
+    // Toggle Top Notch and back to Bottom Bar to confirm placement selector works
     fireEvent.click(screen.getByRole('radio', { name: /top notch/i }));
     expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('radio', { name: /bottom bar/i }));
+    expect(screen.getByRole('radio', { name: /bottom bar/i })).toHaveAttribute('aria-checked', 'true');
 
-    // Run Simulate Voice Test and verify Listening -> Checking text... -> Checked ✓
+    // Run Simulate Voice Test and verify Bottom Pill (× | 10-bar white waveform | ✓) -> Checking -> Checked + Outcome Card
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole('button', { name: /simulate voice test/i }));
     expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    expect(screen.getByRole('button', { name: /cancel voice test/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/live microphone waveform/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /finish voice test/i })).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1450);
@@ -218,6 +223,8 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       vi.advanceTimersByTime(800);
     });
     expect(notch).toHaveAttribute('data-notch-state', 'checked');
+    expect(screen.getByTestId('onboarding-checked-popup-card')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^copy$/i })).toBeInTheDocument();
     expect(screen.getByText(/checked ✓/i)).toBeInTheDocument();
     expect(screen.getByText("Hey, let's meet Friday at 4.")).toBeInTheDocument();
     expect(
@@ -232,7 +239,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(screen.getByText(/152 WPM/i)).toBeInTheDocument();
     expect(screen.getByText(/\+ Mouse 4 \(Back\) · M5 Send/i)).toBeInTheDocument();
 
-    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.2\.0\)/i });
+    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.3\.0\)/i });
     expect(downloadLink).toHaveAttribute('href', REMOTE_RELEASE_DMG_URL);
     expect(downloadLink).not.toHaveAttribute('download');
     downloadLink.addEventListener('click', (event) => event.preventDefault(), { once: true });
@@ -242,7 +249,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       fireEvent.click(screen.getByRole('button', { name: /open web dashboard/i }));
     });
 
-    // Transitions directly into Hub Home displaying active shortcuts & Top Notch badge
+    // Transitions directly into Hub Home displaying active shortcuts, Bottom Bar badge & Milestone Card
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 1, name: 'Home' })).toBeInTheDocument();
     });
@@ -250,7 +257,8 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       expect(screen.getByTestId('home-keyboard-shortcut')).toHaveTextContent('Ctrl + Option');
       expect(screen.getByTestId('home-mouse-shortcut')).toHaveTextContent('Mouse 4 (Back)');
       expect(screen.getByTestId('home-mouse-send-shortcut')).toHaveTextContent('Mouse 5 (Forward) · Send');
-      expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Top Notch');
+      expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Bottom Bar');
+      expect(screen.getByTestId('home-milestone-card')).toBeInTheDocument();
     });
 
     // Verify persisted onboarding record and settings
@@ -266,8 +274,9 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
     expect(settings.hotkeys.mouseButton).toBe('Mouse4');
     expect(settings.hotkeys.mouseSendButton).toBe('Mouse5');
     expect(settings.hotkeys.keyboardPreset).toBe('mx-keys');
-    expect(settings.general.overlayPosition).toBe('top');
-    expect(settings.general.notchStyle).toBe('notch');
+    expect(settings.general.overlayPosition).toBe('bottom');
+    expect(settings.general.notchStyle).toBe('pill');
+    expect(settings.general.overlayAlwaysVisible).toBe(true);
     expect(settings.onboarding?.completed).toBe(true);
 
     // Clicking "Setup" in the Hub header re-opens onboarding at Step 1
@@ -313,7 +322,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       },
       settings: {
         get: vi.fn(async () => ({
-          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
           hotkeys: { pushToTalk: 'Control+Alt', mouseButton: '', mouseSendButton: '', keyboardPreset: 'mx-keys' },
         })),
         update: updateSpy,
@@ -424,7 +433,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       },
       settings: {
         get: vi.fn(async () => ({
-          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
           hotkeys: {
             pushToTalk: 'Fn',
             mouseButton: '',
@@ -641,7 +650,7 @@ describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow
       },
       settings: {
         get: vi.fn(async () => ({
-          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
           hotkeys: {
             pushToTalk: 'Control+Alt',
             mouseButton: '',
@@ -940,13 +949,13 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     tempDirs.push(tmpRoot);
     const tmpDir = path.join(tmpRoot, '.t3-dotdir-test');
 
-    const fakeDmgDir = path.join(tmpDir, 'release', '0.2.0');
+    const fakeDmgDir = path.join(tmpDir, 'release', '0.3.0');
     const fakeDistDir = path.join(tmpDir, 'dist-web');
     fs.mkdirSync(fakeDmgDir, { recursive: true });
     fs.mkdirSync(fakeDistDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDistDir, 'index.html'), '<!doctype html><title>Open Flow</title>');
-    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.2.0-arm64.dmg');
-    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.2.0');
+    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.3.0-arm64.dmg');
+    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.3.0');
     fs.writeFileSync(fakeDmgPath, dmgBytes);
 
     const { app } = createApp({
@@ -983,7 +992,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       // 3. DMG download streams exact bytes with attachment header
       const dlRes = await fetch(`${base}/download/mac`);
       expect(dlRes.status).toBe(200);
-      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.2.0-arm64.dmg');
+      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.3.0-arm64.dmg');
       const dlBuf = Buffer.from(await dlRes.arrayBuffer());
       expect(dlBuf.equals(dmgBytes)).toBe(true);
 
@@ -1112,8 +1121,8 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     }
   });
 
-  it('preserves v0.2.0 onboarding fields (lastStep, mouseVerified, testWpm, testedTranscript) and returns 0.2.0 defaults when no DMG exists', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-v020-srv-'));
+  it('preserves v0.3.0 onboarding fields (lastStep, mouseVerified, testWpm, testedTranscript) and returns 0.3.0 defaults when no DMG exists', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-v030-srv-'));
     tempDirs.push(tmpDir);
     const emptyReleaseDir = path.join(tmpDir, 'empty-release');
     fs.mkdirSync(emptyReleaseDir, { recursive: true });
@@ -1130,21 +1139,21 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports SERVICE_VERSION 0.2.0
+      // 1. Health reports SERVICE_VERSION 0.3.0
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('0.2.0');
+      expect(health.version).toBe('0.3.0');
 
-      // 2. /api/installer/info returns 0.2.0 defaults when no DMG exists
+      // 2. /api/installer/info returns 0.3.0 defaults when no DMG exists
       const infoRes = await fetch(`${base}/api/installer/info`);
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(false);
-      expect(info.version).toBe('0.2.0');
-      expect(info.filename).toBe('Open-Flow-0.2.0-arm64.dmg');
+      expect(info.version).toBe('0.3.0');
+      expect(info.filename).toBe('Open-Flow-0.3.0-arm64.dmg');
 
-      // 3. POST /api/onboarding preserves v0.2.0 step IDs + mouseVerified + testWpm + testedTranscript
+      // 3. POST /api/onboarding preserves step IDs + mouseVerified + testWpm + testedTranscript
       for (const stepId of ['permissions', 'shortcut', 'test', 'ready', 'account', 'profile', 'engine', 'install']) {
         const stepRes = await fetch(`${base}/api/onboarding`, {
           method: 'POST',
@@ -1201,6 +1210,192 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('Fun Milestones, Home Showcase & WebShim v0.3.0', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('computes accurate milestone tiers, playful headlines, speed multiplier, and espresso savings', () => {
+    // 0 words -> Sticky Note starter prompt
+    const zero = buildMilestoneSummary({ totalWords: 0, averageWpm: 0, streakDays: 0 });
+    expect(zero.current.id).toBe('sticky-note');
+    expect(zero.current.title).toBe('Sticky Note');
+    expect(zero.next?.title).toBe('Postcard');
+    expect(zero.wordsToNext).toBe(50);
+    expect(zero.progressPct).toBe(0);
+    expect(zero.headline).toContain('comic book milestone');
+    expect(zero.speedLine).toContain('~3× faster than typing');
+
+    // 25 words -> Sticky Note halfway to Postcard
+    const sticky = buildMilestoneSummary({ totalWords: 25, averageWpm: 135, streakDays: 1 });
+    expect(sticky.current.title).toBe('Sticky Note');
+    expect(sticky.progressPct).toBe(50);
+    expect(sticky.wordsToNext).toBe(25);
+    expect(sticky.headline).toContain('25 words spoken');
+
+    // 50 words -> Postcard
+    const postcard = buildMilestoneSummary({ totalWords: 50, averageWpm: 140, streakDays: 1 });
+    expect(postcard.current.title).toBe('Postcard');
+    expect(postcard.headline).toBe('You already talked as much as a postcard!');
+    expect(postcard.next?.title).toBe('Pop Song');
+    expect(postcard.wordsToNext).toBe(150);
+
+    // 200 words -> Pop Song
+    const popSong = buildMilestoneSummary({ totalWords: 200, averageWpm: 145, streakDays: 2 });
+    expect(popSong.current.title).toBe('Pop Song');
+    expect(popSong.headline).toBe('You already talked as much as a pop song!');
+    expect(popSong.next?.title).toBe('Comic Book');
+
+    // 500+ words -> Comic Book + speed multiplier (148 / 45 = 3.3x) + espressos
+    const comic = buildMilestoneSummary({ totalWords: 1080, averageWpm: 148, streakDays: 5 });
+    expect(comic.current.title).toBe('Comic Book');
+    expect(comic.current.emoji).toBe('💬');
+    expect(comic.headline).toBe('You already talked as much as a comic book!');
+    expect(comic.speedMultiplier).toBe(3.3);
+    expect(comic.speedLine).toBe('You talk at 148 WPM — 3.3× faster than typing');
+    expect(comic.next?.title).toBe('Short Story');
+    expect(comic.wordsToNext).toBe(420);
+    expect(comic.progressPct).toBe(58);
+    // 1080 / 45 = 24 min typing, 1080 / 148 = 7.3 min speaking -> ~17 min saved -> round(17/4) = 4 espressos
+    expect(comic.timeSavedMinutes).toBe(17);
+    expect(comic.espressosSaved).toBe(4);
+    expect(comic.funFact).toBe('Saved ~17 min so far — enough time to brew 4 espressos.');
+
+    // 1500+ words -> Short Story
+    const shortStory = buildMilestoneSummary({ totalWords: 1500, averageWpm: 150 });
+    expect(shortStory.current.title).toBe('Short Story');
+    expect(shortStory.headline).toBe('You already talked as much as a short story!');
+    expect(shortStory.next?.title).toBe('Harry Potter Chapter');
+
+    // 4000+ words -> Harry Potter Chapter
+    const hp = buildMilestoneSummary({ totalWords: 4200, averageWpm: 160 });
+    expect(hp.current.title).toBe('Harry Potter Chapter');
+    expect(hp.headline).toBe('You already talked as much as a Harry Potter chapter!');
+
+    // 47000+ words -> The Great Gatsby
+    const gatsby = buildMilestoneSummary({ totalWords: 47000, averageWpm: 155 });
+    expect(gatsby.current.title).toBe('The Great Gatsby');
+    expect(gatsby.headline).toBe('You already talked as much as The Great Gatsby!');
+    expect(gatsby.next?.title).toBe('Full Novel');
+
+    // 95000+ words -> Full Novel (max tier)
+    const novel = buildMilestoneSummary({ totalWords: 95000, averageWpm: 150 });
+    expect(novel.current.title).toBe('Full Novel');
+    expect(novel.next).toBeNull();
+    expect(novel.progressPct).toBe(100);
+    expect(novel.wordsToNext).toBe(0);
+
+    // Defensive handling for negative / NaN inputs
+    const invalid = buildMilestoneSummary({ totalWords: -50, averageWpm: Number.NaN, streakDays: -3 });
+    expect(invalid.totalWords).toBe(0);
+    expect(invalid.averageWpm).toBe(0);
+    expect(invalid.streakDays).toBe(0);
+    expect(invalid.current.title).toBe('Sticky Note');
+  });
+
+  it('renders the HomeView Milestone & Fun Stats Card with Comic Book progress, speed, espressos, and Bottom Bar badge', () => {
+    render(
+      <HomeView
+        shortcutLabel="Ctrl + Option"
+        stats={{
+          wordsDictated: 1080,
+          averageWpm: 148,
+          dailyStreakDays: 5,
+          dictationCount: 24,
+        }}
+      />,
+    );
+
+    const card = screen.getByTestId('home-milestone-card');
+    expect(card).toHaveTextContent('You already talked as much as a comic book!');
+    expect(card).toHaveTextContent('You talk at 148 WPM — 3.3× faster than typing');
+    expect(card).toHaveTextContent('Next: Short Story · 420 words to go');
+    expect(screen.getByTestId('home-milestone-fun-fact')).toHaveTextContent(
+      'Saved ~17 min so far — enough time to brew 4 espressos.',
+    );
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '58');
+    expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Bottom Bar');
+  });
+
+  it('configures webShim v0.3.0 Bottom Pill defaults and populates appState.lastOutcome after web dictation', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/transcribe')) {
+        return new Response(
+          JSON.stringify({
+            text: 'Ship the sleek bottom pill right above the Dock today',
+            provider: 'groq',
+            model: 'whisper-large-v3-turbo',
+            language: 'en',
+            duration: 3.6,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/cleanup')) {
+        return new Response(
+          JSON.stringify({
+            text: 'Ship the sleek bottom pill right above the Dock today.',
+            provider: 'groq',
+            model: 'llama-3.3-70b-versatile',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const shim = createWebOpenFlowApi({
+      apiBaseUrl: 'http://127.0.0.1:3001',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    try {
+      const version = await shim.invoke(IPC_CHANNELS.APP_GET_VERSION);
+      expect(version).toBe('0.3.0');
+
+      const settings = await shim.settings.get();
+      expect(settings.general.overlayPosition).toBe('bottom');
+      expect(settings.general.notchStyle).toBe('pill');
+      expect(settings.general.overlayAlwaysVisible).toBe(true);
+
+      await shim.dictation.start({ mode: 'toggle' });
+      const pcm = new Int16Array(1600);
+      shim.audio.sendChunk({
+        data: pcm,
+        sampleRate: 16000,
+        channels: 1,
+        format: 'pcm_s16le',
+        sequence: 0,
+        timestamp: Date.now(),
+        durationMs: 100,
+        rmsLevel: 0.4,
+        isSpeech: true,
+        isFinal: true,
+      });
+
+      const transcript = await shim.dictation.stop();
+      expect(transcript).not.toBeNull();
+      expect(transcript?.formattedText).toBe('Ship the sleek bottom pill right above the Dock today.');
+
+      const state = await shim.app.getState();
+      expect(state.lastOutcome).toBeDefined();
+      expect(state.lastOutcome?.text).toBe('Ship the sleek bottom pill right above the Dock today.');
+      expect(state.lastOutcome?.wordCount).toBe(10);
+      expect(state.lastOutcome?.totalWords).toBe(10);
+      expect(state.lastOutcome?.wpm).toBeGreaterThan(0);
+      expect(state.lastOutcome?.averageWpm).toBeGreaterThan(0);
+      expect(state.lastOutcome?.streakDays).toBeGreaterThanOrEqual(1);
+    } finally {
+      shim.dispose();
     }
   });
 });

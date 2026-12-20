@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { app, clipboard, ipcMain, type BrowserWindow } from 'electron';
 import {
   CallsManager,
@@ -8,7 +11,7 @@ import {
   type CallExportFormat as CallsManagerExportFormat,
 } from './calls';
 import { HotkeyManager, isNativeOnlyTrigger, normalizeAccelerator } from './hotkey';
-import { getActiveAppContext, injectText } from './injector';
+import { getActiveAppContext, injectText, readActiveContext } from './injector';
 import { NativeInputHelper } from './nativeInputHelper';
 import {
   getPermissionsStatus,
@@ -61,6 +64,7 @@ import {
   type DictionaryEntry,
   type KeyboardPreset,
   type KeywordRule,
+  type LastDictationOutcome,
   type LlmProvider,
   type NotchStyle,
   type OverlayPosition,
@@ -96,6 +100,113 @@ import {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export const LOCAL_WHISPER_BINARY_CANDIDATES = [
+  '/opt/homebrew/bin/whisper-cli',
+  '/usr/local/bin/whisper-cli',
+  'whisper-cli',
+] as const;
+
+function isExecutableFile(candidatePath: string): boolean {
+  try {
+    const stat = fs.statSync(candidatePath);
+    if (!stat.isFile()) {
+      return false;
+    }
+    fs.accessSync(candidatePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isExistingModelFile(candidatePath: string): boolean {
+  try {
+    const stat = fs.statSync(candidatePath);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function discoverLocalWhisperBinary(
+  candidates: readonly string[] = LOCAL_WHISPER_BINARY_CANDIDATES,
+): string | null {
+  for (const rawCandidate of candidates) {
+    const candidate = rawCandidate.trim();
+    if (!candidate) {
+      continue;
+    }
+    if (candidate.includes('/') || candidate.includes(path.sep)) {
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+      continue;
+    }
+    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    for (const dir of pathEntries) {
+      const resolved = path.join(dir, candidate);
+      if (isExecutableFile(resolved)) {
+        return resolved;
+      }
+    }
+  }
+  return null;
+}
+
+export function discoverLocalWhisperModel(
+  configuredPath: string | undefined,
+  userDataDir: string,
+): string | null {
+  const candidates = [
+    configuredPath?.trim() ?? '',
+    path.join(userDataDir, 'models', 'ggml-base.bin'),
+    path.join(userDataDir, 'models', 'ggml-base.en.bin'),
+    path.join(userDataDir, 'models', 'ggml-tiny.en.bin'),
+    path.join(
+      os.homedir(),
+      'Library',
+      'Application Support',
+      'open-flow',
+      'models',
+      'ggml-base.bin',
+    ),
+    path.join(
+      os.homedir(),
+      'Library',
+      'Application Support',
+      'Open Flow',
+      'models',
+      'ggml-base.bin',
+    ),
+  ].filter(Boolean);
+
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) {
+      continue;
+    }
+    seen.add(candidate);
+    if (isExistingModelFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function isOpenFlowAppContext(
+  ctx: { appName?: string | null; bundleId?: string | null } | null | undefined,
+): boolean {
+  if (!ctx) {
+    return false;
+  }
+  const bundleId = (ctx.bundleId ?? '').trim().toLowerCase();
+  if (bundleId === 'com.openflow.app' || bundleId === 'com.github.electron') {
+    return true;
+  }
+  const appName = (ctx.appName ?? '').trim().toLowerCase();
+  return appName === 'open flow' || appName === 'electron';
 }
 
 function mapStoreSttToShared(provider: AppSettings['transcriptionProvider']): SttProvider {
@@ -185,12 +296,15 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
       overlayPosition:
         overlayPos === 'top' || overlayPos === 'bottom' || overlayPos === 'cursor'
           ? (overlayPos as OverlayPosition)
-          : 'top',
+          : 'bottom',
       notchStyle:
         notchStyleRaw === 'notch' || notchStyleRaw === 'pill'
           ? (notchStyleRaw as NotchStyle)
-          : 'notch',
-      overlayAlwaysVisible: raw.showFloatingWidget,
+          : 'pill',
+      overlayAlwaysVisible:
+        typeof raw.overlayAlwaysVisible === 'boolean'
+          ? raw.overlayAlwaysVisible
+          : raw.showFloatingWidget,
       soundEffects: raw.soundEffectsEnabled,
       theme: raw.theme,
     },
@@ -336,6 +450,7 @@ export function buildStoreSettingsPatch(
     if (patch.general.showDockIcon !== undefined) next.showDockIcon = patch.general.showDockIcon;
     if (patch.general.overlayAlwaysVisible !== undefined) {
       next.showFloatingWidget = patch.general.overlayAlwaysVisible;
+      next.overlayAlwaysVisible = patch.general.overlayAlwaysVisible;
     }
     if (patch.general.soundEffects !== undefined) {
       next.soundEffectsEnabled = patch.general.soundEffects;
@@ -903,6 +1018,7 @@ export class OpenFlowMainController {
   private recordedChunks: AudioChunk[] = [];
   private recordingStartedAt: number | null = null;
   private activeContext: ActiveAppContext | null = null;
+  private activeTranscriptionAbort: AbortController | null = null;
   private pendingSendAfterInject = false;
   private dictationSessionSeq = 0;
   private ipcRegistered = false;
@@ -946,6 +1062,36 @@ export class OpenFlowMainController {
         onToggleDictation: () => {
           void this.toggleDictation();
         },
+        onOverlayPositionChange: (overlayPosition) => {
+          if (this.disposed) {
+            return;
+          }
+          void (async () => {
+            try {
+              const current = await this.store.getSettings();
+              const currentExt = isRecord(current.extensions) ? current.extensions : {};
+              const currentExtGeneral = isRecord(currentExt.general) ? currentExt.general : {};
+              const updatedRaw = await this.store.updateSettings({
+                overlayPosition,
+                extensions: {
+                  ...currentExt,
+                  general: {
+                    ...currentExtGeneral,
+                    overlayPosition,
+                  },
+                },
+              });
+              if (!this.disposed) {
+                this.windows.sendToHub(
+                  IPC_CHANNELS.EVENT_SETTINGS_CHANGED,
+                  mapStoreSettingsToShared(updatedRaw),
+                );
+              }
+            } catch {
+              // Ignore persistence errors during teardown or read-only store state.
+            }
+          })();
+        },
         onOpenHub: () => {
           this.attachHubTestModeGuards();
         },
@@ -968,6 +1114,7 @@ export class OpenFlowMainController {
       activeApp: null,
       permissions: readPermissionsState(),
       lastTranscript: null,
+      lastOutcome: null,
       error: null,
       updatedAt: Date.now(),
     };
@@ -989,6 +1136,9 @@ export class OpenFlowMainController {
     this.applyLoginItemSetting(settings.general.launchAtLogin);
     this.subscribeCallEvents();
     this.windows.init(settings);
+    if (settings.general.overlayAlwaysVisible) {
+      this.windows.showOverlay();
+    }
     this.windows.updateAppState(this.appState);
     if (this.options.registerHotkeys !== false) {
       this.registerHotkeys(settings);
@@ -1011,22 +1161,78 @@ export class OpenFlowMainController {
     this.windows.openHub({ focus: true, ...(tab ? { tab } : {}) });
   }
 
+  public ensureOverlayVisible(): void {
+    if (!this.started || this.disposed) {
+      return;
+    }
+    this.windows.showOverlay();
+  }
+
+  public prepareForQuit(): void {
+    this.windows.setQuitting(true);
+  }
+
   public async dispose(): Promise<void> {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
+    this.dictationSessionSeq += 1;
     this.pendingSendAfterInject = false;
+    if (this.activeTranscriptionAbort) {
+      try {
+        this.activeTranscriptionAbort.abort();
+      } catch {
+        // Ignore abort errors during shutdown.
+      }
+      this.activeTranscriptionAbort = null;
+    }
     for (const unsub of this.callEventUnsubs) {
-      unsub();
+      try {
+        unsub();
+      } catch {
+        // Ignore listener teardown errors.
+      }
     }
     this.callEventUnsubs = [];
-    this.nativeInputHelper.dispose();
-    this.pttHotkey?.dispose();
-    this.toggleHotkey?.dispose();
+    try {
+      this.nativeInputHelper.dispose();
+    } catch {
+      // Ignore native helper teardown errors.
+    }
+    try {
+      this.pttHotkey?.dispose();
+    } catch {
+      // Ignore hotkey teardown errors.
+    }
+    this.pttHotkey = null;
+    try {
+      this.toggleHotkey?.dispose();
+    } catch {
+      // Ignore hotkey teardown errors.
+    }
+    this.toggleHotkey = null;
     this.windows.setQuitting(true);
-    this.windows.dispose();
-    await Promise.all([this.callsManager.close(), this.store.close()]);
+    try {
+      this.windows.dispose();
+    } catch {
+      // Ignore window teardown errors.
+    }
+
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.allSettled([this.callsManager.close(), this.store.close()]),
+        new Promise<void>((resolve) => {
+          timeoutId = setTimeout(resolve, 200);
+          timeoutId.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+    }
   }
 
   private applyLoginItemSetting(openAtLogin: boolean): void {
@@ -1068,6 +1274,65 @@ export class OpenFlowMainController {
     };
     this.windows.updateAppState(this.appState);
     return this.appState;
+  }
+
+  private resolveUserDataDir(): string {
+    if (this.options.userDataDir) {
+      return this.options.userDataDir;
+    }
+    try {
+      if (typeof app?.getPath === 'function') {
+        return app.getPath('userData');
+      }
+    } catch {
+      // Ignore when app.getPath is unavailable (e.g. unit tests).
+    }
+    return path.join(os.homedir(), 'Library', 'Application Support', 'open-flow');
+  }
+
+  private async isHubTextboxFocused(): Promise<boolean> {
+    const hub = this.windows.getHubWindow();
+    if (!hub || hub.isDestroyed() || !hub.isVisible()) {
+      return false;
+    }
+    if (typeof hub.isFocused === 'function' && !hub.isFocused()) {
+      return false;
+    }
+    if (typeof hub.webContents?.executeJavaScript !== 'function') {
+      return false;
+    }
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race<boolean>([
+        hub.webContents
+          .executeJavaScript(
+            `(() => {
+              const el = document.activeElement;
+              if (!el) return false;
+              if (el.isContentEditable) return true;
+              const tag = (el.tagName || '').toUpperCase();
+              if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+              if (tag === 'INPUT') {
+                const type = (el.type || 'text').toLowerCase();
+                const nonText = new Set(['button','submit','reset','checkbox','radio','file','image','range','color','hidden']);
+                return !nonText.has(type) && !el.disabled && !el.readOnly;
+              }
+              return false;
+            })()`,
+          )
+          .then(Boolean),
+        new Promise<boolean>((resolve) => {
+          timerId = setTimeout(() => resolve(false), 150);
+          timerId.unref?.();
+        }),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
   }
 
   private async syncTranscriberFromStore(
@@ -1127,7 +1392,7 @@ export class OpenFlowMainController {
     }
     const styleProfilesConfig = Array.from(styleProfilesByCategory.values());
 
-    const cleanupMode = !settings.formatting.enablePostProcessing
+    const configuredCleanupMode = !settings.formatting.enablePostProcessing
       ? 'off'
       : settings.formatting.llmProvider === 'none'
         ? 'rules'
@@ -1145,8 +1410,35 @@ export class OpenFlowMainController {
     const activeStyleCategory =
       settings.styles?.activeCategory ?? settings.formatting.activeStyleCategory;
 
+    const hasCloudKey = Boolean(
+      settings.transcription.openaiApiKey.trim() || settings.transcription.groqApiKey.trim(),
+    );
+    const sttProviderRaw = settings.transcription.sttProvider as string;
+    const wantsLocalWhisper =
+      !hasCloudKey || sttProviderRaw === 'whisper-local' || sttProviderRaw === 'local';
+    const localCommand = discoverLocalWhisperBinary();
+    const localModelPath = discoverLocalWhisperModel(
+      settings.transcription.localWhisperModelPath,
+      this.resolveUserDataDir(),
+    );
+    const hasCustomEndpoint = Boolean(settings.transcription.customEndpointUrl.trim());
+    const useLocalMetalWhisper = Boolean(
+      wantsLocalWhisper && !hasCustomEndpoint && localCommand && localModelPath,
+    );
+
+    const cleanupMode = useLocalMetalWhisper
+      ? settings.formatting.enablePostProcessing
+        ? 'rules'
+        : 'off'
+      : configuredCleanupMode;
+
+    const resolvedLanguage =
+      !settings.transcription.language.trim() || settings.transcription.language === 'auto'
+        ? 'auto'
+        : settings.transcription.language;
+
     this.transcriber.updateConfig({
-      provider: mapTranscriberProvider(settings),
+      provider: useLocalMetalWhisper ? 'local' : mapTranscriberProvider(settings),
       allowFallback: true,
       openaiApiKey: settings.transcription.openaiApiKey || undefined,
       groqApiKey: settings.transcription.groqApiKey || undefined,
@@ -1166,9 +1458,10 @@ export class OpenFlowMainController {
         settings.formatting.llmProvider === 'groq' && settings.formatting.llmModel
           ? settings.formatting.llmModel
           : undefined,
-      localModelPath: settings.transcription.localWhisperModelPath || undefined,
+      localCommand: localCommand ?? undefined,
+      localModelPath: localModelPath ?? (settings.transcription.localWhisperModelPath || undefined),
       localEndpoint: settings.transcription.customEndpointUrl || undefined,
-      language: settings.transcription.language,
+      language: resolvedLanguage,
       cleanupMode,
       cleanupProvider,
       writingStyle: settings.formatting.defaultStyle,
@@ -1493,6 +1786,7 @@ export class OpenFlowMainController {
       audioLevel: 0,
       activeApp: this.activeContext,
       permissions: readPermissionsState(),
+      lastOutcome: null,
       error: null,
     });
     this.windows.sendRecordingStart(mode, this.recordingStartedAt);
@@ -1546,19 +1840,29 @@ export class OpenFlowMainController {
       }
 
       const firstChunk = chunks[0];
-      const result = await this.transcriber.transcribe(
-        {
-          buffer: wavBuffer,
-          mimeType: 'audio/wav',
-          fileName: 'dictation.wav',
-          durationMs,
-          sampleRate: firstChunk?.sampleRate || settings.audio.sampleRate,
-          channels: firstChunk?.channels || 1,
-        },
-        {
-          appContext: this.activeContext ?? undefined,
-        },
-      );
+      const abortController = new AbortController();
+      this.activeTranscriptionAbort = abortController;
+      let result: Awaited<ReturnType<Transcriber['transcribe']>>;
+      try {
+        result = await this.transcriber.transcribe(
+          {
+            buffer: wavBuffer,
+            mimeType: 'audio/wav',
+            fileName: 'dictation.wav',
+            durationMs,
+            sampleRate: firstChunk?.sampleRate || settings.audio.sampleRate,
+            channels: firstChunk?.channels || 1,
+          },
+          {
+            appContext: this.activeContext ?? undefined,
+            signal: abortController.signal,
+          },
+        );
+      } finally {
+        if (this.activeTranscriptionAbort === abortController) {
+          this.activeTranscriptionAbort = null;
+        }
+      }
 
       if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
         this.pendingSendAfterInject = false;
@@ -1566,10 +1870,47 @@ export class OpenFlowMainController {
       }
 
       const finalText = result.text.trim();
+      if (!finalText) {
+        this.pendingSendAfterInject = false;
+        this.updateAppState({
+          status: 'idle',
+          isRecording: false,
+          isProcessing: false,
+          partialTranscript: '',
+          error: null,
+        });
+        return null;
+      }
+
+      const liveContext = await readActiveContext({ includeSelectedText: false }).catch(() => null);
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+        this.pendingSendAfterInject = false;
+        return null;
+      }
+
+      const effectiveContext: ActiveAppContext | null = liveContext?.appName
+        ? {
+            appName: liveContext.appName,
+            bundleId: liveContext.bundleId,
+            processName: liveContext.processName,
+            windowTitle: liveContext.windowTitle,
+            url: liveContext.url,
+          }
+        : this.activeContext;
+
       let injected = false;
       let injectionError: string | null = null;
+      let outcomeReason: string | undefined;
 
-      if (finalText) {
+      const openFlowFocused = isOpenFlowAppContext(effectiveContext);
+      const hubTextboxFocused = openFlowFocused ? await this.isHubTextboxFocused() : false;
+
+      if (openFlowFocused && !hubTextboxFocused) {
+        this.pendingSendAfterInject = false;
+        await Promise.resolve(clipboard.writeText(finalText)).catch(() => undefined);
+        injected = false;
+        outcomeReason = 'Select a textbox first, then dictate';
+      } else {
         this.updateAppState({ status: 'injecting' });
         const injectRes = await injectText(finalText, {
           prePasteDelayMs: rawSettings.pasteDelayMs,
@@ -1580,8 +1921,15 @@ export class OpenFlowMainController {
           return null;
         }
         injected = injectRes.injected;
-        if (!injectRes.injected && injectRes.error) {
-          injectionError = injectRes.error;
+        if (!injectRes.injected) {
+          if (injectRes.error) {
+            injectionError = injectRes.error;
+          }
+          await Promise.resolve(clipboard.writeText(finalText)).catch(() => undefined);
+          outcomeReason =
+            injectRes.skippedReason === 'accessibility-denied'
+              ? 'Enable Accessibility to paste automatically'
+              : 'Select a textbox first, then dictate';
         }
         if (this.pendingSendAfterInject) {
           this.pendingSendAfterInject = false;
@@ -1589,19 +1937,18 @@ export class OpenFlowMainController {
             this.triggerSystemSendEnter();
           }
         }
-      } else {
-        this.pendingSendAfterInject = false;
       }
 
+      const spokenDurationMs = Math.max(durationMs, result.audioDurationMs ?? 0);
       const styleApplied = result.cleanupApplied.styleProfileApplied;
       const saved = await this.store.addHistoryEntry({
         rawText: result.rawText,
-        formattedText: result.text,
+        formattedText: finalText,
         language: result.language || settings.transcription.language,
-        durationMs: result.durationMs,
-        appName: this.activeContext?.appName ?? null,
-        appBundleId: this.activeContext?.bundleId ?? null,
-        windowTitle: this.activeContext?.windowTitle ?? null,
+        durationMs: spokenDurationMs,
+        appName: effectiveContext?.appName ?? null,
+        appBundleId: effectiveContext?.bundleId ?? null,
+        windowTitle: effectiveContext?.windowTitle ?? null,
         provider: result.providerUsed,
         model: result.modelUsed,
         mode: this.appState.mode === 'hold' ? 'push-to-talk' : 'hands-free',
@@ -1618,10 +1965,29 @@ export class OpenFlowMainController {
         respectSaveHistorySetting: true,
       });
 
-      const wordCount = finalText ? finalText.split(/\s+/).length : 0;
+      const wordCount = finalText.split(/\s+/).filter(Boolean).length;
+      const wpm =
+        wordCount > 0 && spokenDurationMs > 0
+          ? Math.round(wordCount / (Math.max(spokenDurationMs, 500) / 60_000))
+          : 0;
+      const stats = await this.store.getStats();
+      const totalWords = saved ? stats.totalWords : stats.totalWords + wordCount;
+      const lastOutcome: LastDictationOutcome = {
+        text: finalText,
+        injected,
+        ...(outcomeReason ? { reason: outcomeReason } : {}),
+        wpm,
+        wordCount,
+        totalWords,
+        averageWpm: stats.averageWpm || wpm,
+        streakDays: Math.max(1, stats.streakDays),
+        timestamp: Date.now(),
+      };
+
       const transcriptItem: TranscriptItem = saved
         ? {
             ...mapHistoryEntryToTranscriptItem(saved),
+            wpm,
             appliedDictionaryIds: result.cleanupApplied.appliedDictionaryIds,
             appliedSnippetIds: result.cleanupApplied.appliedSnippetIds,
             injected,
@@ -1629,20 +1995,20 @@ export class OpenFlowMainController {
         : {
             id: `temp-${Date.now()}`,
             rawText: result.rawText,
-            formattedText: result.text,
+            formattedText: finalText,
             createdAt: Date.now(),
-            durationMs: result.durationMs,
+            durationMs: spokenDurationMs,
             wordCount,
-            wpm:
-              result.durationMs > 0
-                ? Math.round(wordCount / (result.durationMs / 60_000))
-                : 0,
+            wpm,
             language: result.language || settings.transcription.language,
-            appName: this.activeContext?.appName ?? null,
-            appBundleId: this.activeContext?.bundleId ?? null,
-            windowTitle: this.activeContext?.windowTitle ?? null,
+            appName: effectiveContext?.appName ?? null,
+            appBundleId: effectiveContext?.bundleId ?? null,
+            windowTitle: effectiveContext?.windowTitle ?? null,
             style: settings.formatting.defaultStyle,
-            sttProvider: settings.transcription.sttProvider,
+            sttProvider:
+              result.providerUsed === 'openai' || result.providerUsed === 'groq'
+                ? result.providerUsed
+                : 'whisper-local',
             sttModel: result.modelUsed,
             llmProvider: settings.formatting.llmProvider,
             llmModel: settings.formatting.llmModel || null,
@@ -1658,7 +2024,9 @@ export class OpenFlowMainController {
         isRecording: false,
         isProcessing: false,
         partialTranscript: '',
+        activeApp: effectiveContext,
         lastTranscript: transcriptItem,
+        lastOutcome,
         error: null,
       });
       return transcriptItem;
@@ -1683,6 +2051,14 @@ export class OpenFlowMainController {
   private async cancelDictation(): Promise<void> {
     this.dictationSessionSeq += 1;
     this.pendingSendAfterInject = false;
+    if (this.activeTranscriptionAbort) {
+      try {
+        this.activeTranscriptionAbort.abort();
+      } catch {
+        // Ignore abort errors on cancel.
+      }
+      this.activeTranscriptionAbort = null;
+    }
     this.resetHotkeysToIdle();
 
     const wasActive = this.appState.isRecording || this.appState.isProcessing;
@@ -2441,11 +2817,21 @@ if (typeof app?.requestSingleInstanceLock === 'function' && !process.env.VITEST)
     app.quit();
   } else {
     app.on('second-instance', () => {
-      void startPromise?.then(() => controller?.openHub());
+      void startPromise?.then(() => {
+        controller?.openHub();
+        controller?.ensureOverlayVisible();
+      });
     });
 
     app.on('activate', () => {
-      void startPromise?.then(() => controller?.openHub());
+      void startPromise?.then(() => {
+        controller?.openHub();
+        controller?.ensureOverlayVisible();
+      });
+    });
+
+    app.on('before-quit', () => {
+      controller?.prepareForQuit();
     });
 
     app.on('window-all-closed', () => {

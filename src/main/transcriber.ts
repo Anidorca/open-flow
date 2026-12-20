@@ -1574,6 +1574,45 @@ function normalizeWhitespace(text: string): string {
     .trim();
 }
 
+const WHISPER_TIMESTAMP_PREFIX_REGEX =
+  /^\s*\[\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}\]\s*/gm;
+
+const WHISPER_ALLCAPS_TOKEN_REGEX = /\[\s*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*\]/g;
+
+const WHISPER_NON_SPEECH_ARTIFACT_REGEX =
+  /[\[(]\s*(?:blank[_\s]+audio|silence|no[_\s]+(?:audio|speech|sound)|inaudible|unintelligible|music(?:\s+(?:playing|fades?|fading|starts?|stops?|continues?))?|(?:upbeat|soft|gentle|calm|dramatic|background|piano|guitar|electronic|instrumental|loud|quiet|faint)\s+music|(?:mouse\s+|keyboard\s+)?clicking|clicks?|typing|tapping|applause|clapping|laughter|laughs?|laughing|chuckles?|chuckling|cough(?:s|ing)?|sigh(?:s|ing)?|breath(?:ing|es?)?|inhales?|exhales?|sniffs?|sniffling|throat\s+clearing|clears?\s+throat|static(?:\s+noise)?|(?:background|ambient|mic|microphone|white|wind)\s+noise|noise|sound(?:\s+effect)?|beep(?:s|ing)?|buzz(?:es|ing)?|ring(?:s|ing)?|phone\s+ringing|bell\s+ringing|whistl(?:es?|ing)|humm?ing|cheering|cheers|footsteps|door\s+(?:slams?|closing|opening)|wind\s+blowing|water\s+running|(?:speaking\s+(?:in\s+)?)?foreign\s+language|mumbling|whispering|yawning|gasps?|groaning|grunting|snoring|panting|popping|rustling|thud|bang|knocking|birds?\s+chirping|dogs?\s+barking|sirens?)\s*[\])]/gi;
+
+/**
+ * Strip whisper.cpp non-speech/ambient artifacts (e.g. `[BLANK_AUDIO]`, `(music)`,
+ * `(clicking)`, `[Music]`, musical note markers) so silent/ambient recordings do not
+ * inject junk text.
+ */
+export function cleanLocalWhisperArtifacts(rawText: string): string {
+  if (!rawText) {
+    return '';
+  }
+
+  let cleaned = rawText
+    .replace(/\r\n?/g, '\n')
+    .replace(WHISPER_TIMESTAMP_PREFIX_REGEX, '')
+    .replace(WHISPER_ALLCAPS_TOKEN_REGEX, ' ')
+    .replace(WHISPER_NON_SPEECH_ARTIFACT_REGEX, ' ')
+    .replace(/[♪♫♩♬]+/g, ' ');
+
+  cleaned = cleaned
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter((line) => line.length > 0)
+    .join(' ')
+    .trim();
+
+  if (!cleaned || /^[\s.,!?;:\-–—…'"`~_*()[\]]+$/.test(cleaned)) {
+    return '';
+  }
+
+  return cleaned;
+}
+
 /**
  * Remove hesitation fillers (e.g. "um", "uh", "erm", ", you know,") and immediate
  * accidental word stutters while preserving genuine lexical usage.
@@ -3067,7 +3106,7 @@ export class Transcriber {
           model: params.model,
           response_format: responseFormat,
           temperature: String(this.config.temperature ?? 0),
-          language: params.language,
+          language: params.language && params.language !== 'auto' ? params.language : undefined,
           prompt: params.prompt,
         }),
       }),
@@ -3125,7 +3164,7 @@ export class Transcriber {
           body: createAudioFormData(bytes, mimeType, fileName, {
             model: localModel,
             response_format: 'json',
-            language,
+            language: language && language !== 'auto' ? language : undefined,
             prompt,
           }),
         }),
@@ -3141,7 +3180,7 @@ export class Transcriber {
       }
 
       return {
-        rawText: json.text,
+        rawText: cleanLocalWhisperArtifacts(json.text),
         providerUsed: 'local',
         modelUsed: 'local-http-whisper',
         language: typeof json.language === 'string' ? json.language : language,
@@ -3151,47 +3190,15 @@ export class Transcriber {
     const command = this.config.localCommand?.trim();
     const modelPath = this.config.localModelPath?.trim();
     if (command && modelPath) {
-      const tempDir = await mkdtemp(join(tmpdir(), 'openflow-whisper-'));
-      const safeBaseName = basename(fileName).replace(/[^A-Za-z0-9._-]/g, '_') || 'recording.webm';
-      const audioPath = join(tempDir, `${randomUUID()}-${safeBaseName}`);
-      try {
-        await writeFile(audioPath, bytes);
-        const args = ['-m', modelPath, '-f', audioPath, '-nt'];
-        if (language?.trim()) {
-          args.push('-l', language.trim());
-        }
-        if (prompt?.trim()) {
-          args.push('--prompt', prompt.trim());
-        }
-
-        const timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-        const { stdout } = await execFileAsync(command, args, {
-          timeout: timeoutMs,
-          maxBuffer: 10 * 1024 * 1024,
-          signal,
-        });
-
-        return {
-          rawText: stdout.trim(),
-          providerUsed: 'local',
-          modelUsed: modelPath,
-          language,
-        };
-      } catch (err) {
-        if (signal?.aborted) {
-          throw new TranscriberError('ABORTED', 'Local transcription aborted', {
-            provider: 'local',
-            cause: err,
-          });
-        }
-        throw new TranscriberError(
-          'LOCAL_UNAVAILABLE',
-          `Local Whisper CLI execution failed: ${err instanceof Error ? err.message : String(err)}`,
-          { provider: 'local', cause: err },
-        );
-      } finally {
-        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-      }
+      return this.transcribeWithLocalCli(
+        command,
+        modelPath,
+        bytes,
+        fileName,
+        language,
+        prompt,
+        signal,
+      );
     }
 
     throw new TranscriberError(
@@ -3199,6 +3206,70 @@ export class Transcriber {
       'Local Whisper is not configured (set localEndpoint or localCommand + localModelPath).',
       { provider: 'local' },
     );
+  }
+
+  private async transcribeWithLocalCli(
+    command: string,
+    modelPath: string,
+    bytes: Uint8Array,
+    fileName: string,
+    language?: string,
+    prompt?: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    rawText: string;
+    providerUsed: 'local';
+    modelUsed: string;
+    language?: string;
+    segments?: TranscriptionSegment[];
+  }> {
+    const tempDir = await mkdtemp(join(tmpdir(), 'openflow-whisper-'));
+    const safeBaseName = basename(fileName).replace(/[^A-Za-z0-9._-]/g, '_') || 'recording.wav';
+    const audioPath = join(tempDir, `${randomUUID()}-${safeBaseName}`);
+    try {
+      await writeFile(audioPath, bytes);
+      const args = ['-m', modelPath, '-f', audioPath, '-nt', '-np'];
+      const normalizedLang = language?.trim();
+      const isEnglishOnlyModel = /\.en\.bin$/i.test(modelPath);
+      if (normalizedLang && normalizedLang !== 'auto') {
+        args.push('-l', normalizedLang);
+      } else if (!isEnglishOnlyModel) {
+        args.push('-l', 'auto');
+      } else {
+        args.push('-l', 'en');
+      }
+      if (prompt?.trim()) {
+        args.push('--prompt', prompt.trim());
+      }
+
+      const timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      const { stdout } = await execFileAsync(command, args, {
+        timeout: timeoutMs,
+        maxBuffer: 10 * 1024 * 1024,
+        signal,
+      });
+
+      return {
+        rawText: cleanLocalWhisperArtifacts(stdout),
+        providerUsed: 'local',
+        modelUsed: modelPath,
+        language: normalizedLang || (isEnglishOnlyModel ? 'en' : 'auto'),
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new TranscriberError('ABORTED', 'Local transcription aborted', {
+          provider: 'local',
+          cause: err,
+        });
+      }
+      throw new TranscriberError(
+        'LOCAL_UNAVAILABLE',
+        `Local Whisper CLI execution failed: ${err instanceof Error ? err.message : String(err)}`,
+        { provider: 'local', cause: err },
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   private transcribeMock(

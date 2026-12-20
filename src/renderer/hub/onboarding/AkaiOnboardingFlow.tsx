@@ -13,6 +13,7 @@ import {
   type StyleCategory,
   type Unsubscribe,
 } from '../../../shared/types';
+import { buildMilestoneSummary } from '../../../shared/milestones';
 import { isWebMode } from '../components/StagingFeedbackBanner';
 import './akaiOnboarding.css';
 
@@ -142,9 +143,9 @@ const IDLE_BARS = [0.22, 0.28, 0.36, 0.42, 0.48, 0.48, 0.42, 0.36, 0.28, 0.22] a
 
 const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   available: true,
-  filename: 'Open Flow-0.2.0-arm64.dmg',
-  downloadFilename: 'Open-Flow-0.2.0-arm64.dmg',
-  version: '0.2.0',
+  filename: 'Open Flow-0.3.0-arm64.dmg',
+  downloadFilename: 'Open-Flow-0.3.0-arm64.dmg',
+  version: '0.3.0',
   arch: 'arm64',
   platform: 'darwin',
   sizeBytes: 0,
@@ -153,6 +154,129 @@ const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   sha256: null,
   downloadUrl: '/download/mac',
 };
+
+const BOTTOM_PILL_PREVIEW_STYLES = `
+.akai-flow .akai-notch-bars.is-white .akai-notch-bar {
+  background: #ffffff;
+}
+.akai-flow .akai-notch-bars.is-idle .akai-notch-bar {
+  opacity: 0.55;
+}
+.akai-flow .akai-pill-ctrl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+.akai-flow .akai-pill-ctrl:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.akai-flow .akai-pill-ctrl:active {
+  transform: scale(0.94);
+}
+.akai-flow .akai-pill-ctrl.is-muted {
+  opacity: 0.45;
+  cursor: default;
+  pointer-events: none;
+}
+.akai-flow .akai-pill-ctrl.is-confirm {
+  background: rgba(194, 234, 224, 0.2);
+  border-color: rgba(194, 234, 224, 0.55);
+  color: #c2eae0;
+}
+.akai-flow .akai-pill-ctrl.is-confirm:hover {
+  background: #c2eae0;
+  color: #090802;
+}
+.akai-flow .akai-pill-outcome-card {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(22, 22, 20, 0.96) 0%, rgba(12, 12, 10, 0.98) 100%);
+  border: 1px solid rgba(194, 234, 224, 0.34);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.52), 0 0 24px rgba(194, 234, 224, 0.12);
+}
+.akai-flow .akai-pill-outcome-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.akai-flow .akai-pill-outcome-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.akai-flow .akai-pill-outcome-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(44, 232, 144, 0.14);
+  color: #2ce890;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.akai-flow .akai-pill-outcome-speed {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  color: #c2eae0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(194, 234, 224, 0.12);
+}
+.akai-flow .akai-pill-outcome-copy {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-family: var(--akai-font-display);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.akai-flow .akai-pill-outcome-copy:hover {
+  background: rgba(194, 234, 224, 0.18);
+  border-color: rgba(194, 234, 224, 0.45);
+}
+.akai-flow .akai-pill-outcome-text {
+  margin: 0;
+  font-size: 13px;
+  color: #f4f4f2;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.akai-flow .akai-pill-outcome-milestone {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+  color: rgba(244, 244, 242, 0.72);
+}
+`;
 
 const MX_KEYS_PRESETS: ReadonlyArray<{ value: string; label: string; badge?: string }> = [
   { value: 'Control+Alt', label: 'Ctrl + Option', badge: 'Recommended' },
@@ -769,6 +893,19 @@ function CheckIcon({ size = 14 }: { size?: number }) {
   );
 }
 
+function CloseSmallIcon({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path
+        d="M2.5 2.5l7 7M9.5 2.5l-7 7"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 function ArrowRightIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1110,8 +1247,8 @@ export function AkaiOnboardingFlow({
   const peakModifiersRef = useRef<Set<string>>(new Set());
   const mouseClearedByUserRef = useRef<boolean>(false);
 
-  // Step 3: Voice Test & Live Transcription Notch
-  const [overlayPosition, setOverlayPosition] = useState<OverlayPosition>('top');
+  // Step 3: Voice Test & Live Bottom Pill / Transcription Notch
+  const [overlayPosition, setOverlayPosition] = useState<OverlayPosition>('bottom');
   const [notchPhase, setNotchPhase] = useState<NotchPhase>('ready');
   const [notchBars, setNotchBars] = useState<number[]>([...IDLE_BARS]);
   const [listenSeconds, setListenSeconds] = useState<number>(0);
@@ -1131,6 +1268,7 @@ export function AkaiOnboardingFlow({
   const [showApiKeyField, setShowApiKeyField] = useState<boolean>(false);
   const [optionalApiKey, setOptionalApiKey] = useState<string>('');
   const [apiKeySavedNotice, setApiKeySavedNotice] = useState<string>('');
+  const [copiedPreview, setCopiedPreview] = useState<boolean>(false);
 
   // Step 4: Ready / Download
   const [installerInfo, setInstallerInfo] = useState<InstallerInfo>(DEFAULT_INSTALLER_INFO);
@@ -1159,7 +1297,9 @@ export function AkaiOnboardingFlow({
   const listenTimerRef = useRef<number | null>(null);
   const capturedSpeechRef = useRef<string>('');
   const simTimersRef = useRef<number[]>([]);
+  const isSimulatingRef = useRef<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
+  const previewCopyTimerRef = useRef<number | null>(null);
   const mouseFlashTimerRef = useRef<number | null>(null);
   const notchPhaseRef = useRef<NotchPhase>('ready');
   const startedByHoldRef = useRef<boolean>(false);
@@ -1192,6 +1332,7 @@ export function AkaiOnboardingFlow({
   }, []);
 
   const clearSimulationTimers = useCallback(() => {
+    isSimulatingRef.current = false;
     for (const id of simTimersRef.current) {
       window.clearTimeout(id);
       window.clearInterval(id);
@@ -1407,6 +1548,7 @@ export function AkaiOnboardingFlow({
       stopAudioHardware();
       setNativeTestMode(false);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (previewCopyTimerRef.current !== null) window.clearTimeout(previewCopyTimerRef.current);
       if (mouseFlashTimerRef.current !== null) window.clearTimeout(mouseFlashTimerRef.current);
     };
   }, [clearSimulationTimers, stopAudioHardware]);
@@ -1913,7 +2055,7 @@ export function AkaiOnboardingFlow({
     };
   }, [deviceTab, hotkey, markDirty, mouseButton, recordingCustom, step]);
 
-  // Step 3: Notch Position Toggle (persists immediately to settings.general.overlayPosition)
+  // Step 3: Overlay Position Toggle (persists immediately to settings.general)
   const handleSelectOverlayPosition = useCallback(
     (pos: OverlayPosition) => {
       markDirty('overlayPosition');
@@ -1924,6 +2066,7 @@ export function AkaiOnboardingFlow({
           general: {
             overlayPosition: pos,
             notchStyle: pos === 'top' ? 'notch' : 'pill',
+            overlayAlwaysVisible: true,
           },
         } as unknown as PartialSettings;
         void Promise.resolve(bridge.settings.update(patch)).catch(() => undefined);
@@ -2511,6 +2654,7 @@ export function AkaiOnboardingFlow({
   const handleSimulateVoiceTest = useCallback(() => {
     clearSimulationTimers();
     stopAudioHardware();
+    isSimulatingRef.current = true;
     setVoiceError(null);
     setCheckedResult(null);
     setLiveTranscript('');
@@ -2540,6 +2684,7 @@ export function AkaiOnboardingFlow({
       setLiveTranscript(VOICE_TEST_PROMPT);
 
       const doneId = window.setTimeout(() => {
+        isSimulatingRef.current = false;
         const result = cleanAndCheckTranscript(VOICE_TEST_PROMPT);
         const wpm = 152;
         setCheckedResult(result);
@@ -2558,6 +2703,60 @@ export function AkaiOnboardingFlow({
     }, 1400);
     simTimersRef.current.push(checkId);
   }, [clearSimulationTimers, persistProgress, stopAudioHardware, updateNotchPhase]);
+
+  const handleCancelVoiceTest = useCallback(() => {
+    clearSimulationTimers();
+    stopAudioHardware();
+    startedByHoldRef.current = false;
+    setLiveTranscript('');
+    setListenSeconds(0);
+    setNotchBars([...IDLE_BARS]);
+    updateNotchPhase('ready');
+  }, [clearSimulationTimers, stopAudioHardware, updateNotchPhase]);
+
+  const handleFinishVoiceTest = useCallback(() => {
+    if (notchPhaseRef.current !== 'listening') return;
+    if (isSimulatingRef.current) {
+      clearSimulationTimers();
+      updateNotchPhase('checking');
+      setLiveTranscript(VOICE_TEST_PROMPT);
+      const doneId = window.setTimeout(() => {
+        const result = cleanAndCheckTranscript(VOICE_TEST_PROMPT);
+        const wpm = 152;
+        setCheckedResult(result);
+        setLiveTranscript(result.cleanedText);
+        setTestWpm(wpm);
+        setMicVerified(true);
+        updateNotchPhase('checked');
+        setNotchBars([...IDLE_BARS]);
+        persistProgress('test', {
+          micVerified: true,
+          testWpm: wpm,
+          testedTranscript: result.cleanedText,
+        });
+      }, 640);
+      simTimersRef.current.push(doneId);
+      return;
+    }
+    stopLiveVoiceTest();
+  }, [clearSimulationTimers, persistProgress, stopLiveVoiceTest, updateNotchPhase]);
+
+  const handleCopyPreview = useCallback(async () => {
+    const text = checkedResult?.cleanedText;
+    if (!text) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+    setCopiedPreview(true);
+    if (previewCopyTimerRef.current !== null) {
+      window.clearTimeout(previewCopyTimerRef.current);
+    }
+    previewCopyTimerRef.current = window.setTimeout(() => setCopiedPreview(false), 1800);
+  }, [checkedResult?.cleanedText]);
 
   // Step 3: Allow holding/pressing chosen shortcut or Mouse 4 right on the Test step!
   useEffect(() => {
@@ -2705,7 +2904,7 @@ export function AkaiOnboardingFlow({
   const terminalDownloadUrl = installerInfo.remoteUrl
     ? installerInfo.remoteUrl
     : `${originUrl}${installerInfo.downloadUrl}`;
-  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.2.0-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.2.0-arm64.dmg'}`;
+  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.3.0-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.3.0-arm64.dmg'}`;
 
   const handleCopyTerminal = useCallback(async () => {
     try {
@@ -2754,6 +2953,7 @@ export function AkaiOnboardingFlow({
           general: {
             overlayPosition,
             notchStyle: overlayPosition === 'top' ? 'notch' : 'pill',
+            overlayAlwaysVisible: true,
           },
           hotkeys: {
             pushToTalk: hotkey,
@@ -2849,6 +3049,17 @@ export function AkaiOnboardingFlow({
       ? 'OpenAI key detected'
       : 'Starts with sk- or gsk_';
 
+  const previewMilestone = useMemo(() => {
+    const words = checkedResult?.cleanedText
+      ? checkedResult.cleanedText.trim().split(/\s+/).filter(Boolean).length
+      : 0;
+    return buildMilestoneSummary({
+      totalWords: words,
+      averageWpm: testWpm || 152,
+      streakDays: 1,
+    });
+  }, [checkedResult?.cleanedText, testWpm]);
+
   const formatTimer = (secs: number) => {
     const m = Math.floor(secs / 60);
     const s = secs % 60;
@@ -2860,6 +3071,7 @@ export function AkaiOnboardingFlow({
       className={`akai-flow${!effectiveWebMode ? ' is-desktop' : ''}`}
       data-testid="akai-onboarding-flow"
     >
+      <style>{BOTTOM_PILL_PREVIEW_STYLES}</style>
       {/* Subtle Akai orbital radiance */}
       <div className="akai-backdrop" aria-hidden="true">
         <div className="akai-backdrop-glow" />
@@ -2912,43 +3124,131 @@ export function AkaiOnboardingFlow({
 
       {/* Main Centered Single-Focus Card */}
       <main className="akai-center" aria-label="Open Flow Setup">
-        {/* Live Transcription Notch anchored cleanly at the top on Step 3 */}
+        {/* Live Bottom Pill / Top Notch Preview on Step 3 */}
         {step === 'test' ? (
           <div
             className={`akai-notch-anchor${overlayPosition === 'top' ? ' is-top-notch' : ' is-bottom-bar'}`}
             aria-live="polite"
           >
+            {notchPhase === 'checked' && checkedResult ? (
+              <div
+                className="akai-pill-outcome-card"
+                data-testid="onboarding-checked-popup-card"
+              >
+                <div className="akai-pill-outcome-head">
+                  <div className="akai-pill-outcome-badges">
+                    <span className="akai-pill-outcome-status">
+                      <CheckIcon size={11} />
+                      <span>Cleaned &amp; ready</span>
+                    </span>
+                    {testWpm > 0 ? (
+                      <span className="akai-pill-outcome-speed">
+                        ⚡ {testWpm} WPM · {previewMilestone.speedMultiplier}× faster
+                      </span>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="akai-pill-outcome-copy"
+                    onClick={() => void handleCopyPreview()}
+                  >
+                    {copiedPreview ? 'Copied ✓' : 'Copy'}
+                  </button>
+                </div>
+                <p className="akai-pill-outcome-text">&ldquo;{checkedResult.cleanedText}&rdquo;</p>
+                <div className="akai-pill-outcome-milestone">
+                  <span aria-hidden="true">{previewMilestone.current.emoji}</span>
+                  <span>
+                    {previewMilestone.speedLine} · {previewMilestone.funFact}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+
             <div
               className={`akai-live-notch is-${notchPhase}${overlayPosition === 'top' ? ' is-notch-shape' : ' is-pill-shape'}`}
               data-testid="live-transcription-notch"
               data-notch-state={notchPhase}
             >
               {notchPhase === 'ready' ? (
-                <>
-                  <span className="akai-notch-dot" aria-hidden="true" />
-                  <span className="akai-notch-label">Ready</span>
-                </>
+                overlayPosition === 'top' ? (
+                  <>
+                    <span className="akai-notch-dot" aria-hidden="true" />
+                    <span className="akai-notch-label">Ready</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="akai-pill-ctrl is-muted" aria-hidden="true">
+                      <CloseSmallIcon />
+                    </span>
+                    <div className="akai-notch-bars is-white is-idle" aria-hidden="true">
+                      {IDLE_BARS.map((level, idx) => (
+                        <span
+                          key={idx}
+                          className="akai-notch-bar"
+                          style={{ transform: `scaleY(${level.toFixed(3)})` }}
+                        />
+                      ))}
+                    </div>
+                    <span className="akai-pill-ctrl is-muted" aria-hidden="true">
+                      <CheckIcon size={11} />
+                    </span>
+                  </>
+                )
               ) : null}
 
               {notchPhase === 'listening' ? (
-                <>
-                  <span className="akai-notch-dot is-live" aria-hidden="true" />
-                  <div className="akai-notch-bars" aria-label="Live microphone waveform">
-                    {notchBars.map((level, idx) => (
-                      <span
-                        key={idx}
-                        className="akai-notch-bar"
-                        style={{ transform: `scaleY(${level.toFixed(3)})` }}
-                      />
-                    ))}
-                  </div>
-                  <span className="akai-notch-time">{formatTimer(listenSeconds)}</span>
-                </>
+                overlayPosition === 'top' ? (
+                  <>
+                    <span className="akai-notch-dot is-live" aria-hidden="true" />
+                    <div className="akai-notch-bars" aria-label="Live microphone waveform">
+                      {notchBars.map((level, idx) => (
+                        <span
+                          key={idx}
+                          className="akai-notch-bar"
+                          style={{ transform: `scaleY(${level.toFixed(3)})` }}
+                        />
+                      ))}
+                    </div>
+                    <span className="akai-notch-time">{formatTimer(listenSeconds)}</span>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="akai-pill-ctrl is-cancel"
+                      aria-label="Cancel voice test"
+                      onClick={handleCancelVoiceTest}
+                    >
+                      <CloseSmallIcon />
+                    </button>
+                    <div className="akai-notch-bars is-white" aria-label="Live microphone waveform">
+                      {notchBars.map((level, idx) => (
+                        <span
+                          key={idx}
+                          className="akai-notch-bar"
+                          style={{ transform: `scaleY(${level.toFixed(3)})` }}
+                        />
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="akai-pill-ctrl is-confirm"
+                      aria-label="Finish voice test"
+                      onClick={handleFinishVoiceTest}
+                    >
+                      <CheckIcon size={11} />
+                    </button>
+                  </>
+                )
               ) : null}
 
               {notchPhase === 'checking' ? (
                 <>
-                  <div className="akai-notch-bars is-frozen" aria-hidden="true">
+                  <div
+                    className={`akai-notch-bars is-frozen${overlayPosition !== 'top' ? ' is-white' : ''}`}
+                    aria-hidden="true"
+                  >
                     {IDLE_BARS.map((level, idx) => (
                       <span
                         key={idx}
@@ -2977,20 +3277,20 @@ export function AkaiOnboardingFlow({
               <button
                 type="button"
                 role="radio"
-                aria-checked={overlayPosition === 'top'}
-                className={`akai-pos-chip${overlayPosition === 'top' ? ' is-active' : ''}`}
-                onClick={() => handleSelectOverlayPosition('top')}
-              >
-                Top Notch
-              </button>
-              <button
-                type="button"
-                role="radio"
                 aria-checked={overlayPosition === 'bottom'}
                 className={`akai-pos-chip${overlayPosition === 'bottom' ? ' is-active' : ''}`}
                 onClick={() => handleSelectOverlayPosition('bottom')}
               >
                 Bottom Bar
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={overlayPosition === 'top'}
+                className={`akai-pos-chip${overlayPosition === 'top' ? ' is-active' : ''}`}
+                onClick={() => handleSelectOverlayPosition('top')}
+              >
+                Top Notch
               </button>
             </div>
           </div>
@@ -3396,7 +3696,11 @@ export function AkaiOnboardingFlow({
             <>
               <div className="akai-card-head">
                 <h1 className="akai-title">Try speaking now</h1>
-                <p className="akai-subtitle">Watch the notch check and clean your words.</p>
+                <p className="akai-subtitle">
+                  {overlayPosition === 'top'
+                    ? 'Watch the notch check and clean your words.'
+                    : 'Watch the bottom pill listen, check, and clean your words.'}
+                </p>
               </div>
 
               {/* ONE Clean Dictation Box */}
@@ -3589,11 +3893,13 @@ export function AkaiOnboardingFlow({
                 </div>
 
                 <div className="akai-summary-tile">
-                  <span className="akai-summary-label">Notch</span>
+                  <span className="akai-summary-label">Floating Pill</span>
                   <strong className="akai-summary-val">
                     {overlayPosition === 'top' ? 'Top Notch' : 'Bottom Bar'}
                   </strong>
-                  <span className="akai-summary-sub">Live text checking on</span>
+                  <span className="akai-summary-sub">
+                    {overlayPosition === 'top' ? 'Live text checking on' : 'Always visible above Dock'}
+                  </span>
                 </div>
               </div>
 
@@ -3620,7 +3926,7 @@ export function AkaiOnboardingFlow({
                     }}
                   >
                     <DownloadIcon />
-                    <span>Download Mac App (v{installerInfo.version || '0.2.0'})</span>
+                    <span>Download Mac App (v{installerInfo.version || '0.3.0'})</span>
                   </a>
 
                   <button

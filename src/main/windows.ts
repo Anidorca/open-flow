@@ -41,6 +41,11 @@ export const DEFAULT_OVERLAY_SIZE: Readonly<Size> = Object.freeze({
   height: 104,
 });
 
+export const BOTTOM_OVERLAY_SIZE: Readonly<Size> = Object.freeze({
+  width: 440,
+  height: 260,
+});
+
 export const DEFAULT_HUB_SIZE: Readonly<Size> = Object.freeze({
   width: 1080,
   height: 720,
@@ -52,9 +57,11 @@ export const MIN_HUB_SIZE: Readonly<Size> = Object.freeze({
 });
 
 export const OVERLAY_SCREEN_MARGIN = 18;
+const BOTTOM_OVERLAY_DOCK_GAP = 8;
 const CURSOR_OFFSET_Y = 24;
 const CURSOR_CLAMP_PADDING = 8;
 const OVERLAY_DONE_LINGER_MS = 2400;
+const OVERLAY_OUTCOME_LINGER_MS = 9500;
 
 const HUB_LIGHT_BG = '#ffffff';
 const HUB_DARK_BG = '#131316';
@@ -304,14 +311,26 @@ export function calculateOverlayBounds(
     };
   }
 
-  // 'bottom' center above Dock/workArea bottom edge.
-  const x = Math.round(workArea.x + (workArea.width - width) / 2);
-  const y = Math.round(workArea.y + workArea.height - height - margin);
+  // 'bottom' center right above the macOS Dock / workArea bottom edge.
+  // Expand the transparent canvas so floating transcript/milestone popup cards
+  // above the bottom pill never clip.
+  const bottomWidth = Math.max(width, BOTTOM_OVERLAY_SIZE.width);
+  const bottomHeight = Math.max(height, BOTTOM_OVERLAY_SIZE.height);
+  const bottomGap =
+    Number.isFinite(margin) && margin !== OVERLAY_SCREEN_MARGIN
+      ? Math.max(0, Math.round(margin))
+      : BOTTOM_OVERLAY_DOCK_GAP;
+  const bottomMinX = workArea.x + CURSOR_CLAMP_PADDING;
+  const bottomMaxX = workArea.x + workArea.width - bottomWidth - CURSOR_CLAMP_PADDING;
+  const bottomMinY = workArea.y + CURSOR_CLAMP_PADDING;
+  const bottomMaxY = workArea.y + workArea.height - bottomHeight - bottomGap;
+  const x = Math.round(workArea.x + (workArea.width - bottomWidth) / 2);
+  const y = Math.round(workArea.y + workArea.height - bottomHeight - bottomGap);
   return {
-    x: clamp(x, minX, maxX),
-    y: clamp(y, minY, maxY),
-    width,
-    height,
+    x: clamp(x, bottomMinX, bottomMaxX),
+    y: clamp(y, bottomMinY, bottomMaxY),
+    width: bottomWidth,
+    height: bottomHeight,
   };
 }
 
@@ -519,11 +538,11 @@ export class WindowManager {
     const initHotkeys = options.initialSettings?.hotkeys;
 
     this.overlayPosition =
-      options.overlayPosition ?? initGeneral?.overlayPosition ?? 'top';
+      options.overlayPosition ?? initGeneral?.overlayPosition ?? 'bottom';
     this.notchStyle =
       options.notchStyle ?? initGeneral?.notchStyle ?? 'notch';
     this.overlayAlwaysVisible =
-      options.overlayAlwaysVisible ?? initGeneral?.overlayAlwaysVisible ?? false;
+      options.overlayAlwaysVisible ?? initGeneral?.overlayAlwaysVisible ?? true;
     this.showDockIcon = options.showDockIcon ?? initGeneral?.showDockIcon ?? true;
     this.showInMenuBar = options.showInMenuBar ?? initGeneral?.showInMenuBar ?? true;
     this.theme = initGeneral?.theme ?? 'system';
@@ -1040,6 +1059,7 @@ export class WindowManager {
 
     const previousStatus = this.lastAppState?.status ?? 'idle';
     const previousTranscriptId = this.lastAppState?.lastTranscript?.id ?? null;
+    const previousOutcomeTimestamp = this.lastAppState?.lastOutcome?.timestamp ?? null;
     this.lastAppState = state;
     const statusChanged = state.status !== this.lastTrayStatus;
     const errorMessage = state.error?.message ?? null;
@@ -1055,13 +1075,21 @@ export class WindowManager {
           (!this.overlayManuallyPositioned || this.overlayPosition === 'cursor'));
       this.showOverlay({ reposition });
     } else if (!this.overlayAlwaysVisible) {
+      const hasFreshOutcome =
+        Boolean(state.lastOutcome?.timestamp) &&
+        state.lastOutcome?.timestamp !== previousOutcomeTimestamp;
       const completedFreshTranscript =
         previousStatus === 'injecting' ||
+        hasFreshOutcome ||
         (previousStatus === 'processing' &&
           Boolean(state.lastTranscript?.id) &&
           state.lastTranscript?.id !== previousTranscriptId);
 
       if (completedFreshTranscript && this.isOverlayVisible()) {
+        const lingerMs =
+          hasFreshOutcome || this.overlayPosition === 'bottom'
+            ? OVERLAY_OUTCOME_LINGER_MS
+            : OVERLAY_DONE_LINGER_MS;
         this.clearOverlayHideTimer();
         this.overlayHideTimer = setTimeout(() => {
           this.overlayHideTimer = null;
@@ -1072,7 +1100,7 @@ export class WindowManager {
           ) {
             this.hideOverlay();
           }
-        }, OVERLAY_DONE_LINGER_MS);
+        }, lingerMs);
         this.overlayHideTimer.unref?.();
       } else {
         this.hideOverlay();
@@ -1350,7 +1378,7 @@ export class WindowManager {
       this.overlaySize,
       display,
       cursor,
-      OVERLAY_SCREEN_MARGIN,
+      this.overlayPosition === 'bottom' ? BOTTOM_OVERLAY_DOCK_GAP : OVERLAY_SCREEN_MARGIN,
       this.notchStyle,
     );
     const notchTopInset = calculateNotchTopInset(this.overlayPosition, this.notchStyle, display);
