@@ -240,11 +240,31 @@ describe('Fix-2 Renderer, Audio & UI Bug Fixes', () => {
       fireEvent.keyDown(window, { key: 'Escape' });
       expect(screen.getByRole('status', { hidden: true })).toHaveAttribute('data-state', 'idle');
 
-      // Injecting/done state DOES display lastTranscript
+      // Injecting into a focused textbox stays quiet on bottom pill (no popup card below)
       act(() => {
         listeners.get('state')?.({
           status: 'injecting',
-          lastTranscript: { formattedText: 'Fresh dictated sentence.' },
+          lastTranscript: { formattedText: 'Fresh dictated sentence.', injected: true },
+        });
+      });
+      expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+
+      // Void dictation (injected: false) DOES surface the floating Copy Card with the fresh transcript
+      act(() => {
+        listeners.get('state')?.({
+          status: 'idle',
+          lastOutcome: {
+            text: 'Fresh dictated sentence.',
+            injected: false,
+            reason: 'Select a textbox first, then dictate',
+            wpm: 140,
+            wordCount: 3,
+            totalWords: 3,
+            averageWpm: 140,
+            streakDays: 1,
+            milestoneUnlocked: null,
+            timestamp: Date.now(),
+          },
         });
       });
       expect(screen.getByText('Fresh dictated sentence.')).toBeInTheDocument();

@@ -61,6 +61,7 @@ const BOTTOM_OVERLAY_DOCK_GAP = 8;
 const CURSOR_OFFSET_Y = 24;
 const CURSOR_CLAMP_PADDING = 8;
 const OVERLAY_DONE_LINGER_MS = 2400;
+const OVERLAY_MILESTONE_LINGER_MS = 7000;
 const OVERLAY_OUTCOME_LINGER_MS = 9500;
 
 const HUB_LIGHT_BG = '#ffffff';
@@ -525,6 +526,8 @@ export class WindowManager {
   private lastTrayStatus: DictationStatus = 'idle';
   private lastTrayErrorMessage: string | null = null;
   private overlayHideTimer: ReturnType<typeof setTimeout> | null = null;
+  private overlayInteractive = false;
+  private pendingOverlayHideAfterHover = false;
 
   constructor(options: WindowManagerOptions = {}) {
     this.options = options;
@@ -940,12 +943,34 @@ export class WindowManager {
    * Controls whether mouse events pass through the transparent overlay window.
    */
   public setOverlayIgnoreMouseEvents(ignore: boolean, forward = true): void {
+    this.overlayInteractive = !ignore;
     const win = this.getOverlayWindow();
     if (!win) {
       return;
     }
     if (ignore) {
       win.setIgnoreMouseEvents(true, { forward });
+      if (
+        this.pendingOverlayHideAfterHover &&
+        !this.disposed &&
+        !this.overlayAlwaysVisible &&
+        (this.lastAppState?.status ?? 'idle') === 'idle'
+      ) {
+        this.pendingOverlayHideAfterHover = false;
+        this.clearOverlayHideTimer();
+        this.overlayHideTimer = setTimeout(() => {
+          this.overlayHideTimer = null;
+          if (
+            !this.disposed &&
+            !this.overlayAlwaysVisible &&
+            !this.overlayInteractive &&
+            (this.lastAppState?.status ?? 'idle') === 'idle'
+          ) {
+            this.hideOverlay();
+          }
+        }, 250);
+        this.overlayHideTimer.unref?.();
+      }
     } else {
       win.setIgnoreMouseEvents(false);
     }
@@ -1066,6 +1091,7 @@ export class WindowManager {
     const errorChanged = errorMessage !== this.lastTrayErrorMessage;
 
     if (state.status !== 'idle') {
+      this.pendingOverlayHideAfterHover = false;
       this.clearOverlayHideTimer();
       const enteringActiveFromIdle = previousStatus === 'idle' && state.status === 'listening';
       const reposition =
@@ -1078,18 +1104,31 @@ export class WindowManager {
       const hasFreshOutcome =
         Boolean(state.lastOutcome?.timestamp) &&
         state.lastOutcome?.timestamp !== previousOutcomeTimestamp;
-      const completedFreshTranscript =
-        previousStatus === 'injecting' ||
-        hasFreshOutcome ||
-        (previousStatus === 'processing' &&
-          Boolean(state.lastTranscript?.id) &&
-          state.lastTranscript?.id !== previousTranscriptId);
+      const bottomHasCopyCard =
+        this.overlayPosition === 'bottom' && hasFreshOutcome && state.lastOutcome?.injected === false;
+      const bottomHasMilestone =
+        this.overlayPosition === 'bottom' &&
+        hasFreshOutcome &&
+        Boolean(state.lastOutcome?.milestoneUnlocked) &&
+        this.lastSettings?.general?.showMilestonePopups !== false;
+      const topCompletedFreshTranscript =
+        this.overlayPosition !== 'bottom' &&
+        (previousStatus === 'injecting' ||
+          hasFreshOutcome ||
+          (previousStatus === 'processing' &&
+            Boolean(state.lastTranscript?.id) &&
+            state.lastTranscript?.id !== previousTranscriptId));
 
-      if (completedFreshTranscript && this.isOverlayVisible()) {
-        const lingerMs =
-          hasFreshOutcome || this.overlayPosition === 'bottom'
-            ? OVERLAY_OUTCOME_LINGER_MS
+      const shouldLinger =
+        bottomHasCopyCard || bottomHasMilestone || topCompletedFreshTranscript;
+
+      if (shouldLinger && this.isOverlayVisible()) {
+        const lingerMs = bottomHasCopyCard
+          ? OVERLAY_OUTCOME_LINGER_MS
+          : bottomHasMilestone
+            ? OVERLAY_MILESTONE_LINGER_MS
             : OVERLAY_DONE_LINGER_MS;
+        this.pendingOverlayHideAfterHover = false;
         this.clearOverlayHideTimer();
         this.overlayHideTimer = setTimeout(() => {
           this.overlayHideTimer = null;
@@ -1098,11 +1137,16 @@ export class WindowManager {
             !this.overlayAlwaysVisible &&
             (this.lastAppState?.status ?? 'idle') === 'idle'
           ) {
-            this.hideOverlay();
+            if (this.overlayInteractive) {
+              this.pendingOverlayHideAfterHover = true;
+            } else {
+              this.hideOverlay();
+            }
           }
         }, lingerMs);
         this.overlayHideTimer.unref?.();
       } else {
+        this.pendingOverlayHideAfterHover = false;
         this.hideOverlay();
       }
     }

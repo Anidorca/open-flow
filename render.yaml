@@ -14,8 +14,8 @@ services:
       - key: ALLOW_HEURISTIC_FALLBACK
         value: "true"
       - key: MAC_DMG_DOWNLOAD_URL
-        value: "https://github.com/Anidorca/open-flow/releases/download/v0.5.0/Open-Flow-0.5.0-arm64.dmg"
+        value: "https://github.com/Anidorca/open-flow/releases/download/v0.5.1/Open-Flow-0.5.1-arm64.dmg"
       - key: MAC_DMG_SIZE_BYTES
-        value: "122863266"
+        value: "122848707"
       - key: MAC_DMG_SHA256
-        value: "655731d97c53e1f91b9b90b7a3629378b494b104730ecd02b924969bd8f173cc"
+        value: "fe37eb4381e9cc385ad3b8d576798df1484032480ac6fe161853ff4ccd07f7ee"

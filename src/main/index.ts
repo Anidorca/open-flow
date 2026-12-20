@@ -336,6 +336,12 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
         typeof raw.overlayAlwaysVisible === 'boolean'
           ? raw.overlayAlwaysVisible
           : raw.showFloatingWidget,
+      showMilestonePopups:
+        typeof raw.showMilestonePopups === 'boolean'
+          ? raw.showMilestonePopups
+          : typeof extGeneral.showMilestonePopups === 'boolean'
+            ? extGeneral.showMilestonePopups
+            : true,
       soundEffects: raw.soundEffectsEnabled,
       theme: raw.theme,
     },
@@ -506,6 +512,9 @@ export function buildStoreSettingsPatch(
       next.showFloatingWidget = patch.general.overlayAlwaysVisible;
       next.overlayAlwaysVisible = patch.general.overlayAlwaysVisible;
     }
+    if (patch.general.showMilestonePopups !== undefined) {
+      next.showMilestonePopups = patch.general.showMilestonePopups;
+    }
     if (patch.general.soundEffects !== undefined) {
       next.soundEffectsEnabled = patch.general.soundEffects;
     }
@@ -521,6 +530,9 @@ export function buildStoreSettingsPatch(
     if (patch.general.notchStyle !== undefined) {
       extGen.notchStyle = patch.general.notchStyle;
       next.notchStyle = patch.general.notchStyle;
+    }
+    if (patch.general.showMilestonePopups !== undefined) {
+      extGen.showMilestonePopups = patch.general.showMilestonePopups;
     }
     if (Object.keys(extGen).length > 0) mergeExtSection('general', extGen);
   }
@@ -2811,8 +2823,11 @@ export class OpenFlowMainController {
 
       const openFlowFocused = isOpenFlowAppContext(effectiveContext);
       const hubTextboxFocused = openFlowFocused ? await this.isHubTextboxFocused() : false;
+      const noEditableTarget =
+        (openFlowFocused && !hubTextboxFocused) ||
+        (!openFlowFocused && liveContext?.hasEditableFocus === false);
 
-      if (openFlowFocused && !hubTextboxFocused) {
+      if (noEditableTarget) {
         this.pendingSendAfterInject = false;
         await Promise.resolve(clipboard.writeText(finalText)).catch(() => undefined);
         injected = false;
@@ -2884,13 +2899,17 @@ export class OpenFlowMainController {
       const stats = await this.store.getStats();
       const newTotalWords = saved ? stats.totalWords : previousTotalWords + wordCount;
       const streakDays = Math.max(1, stats.streakDays);
-      const milestoneUnlocked = detectNewlyUnlockedMilestone({
-        previousTotalWords,
-        newTotalWords,
-        sessionWpm: wpm,
-        streakDays,
-        sessionCount: saved ? stats.totalEntries : stats.totalEntries + 1,
-      });
+      const showMilestonePopups = settings.general.showMilestonePopups !== false;
+      const milestoneUnlocked =
+        showMilestonePopups && saved !== null
+          ? detectNewlyUnlockedMilestone({
+              previousTotalWords,
+              newTotalWords,
+              sessionWpm: wpm,
+              streakDays,
+              sessionCount: stats.totalEntries,
+            })
+          : null;
       const lastOutcome: LastDictationOutcome = {
         text: finalText,
         injected,

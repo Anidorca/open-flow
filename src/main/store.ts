@@ -41,6 +41,7 @@ export interface AppSettings {
   showDockIcon: boolean;
   showFloatingWidget: boolean;
   overlayAlwaysVisible?: boolean;
+  showMilestonePopups?: boolean;
   overlayPosition?: OverlayPosition;
   notchStyle?: NotchStyle;
   soundEffectsEnabled: boolean;
@@ -88,6 +89,7 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   showDockIcon: true,
   showFloatingWidget: true,
   overlayAlwaysVisible: true,
+  showMilestonePopups: true,
   overlayPosition: 'bottom',
   notchStyle: 'pill',
   soundEffectsEnabled: true,
@@ -1170,6 +1172,14 @@ function sanitizeSettings(raw: unknown): AppSettings {
     overlayAlwaysVisible: normalizeBoolean(
       input.overlayAlwaysVisible !== undefined ? input.overlayAlwaysVisible : input.showFloatingWidget,
       DEFAULT_SETTINGS.overlayAlwaysVisible ?? DEFAULT_SETTINGS.showFloatingWidget,
+    ),
+    showMilestonePopups: normalizeBoolean(
+      input.showMilestonePopups !== undefined
+        ? input.showMilestonePopups
+        : isRecord(input.extensions) && isRecord(input.extensions.general)
+          ? input.extensions.general.showMilestonePopups
+          : undefined,
+      DEFAULT_SETTINGS.showMilestonePopups ?? true,
     ),
     overlayPosition:
       input.overlayPosition === 'top' ||

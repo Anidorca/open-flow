@@ -158,6 +158,7 @@ interface HydratedVisualSettings {
   position?: OverlayPosition;
   notchStyle?: NotchStyle;
   alwaysVisible?: boolean;
+  showMilestonePopups?: boolean;
 }
 
 interface HydratedAudioSettings {
@@ -177,6 +178,7 @@ const EMA_NEXT_WEIGHT = 0.15;
 const MAX_TRANSCRIPT_PREVIEW_CHARS = 72;
 const DONE_AUTO_MORPH_MS = 2200;
 const OUTCOME_CARD_AUTO_DISMISS_MS = 9000;
+const MILESTONE_BANNER_AUTO_DISMISS_MS = 6500;
 const OUTCOME_CARD_TICK_MS = 100;
 const OUTCOME_RING_RADIUS = 9.5;
 const OUTCOME_RING_CIRCUMFERENCE = 2 * Math.PI * OUTCOME_RING_RADIUS;
@@ -350,11 +352,18 @@ function parseSettingsPayload(raw: unknown): HydratedVisualSettings | null {
       : typeof general.showIdle === 'boolean'
         ? general.showIdle
         : undefined;
+  const showMilestonePopups =
+    typeof general.showMilestonePopups === 'boolean' ? general.showMilestonePopups : undefined;
 
-  if (position === undefined && notchStyle === undefined && alwaysVisible === undefined) {
+  if (
+    position === undefined &&
+    notchStyle === undefined &&
+    alwaysVisible === undefined &&
+    showMilestonePopups === undefined
+  ) {
     return null;
   }
-  return { position, notchStyle, alwaysVisible };
+  return { position, notchStyle, alwaysVisible, showMilestonePopups };
 }
 
 function clamp01(value: unknown): number {
@@ -465,11 +474,13 @@ function parseOverlayPayload(raw: unknown): Partial<OverlayState> | null {
     next.startedAt = raw.startedAt;
   }
 
+  const isInjectingRaw = raw.status === 'injecting' || raw.status === 'inserting';
   if (typeof raw.transcript === 'string') {
     next.transcript = raw.transcript;
   } else if (typeof raw.partialTranscript === 'string' && raw.partialTranscript.length > 0) {
     next.transcript = raw.partialTranscript;
   } else if (
+    !isInjectingRaw &&
     (mappedStatus === 'done' || mappedStatus === null) &&
     isRecord(raw.lastTranscript) &&
     typeof raw.lastTranscript.formattedText === 'string'
@@ -870,6 +881,7 @@ export function OverlayApp({
   const [hydratedPosition, setHydratedPosition] = useState<OverlayPosition>('bottom');
   const [hydratedNotchStyle, setHydratedNotchStyle] = useState<NotchStyle | undefined>(undefined);
   const [hydratedAlwaysVisible, setHydratedAlwaysVisible] = useState<boolean>(true);
+  const [hydratedShowMilestonePopups, setHydratedShowMilestonePopups] = useState<boolean>(true);
 
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [phaseStep, setPhaseStep] = useState<number>(0);
@@ -914,6 +926,8 @@ export function OverlayApp({
   const initialSettingsHydrationRef = useRef<Promise<void> | null>(null);
   const barCountRef = useRef<number>(barCount);
   barCountRef.current = barCount;
+  const showMilestonePopupsRef = useRef<boolean>(hydratedShowMilestonePopups);
+  showMilestonePopupsRef.current = hydratedShowMilestonePopups;
 
   const isElectronMac = useMemo(() => {
     if (typeof window === 'undefined') return false;
@@ -931,6 +945,8 @@ export function OverlayApp({
     controlledNotchStyle ?? hydratedNotchStyle ?? (activePosition === 'top' ? 'notch' : 'pill');
   const showIdle = controlledShowIdle ?? hydratedAlwaysVisible;
   const isBottomPill = activePosition === 'bottom';
+  const isBottomPillRef = useRef<boolean>(isBottomPill);
+  isBottomPillRef.current = isBottomPill;
 
   const setOverlayInteractive = useCallback((interactive: boolean) => {
     if (typeof window === 'undefined') return;
@@ -1025,23 +1041,27 @@ export function OverlayApp({
     }
   }, [setOverlayInteractive]);
 
-  // Release pill click-through when shrinking from a wide state into idle so clicks are never trapped.
+  // Release pill click-through whenever shrinking from a wide state into done-resting or idle
+  // so macOS mouse clicks in the 440x360 transparent overlay window are never trapped.
   useEffect(() => {
     const prevStatus = prevStatusRef.current;
     prevStatusRef.current = status;
-    if (status === 'idle') {
-      const shrunkFromWideState =
-        !showIdle ||
+    const enteringBottomRestingFromWide =
+      isBottomPill &&
+      status === 'done' &&
+      (prevStatus === 'listening' || prevStatus === 'transcribing' || prevStatus === 'error');
+    const enteringIdleFromShrunkState =
+      status === 'idle' &&
+      (!showIdle ||
         prevStatus === 'listening' ||
         prevStatus === 'transcribing' ||
-        prevStatus === 'error' ||
-        (!isBottomPill && prevStatus === 'done');
-      if (shrunkFromWideState) {
-        pillHoveredRef.current = false;
-        setIsPillHovered(false);
-        if (!cardHoveredRef.current && !bannerHoveredRef.current) {
-          setOverlayInteractive(false);
-        }
+        prevStatus === 'done' ||
+        prevStatus === 'error');
+    if (enteringBottomRestingFromWide || enteringIdleFromShrunkState) {
+      pillHoveredRef.current = false;
+      setIsPillHovered(false);
+      if (!cardHoveredRef.current && !bannerHoveredRef.current) {
+        setOverlayInteractive(false);
       }
     }
   }, [isBottomPill, setOverlayInteractive, showIdle, status]);
@@ -1096,6 +1116,25 @@ export function OverlayApp({
   const openOutcomeCard = useCallback(
     (incoming: LastDictationOutcome, source: 'outcome' | 'transcript') => {
       const key = getOutcomeKey(incoming);
+      if (!isBottomPillRef.current) {
+        if (source === 'outcome') seenOutcomeKeyRef.current = key;
+        else seenTranscriptKeyRef.current = key;
+        clearOutcomeCard();
+        return;
+      }
+
+      const wantsCopyCard = !incoming.injected;
+      const wantsMilestone =
+        Boolean(incoming.milestoneUnlocked) && showMilestonePopupsRef.current;
+
+      // Never pop up a card below on normal successful pastes unless a real milestone unlocked.
+      if (!wantsCopyCard && !wantsMilestone) {
+        if (source === 'outcome') seenOutcomeKeyRef.current = key;
+        else seenTranscriptKeyRef.current = key;
+        clearOutcomeCard();
+        return;
+      }
+
       if (source === 'outcome' && seenOutcomeKeyRef.current === key) {
         return;
       }
@@ -1141,9 +1180,11 @@ export function OverlayApp({
       clearCopiedTimer();
       setCopied(false);
       setCardOutcome(incoming);
-      setCardRemainingMs(OUTCOME_CARD_AUTO_DISMISS_MS);
+      setCardRemainingMs(
+        wantsCopyCard ? OUTCOME_CARD_AUTO_DISMISS_MS : MILESTONE_BANNER_AUTO_DISMISS_MS,
+      );
     },
-    [clearCopiedTimer],
+    [clearCopiedTimer, clearOutcomeCard],
   );
 
   const canCancel = Boolean(onCancel) || isUncontrolled;
@@ -1242,6 +1283,10 @@ export function OverlayApp({
       if (parsed.alwaysVisible !== undefined) {
         setHydratedAlwaysVisible(parsed.alwaysVisible);
       }
+      if (parsed.showMilestonePopups !== undefined) {
+        showMilestonePopupsRef.current = parsed.showMilestonePopups;
+        setHydratedShowMilestonePopups(parsed.showMilestonePopups);
+      }
     };
 
     const handleLiveSettingsPayload = (payload: unknown) => {
@@ -1334,7 +1379,7 @@ export function OverlayApp({
     const cleanups: Unsubscribe[] = [];
     let isMounted = true;
 
-    const handleStatePayload = (payload: unknown) => {
+    const handleStatePayload = (payload: unknown, isInitialHydration = false) => {
       if (!isMounted) return;
       const parsed = parseOverlayPayload(payload);
       const incomingOutcome = isRecord(payload) ? parseLastOutcome(payload.lastOutcome) : null;
@@ -1352,32 +1397,40 @@ export function OverlayApp({
       if (!parsed && !incomingOutcome) return;
 
       const nextStatus = parsed?.status;
+      const isInjectingRaw =
+        isRecord(payload) && (payload.status === 'injecting' || payload.status === 'inserting');
+
       if (nextStatus === 'listening' || nextStatus === 'transcribing' || nextStatus === 'error') {
         clearOutcomeCard();
       } else if (incomingOutcome) {
-        openOutcomeCard(incomingOutcome, 'outcome');
-      } else if (nextStatus === 'done') {
-        const wasInjecting =
-          isRecord(payload) && (payload.status === 'injecting' || payload.status === 'inserting');
+        // On initial mount hydration (app.getState), record seen key without resurrecting an old popup
+        // or racing settings.get().
+        if (isInitialHydration) {
+          seenOutcomeKeyRef.current = getOutcomeKey(incomingOutcome);
+        } else {
+          openOutcomeCard(incomingOutcome, 'outcome');
+        }
+      } else if (nextStatus === 'done' && !isInjectingRaw && !isInitialHydration) {
         const transcriptOutcome =
           isRecord(payload) && isRecord(payload.lastTranscript)
-            ? buildOutcomeFromTranscriptItem(payload.lastTranscript, wasInjecting)
+            ? buildOutcomeFromTranscriptItem(payload.lastTranscript, false)
             : parsed?.transcript?.trim()
               ? buildOutcomeFromTranscriptItem(
-                  { formattedText: parsed.transcript, injected: wasInjecting },
-                  wasInjecting,
+                  { formattedText: parsed.transcript, injected: false },
+                  false,
                 )
               : null;
-        if (transcriptOutcome) {
+        if (transcriptOutcome && !transcriptOutcome.injected) {
           openOutcomeCard(transcriptOutcome, 'transcript');
         }
       }
 
       if (!parsed) return;
 
-      // When main emits `idle` with `lastTranscript` milliseconds after `transcript-created`,
-      // keep the "Checked ✓" confirmation visible briefly before auto-morphing back to resting.
+      // On top notch (non-bottom), keep the brief "Checked ✓" confirmation visible before morphing to resting.
+      // On bottom pill, transition straight back to quiet resting without expanding a "Checked ✓" popup.
       if (
+        !isBottomPillRef.current &&
         parsed.status === 'idle' &&
         doneLingerUntilRef.current > Date.now() &&
         isRecord(payload) &&
@@ -1397,7 +1450,7 @@ export function OverlayApp({
         doneLingerUntilRef.current = 0;
         clearDoneTimer();
       } else if (parsed.status === 'done') {
-        doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
+        doneLingerUntilRef.current = isBottomPillRef.current ? 0 : Date.now() + DONE_AUTO_MORPH_MS;
       }
 
       applyPatch(parsed);
@@ -1432,11 +1485,14 @@ export function OverlayApp({
       if (typeof item.id === 'string' && text?.trim()) {
         lastTranscriptMetaRef.current = { id: item.id, text: text.trim() };
       }
-      const outcome = buildOutcomeFromTranscriptItem(item, false);
-      if (outcome) {
-        openOutcomeCard(outcome, 'transcript');
+      // Only open the Copy card from transcript-created when pasting explicitly did not happen.
+      if (item.injected === false) {
+        const outcome = buildOutcomeFromTranscriptItem(item, false);
+        if (outcome) {
+          openOutcomeCard(outcome, 'transcript');
+        }
       }
-      if (text) {
+      if (text && !isBottomPillRef.current) {
         doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
         applyPatch({ status: 'done', transcript: text });
       }
@@ -1468,17 +1524,19 @@ export function OverlayApp({
           if (!isMounted || !isRecord(event)) return;
           const text = typeof event.text === 'string' ? event.text : undefined;
           if (event.isFinal === true) {
-            if (text?.trim()) {
+            if (text?.trim() && event.injected === false) {
               const outcome = buildOutcomeFromTranscriptItem(
-                { formattedText: text, injected: event.injected === true },
+                { formattedText: text, injected: false },
                 false,
               );
               if (outcome) {
                 openOutcomeCard(outcome, 'transcript');
               }
             }
-            doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
-            applyPatch({ status: 'done', ...(text !== undefined ? { transcript: text } : {}) });
+            if (!isBottomPillRef.current) {
+              doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
+              applyPatch({ status: 'done', ...(text !== undefined ? { transcript: text } : {}) });
+            }
           } else if (text) {
             applyPatch({ transcript: text });
           }
@@ -1499,7 +1557,7 @@ export function OverlayApp({
         if (typeof unsubDictError === 'function') cleanups.push(unsubDictError);
 
         void bridge.dictation.getState?.()?.then((initial) => {
-          handleStatePayload(initial);
+          handleStatePayload(initial, true);
         }).catch(() => undefined);
       }
 
@@ -1564,13 +1622,13 @@ export function OverlayApp({
       if (typeof bridge.app?.getState === 'function') {
         void Promise.resolve(bridge.app.getState())
           .then((initial) => {
-            handleStatePayload(initial);
+            handleStatePayload(initial, true);
           })
           .catch(() => undefined);
       } else if (typeof bridge.invoke === 'function') {
         void Promise.resolve(bridge.invoke('app:get-state'))
           .then((initial) => {
-            handleStatePayload(initial);
+            handleStatePayload(initial, true);
           })
           .catch(() => undefined);
       }
@@ -2847,14 +2905,25 @@ export function OverlayApp({
   ]);
 
   const visibleOutcomeKey = visibleOutcome ? getOutcomeKey(visibleOutcome) : null;
+  const unlockedMilestone = hydratedShowMilestonePopups
+    ? (visibleOutcome?.milestoneUnlocked ?? null)
+    : null;
+  const shouldShowCopyCard = Boolean(visibleOutcome && !visibleOutcome.injected);
+  const shouldShowMilestoneBanner = Boolean(visibleOutcome && unlockedMilestone);
+  const hasVisiblePopup = shouldShowCopyCard || shouldShowMilestoneBanner;
+  const popupAutoDismissMs = shouldShowCopyCard
+    ? OUTCOME_CARD_AUTO_DISMISS_MS
+    : MILESTONE_BANNER_AUTO_DISMISS_MS;
 
-  // Reset countdown when a new controlled outcome appears.
+  // Reset countdown when a new controlled popup appears.
   useEffect(() => {
-    if (controlledState !== undefined && visibleOutcomeKey) {
-      setCardRemainingMs(OUTCOME_CARD_AUTO_DISMISS_MS);
+    if (controlledState !== undefined && visibleOutcomeKey && hasVisiblePopup) {
+      setCardRemainingMs(
+        shouldShowCopyCard ? OUTCOME_CARD_AUTO_DISMISS_MS : MILESTONE_BANNER_AUTO_DISMISS_MS,
+      );
       setCopied(false);
     }
-  }, [controlledState, visibleOutcomeKey]);
+  }, [controlledState, hasVisiblePopup, shouldShowCopyCard, visibleOutcomeKey]);
 
   const dismissOutcomeCard = useCallback(() => {
     if (activeCardMetaRef.current) {
@@ -2885,9 +2954,18 @@ export function OverlayApp({
     visibleOutcomeKey,
   ]);
 
-  // Auto-dismiss floating transcript/milestone card after 9 seconds (paused while hovering).
+  // Clear stale cardOutcome immediately if leaving Bottom Bar mode or disabling milestone popups
+  // so old popups can never resurrect later when settings are toggled back.
   useEffect(() => {
-    if (!visibleOutcome || isCardHovered || typeof window === 'undefined') {
+    if (!cardOutcome) return;
+    if (!isBottomPill || (!hydratedShowMilestonePopups && cardOutcome.injected)) {
+      clearOutcomeCard();
+    }
+  }, [cardOutcome, clearOutcomeCard, hydratedShowMilestonePopups, isBottomPill]);
+
+  // Auto-dismiss floating Copy card (9s) or standalone Milestone banner (6.5s), paused while hovering.
+  useEffect(() => {
+    if (!hasVisiblePopup || isCardHovered || typeof window === 'undefined') {
       return undefined;
     }
     const timer = window.setInterval(() => {
@@ -2900,17 +2978,17 @@ export function OverlayApp({
     return () => {
       window.clearInterval(timer);
     };
-  }, [isCardHovered, visibleOutcome, visibleOutcomeKey]);
+  }, [hasVisiblePopup, isCardHovered, visibleOutcomeKey]);
 
   useEffect(() => {
-    if (visibleOutcome && cardRemainingMs <= 0) {
+    if (hasVisiblePopup && cardRemainingMs <= 0) {
       dismissOutcomeCard();
     }
-  }, [cardRemainingMs, dismissOutcomeCard, visibleOutcome]);
+  }, [cardRemainingMs, dismissOutcomeCard, hasVisiblePopup]);
 
-  // Release card & milestone banner hover interactivity if card hides for any reason.
+  // Release card & milestone banner hover interactivity if popup hides for any reason.
   useEffect(() => {
-    if (!visibleOutcome && (cardHoveredRef.current || bannerHoveredRef.current)) {
+    if (!hasVisiblePopup && (cardHoveredRef.current || bannerHoveredRef.current)) {
       cardHoveredRef.current = false;
       bannerHoveredRef.current = false;
       setIsCardHovered(false);
@@ -2918,7 +2996,7 @@ export function OverlayApp({
         setOverlayInteractive(false);
       }
     }
-  }, [setOverlayInteractive, visibleOutcome]);
+  }, [hasVisiblePopup, setOverlayInteractive]);
 
   const handleCopyOutcome = useCallback(() => {
     if (!visibleOutcome) return;
@@ -2966,7 +3044,7 @@ export function OverlayApp({
       if (event.key !== 'Escape') return;
       if (status === 'listening' && canCancel) {
         invokeAction('cancel');
-      } else if (visibleOutcome) {
+      } else if (hasVisiblePopup) {
         dismissOutcomeCard();
       } else if ((status === 'error' || status === 'done') && canDismiss) {
         invokeAction('dismiss');
@@ -2974,7 +3052,7 @@ export function OverlayApp({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canCancel, canDismiss, dismissOutcomeCard, invokeAction, status, visibleOutcome]);
+  }, [canCancel, canDismiss, dismissOutcomeCard, hasVisiblePopup, invokeAction, status]);
 
   // Compute raw target bar scales while listening, then apply Wispr EMA (0.85 * prev + 0.15 * next).
   const rawBarScales = useMemo(
@@ -3041,11 +3119,13 @@ export function OverlayApp({
     (status === 'listening' && canCancel) ||
     (status === 'error' && (canRetry || canDismiss));
 
-  const isBottomCardResting = isBottomPill && status === 'done' && Boolean(visibleOutcome);
+  const isBottomDoneQuiet = isBottomPill && status === 'done';
+  const isBottomCardResting = isBottomDoneQuiet && (showIdle || hasVisiblePopup);
+  const isBottomDoneHidden = isBottomDoneQuiet && !showIdle && !hasVisiblePopup;
 
   const pillClasses = [
     'of-pill',
-    `of-pill--${status}`,
+    isBottomDoneHidden ? 'of-pill--idle' : `of-pill--${status}`,
     status === 'idle' && showIdle ? 'of-pill--visible' : '',
     isBottomCardResting ? 'of-pill--card-resting' : '',
     isPillHovered ? 'of-pill--hovered' : '',
@@ -3066,11 +3146,9 @@ export function OverlayApp({
   const rootClasses = ['of-overlay-root', className].filter(Boolean).join(' ');
   const countdownProgress = Math.max(
     0,
-    Math.min(1, cardRemainingMs / OUTCOME_CARD_AUTO_DISMISS_MS),
+    Math.min(1, cardRemainingMs / popupAutoDismissMs),
   );
   const countdownDashOffset = OUTCOME_RING_CIRCUMFERENCE * (1 - countdownProgress);
-
-  const unlockedMilestone = visibleOutcome?.milestoneUnlocked ?? null;
 
   return (
     <div
@@ -3078,9 +3156,9 @@ export function OverlayApp({
       data-bar-position={activePosition}
       data-notch-style={activeNotchStyle}
       data-electron-mac={isElectronMac ? 'true' : undefined}
-      data-has-milestone={unlockedMilestone ? 'true' : undefined}
+      data-has-milestone={shouldShowMilestoneBanner ? 'true' : undefined}
     >
-      {visibleOutcome && unlockedMilestone && (
+      {shouldShowMilestoneBanner && unlockedMilestone && (
         <section
           key={`${visibleOutcomeKey ?? ''}:${unlockedMilestone.id}`}
           className="of-milestone-banner"
@@ -3097,7 +3175,44 @@ export function OverlayApp({
           <div className="of-milestone-banner-copy">
             <div className="of-milestone-banner-top">
               <span className="of-milestone-banner-title">{unlockedMilestone.title}</span>
-              <span className="of-milestone-banner-tag">Milestone</span>
+              <div className="of-milestone-banner-actions">
+                <span className="of-milestone-banner-tag">Milestone</span>
+                {!shouldShowCopyCard && (
+                  <button
+                    type="button"
+                    className="of-outcome-dismiss"
+                    onClick={dismissOutcomeCard}
+                    aria-label="Dismiss milestone"
+                    title="Dismiss (Esc)"
+                  >
+                    <svg
+                      className="of-outcome-countdown"
+                      width="22"
+                      height="22"
+                      viewBox="0 0 22 22"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        className="of-outcome-countdown-track"
+                        cx="11"
+                        cy="11"
+                        r={OUTCOME_RING_RADIUS}
+                      />
+                      <circle
+                        className="of-outcome-countdown-ring"
+                        cx="11"
+                        cy="11"
+                        r={OUTCOME_RING_RADIUS}
+                        strokeDasharray={OUTCOME_RING_CIRCUMFERENCE}
+                        strokeDashoffset={countdownDashOffset}
+                      />
+                    </svg>
+                    <span className="of-outcome-dismiss-icon">
+                      <CloseIcon />
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
             {unlockedMilestone.headline && (
               <p className="of-milestone-banner-headline">{unlockedMilestone.headline}</p>
@@ -3109,10 +3224,10 @@ export function OverlayApp({
         </section>
       )}
 
-      {visibleOutcome && outcomeMilestone && (
+      {shouldShowCopyCard && visibleOutcome && outcomeMilestone && (
         <section
           className={
-            unlockedMilestone
+            shouldShowMilestoneBanner
               ? 'of-outcome-card of-outcome-card--with-milestone'
               : 'of-outcome-card'
           }
@@ -3233,7 +3348,7 @@ export function OverlayApp({
       )}
 
       <div className="of-pill-anchor">
-        {isBottomPill && status === 'idle' && showIdle && isPillHovered && !visibleOutcome && (
+        {isBottomPill && status === 'idle' && showIdle && isPillHovered && !hasVisiblePopup && (
           <div className="of-hover-tooltip" role="tooltip">
             Click or press shortcut
           </div>
@@ -3385,7 +3500,7 @@ export function OverlayApp({
           )}
 
           {status === 'done' &&
-            (isBottomCardResting ? (
+            (isBottomDoneQuiet ? (
               <button
                 type="button"
                 className="of-idle-trigger"

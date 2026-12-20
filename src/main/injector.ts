@@ -68,11 +68,82 @@ export interface ActiveContext {
   windowTitle: string | null;
   url: string | null;
   focusedRole: string | null;
+  focusedSubrole?: string | null;
+  isEditable?: boolean | null;
+  valueSettable?: boolean | null;
+  hasEditableFocus?: boolean | null;
   selectedText: string | null;
   isSecureInput: boolean;
 }
 
+const EDITABLE_AX_ROLES = new Set([
+  'AXTextField',
+  'AXTextArea',
+  'AXSearchField',
+  'AXComboBox',
+  'AXSecureTextField',
+]);
+
+const EDITABLE_AX_SUBROLES = new Set([
+  'AXSearchField',
+  'AXTextField',
+  'AXTextArea',
+  'AXSecureTextField',
+]);
+
+const NON_EDITABLE_AX_ROLES = new Set([
+  'AXButton',
+  'AXCheckBox',
+  'AXRadioButton',
+  'AXPopUpButton',
+  'AXMenuButton',
+  'AXMenuBar',
+  'AXMenuItem',
+  'AXToolbar',
+  'AXSlider',
+  'AXScrollBar',
+  'AXDisclosureTriangle',
+  'AXDockItem',
+  'AXImage',
+]);
+
+/**
+ * Classifies whether a macOS Accessibility focused element can receive pasted text.
+ * Returns `true` for confirmed text inputs, `false` ONLY for unambiguously non-editable
+ * leaf UI controls (checked before `valueSettable` so `AXSlider`/`AXScrollBar` are never
+ * misclassified as text boxes), and `null` (fail-open) for containers/web/canvas/grid roles
+ * (`AXWindow`, `AXScrollArea`, `AXWebArea`, `AXGroup`, `AXCell`, `AXStaticText`, etc.) so
+ * pasting is never mistakenly blocked in Electron, terminals, spreadsheets, or rich editors.
+ */
+export function classifyEditableFocus(input: {
+  focusedRole?: string | null;
+  focusedSubrole?: string | null;
+  isEditable?: boolean | null;
+  valueSettable?: boolean | null;
+}): boolean | null {
+  if (input.isEditable === true) {
+    return true;
+  }
+  const role = typeof input.focusedRole === 'string' ? input.focusedRole.trim() : '';
+  const subrole = typeof input.focusedSubrole === 'string' ? input.focusedSubrole.trim() : '';
+  if (role && EDITABLE_AX_ROLES.has(role)) {
+    return true;
+  }
+  if (subrole && EDITABLE_AX_SUBROLES.has(subrole)) {
+    return true;
+  }
+  if (role && NON_EDITABLE_AX_ROLES.has(role)) {
+    return false;
+  }
+  if (input.valueSettable === true) {
+    return true;
+  }
+  return null;
+}
+
 export interface ContextReadOptions {
+  /** Whether to query AXFocusedUIElement attributes (role/subrole/settable). Defaults to `true`. */
+  includeFocusDetails?: boolean;
   /** Whether to read AXSelectedText from the focused non-secure element. Defaults to `true`. */
   includeSelectedText?: boolean;
   /** Maximum characters of selectedText to return. Defaults to `2000`. */
@@ -406,7 +477,8 @@ export async function readActiveContext(options: ContextReadOptions = {}): Promi
     return null;
   }
 
-  const includeSelectedText = options.includeSelectedText ?? true;
+  const includeFocusDetails = options.includeFocusDetails ?? true;
+  const includeSelectedText = includeFocusDetails && (options.includeSelectedText ?? true);
   const maxSelectedTextLength = sanitizeNonNegativeInt(
     options.maxSelectedTextLength,
     DEFAULT_MAX_SELECTED_TEXT_LENGTH,
@@ -426,6 +498,9 @@ export async function readActiveContext(options: ContextReadOptions = {}): Promi
     '  windowTitle: null,',
     '  url: null,',
     '  focusedRole: null,',
+    '  focusedSubrole: null,',
+    '  isEditable: null,',
+    '  valueSettable: null,',
     '  selectedText: null,',
     '  isSecureInput: false',
     '};',
@@ -437,22 +512,28 @@ export async function readActiveContext(options: ContextReadOptions = {}): Promi
           '    const proc = se.processes.whose({ unixId: result.pid })[0];',
           '    if (proc) {',
           '      try { const win = proc.windows[0]; if (win) { result.windowTitle = win.name() || null; } } catch (e) {}',
-          '      try {',
-          '        const focused = proc.attributes.byName("AXFocusedUIElement").value();',
-          '        if (focused) {',
-          '          try { result.focusedRole = focused.attributes.byName("AXRole").value() || null; } catch (e) {}',
-          '          if (result.focusedRole === "AXSecureTextField") {',
-          '            result.isSecureInput = true;',
-          `          } else if (${String(includeSelectedText)} && ${maxSelectedTextLength} > 0) {`,
-          '            try {',
-          '              const sel = focused.attributes.byName("AXSelectedText").value();',
-          '              if (typeof sel === "string" && sel.length > 0) {',
-          `                result.selectedText = sel.slice(0, ${maxSelectedTextLength});`,
-          '              }',
-          '            } catch (e) {}',
-          '          }',
-          '        }',
-          '      } catch (e) {}',
+          includeFocusDetails
+            ? [
+                '      try {',
+                '        const focused = proc.attributes.byName("AXFocusedUIElement").value();',
+                '        if (focused) {',
+                '          try { result.focusedRole = focused.attributes.byName("AXRole").value() || null; } catch (e) {}',
+                '          try { result.focusedSubrole = focused.attributes.byName("AXSubrole").value() || null; } catch (e) {}',
+                '          try { const settable = focused.attributes.byName("AXValue").settable(); if (typeof settable === "boolean") { result.valueSettable = settable; } } catch (e) {}',
+                '          if (result.focusedRole === "AXSecureTextField") {',
+                '            result.isSecureInput = true;',
+                `          } else if (${String(includeSelectedText)} && ${maxSelectedTextLength} > 0) {`,
+                '            try {',
+                '              const sel = focused.attributes.byName("AXSelectedText").value();',
+                '              if (typeof sel === "string" && sel.length > 0) {',
+                `                result.selectedText = sel.slice(0, ${maxSelectedTextLength});`,
+                '              }',
+                '            } catch (e) {}',
+                '          }',
+                '        }',
+                '      } catch (e) {}',
+              ].join(' ')
+            : '',
           '    }',
           '  }',
           '} catch (e) {}',
@@ -469,7 +550,14 @@ export async function readActiveContext(options: ContextReadOptions = {}): Promi
     if (!trimmed) {
       return null;
     }
-    return JSON.parse(trimmed) as ActiveContext;
+    const parsed = JSON.parse(trimmed) as ActiveContext;
+    parsed.hasEditableFocus = classifyEditableFocus({
+      focusedRole: parsed.focusedRole,
+      focusedSubrole: parsed.focusedSubrole,
+      isEditable: parsed.isEditable,
+      valueSettable: parsed.valueSettable,
+    });
+    return parsed;
   } catch {
     return null;
   }
@@ -483,6 +571,7 @@ export async function getActiveAppContext(
 ): Promise<ActiveAppContext | null> {
   const ctx = await readActiveContext({
     ...options,
+    includeFocusDetails: false,
     includeSelectedText: false,
   });
   if (!ctx || !ctx.appName) {

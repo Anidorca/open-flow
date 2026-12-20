@@ -111,6 +111,7 @@ vi.mock('child_process', () => ({
 }));
 
 import {
+  classifyEditableFocus,
   injectText,
   restoreClipboard,
   saveClipboard,
@@ -329,6 +330,48 @@ describe('LocalStore additional edge-case fixes', () => {
 
     const res = await store.applySnippets('I use C++, (test). Not C+++ or ((test))');
     expect(res.text).toBe('I use Cpp, TEST. Not C+++ or ((test))');
+  });
+
+  it('persists showMilestonePopups setting cleanly with default true', async () => {
+    const initial = await store.getSettings();
+    expect(initial.showMilestonePopups).toBe(true);
+
+    await store.updateSettings({ showMilestonePopups: false });
+    const reloaded = createLocalStore({ userDataDir: tmpDir });
+    await reloaded.init();
+    expect((await reloaded.getSettings()).showMilestonePopups).toBe(false);
+    await reloaded.close();
+
+    store = createLocalStore({ userDataDir: tmpDir });
+    await store.init();
+  });
+});
+
+describe('classifyEditableFocus void-dictation classifier', () => {
+  it('identifies text inputs as editable, leaf non-text UI controls (even with settable AXValue like AXSlider/AXScrollBar) as non-editable, and container/web/grid roles as fail-open null', () => {
+    expect(classifyEditableFocus({ focusedRole: 'AXTextField', valueSettable: true })).toBe(true);
+    expect(classifyEditableFocus({ focusedRole: 'AXTextArea', valueSettable: false })).toBe(true);
+    expect(classifyEditableFocus({ focusedRole: 'AXSearchField' })).toBe(true);
+    expect(classifyEditableFocus({ focusedRole: 'AXGroup', isEditable: true })).toBe(true);
+    expect(classifyEditableFocus({ focusedRole: 'AXWebArea', valueSettable: true })).toBe(true);
+
+    // Leaf non-text controls return false even when AXValue is settable (e.g. AXSlider/AXScrollBar)
+    expect(
+      classifyEditableFocus({ focusedRole: 'AXCheckBox', focusedSubrole: 'AXToggleButton', valueSettable: false }),
+    ).toBe(false);
+    expect(classifyEditableFocus({ focusedRole: 'AXButton', valueSettable: false })).toBe(false);
+    expect(classifyEditableFocus({ focusedRole: 'AXSlider', valueSettable: true })).toBe(false);
+    expect(classifyEditableFocus({ focusedRole: 'AXScrollBar', valueSettable: true })).toBe(false);
+
+    // Fail-open null for container / web / terminal / spreadsheet / rich-text roles so pasting is never mistakenly blocked
+    expect(classifyEditableFocus({ focusedRole: 'AXWindow', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXScrollArea', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXCell', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXStaticText', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXLink', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXWebArea', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: 'AXGroup', valueSettable: false })).toBeNull();
+    expect(classifyEditableFocus({ focusedRole: null })).toBeNull();
   });
 });
 

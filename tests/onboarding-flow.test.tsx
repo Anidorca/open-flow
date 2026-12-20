@@ -33,7 +33,7 @@ const require = createRequire(import.meta.url);
 const { createApp } = require('../server/index.js');
 
 const REMOTE_RELEASE_DMG_URL =
-  'https://github.com/Anidorca/open-flow/releases/download/v0.5.0/Open-Flow-0.5.0-arm64.dmg';
+  'https://github.com/Anidorca/open-flow/releases/download/v0.5.1/Open-Flow-0.5.1-arm64.dmg';
 
 function ensureMatchMedia(): void {
   if (!window.matchMedia) {
@@ -67,9 +67,9 @@ describe('v0.5.0 Calm 10-Step Onboarding, MX Keys/Mouse, Local AI & Live Transcr
           return new Response(
             JSON.stringify({
               available: true,
-              filename: 'Open Flow-0.5.0-arm64.dmg',
-              downloadFilename: 'Open-Flow-0.5.0-arm64.dmg',
-              version: '0.5.0',
+              filename: 'Open Flow-0.5.1-arm64.dmg',
+              downloadFilename: 'Open-Flow-0.5.1-arm64.dmg',
+              version: '0.5.1',
               arch: 'arm64',
               platform: 'darwin',
               sizeBytes: 122241024,
@@ -545,7 +545,7 @@ describe('v0.5.0 Calm 10-Step Onboarding, MX Keys/Mouse, Local AI & Live Transcr
     expect(summary).toHaveTextContent('100% Local · 2 kw · German');
     expect(summary).toHaveTextContent('Polite Email');
 
-    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.5\.0\)/i });
+    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.5\.1\)/i });
     expect(downloadLink).toHaveAttribute('href', REMOTE_RELEASE_DMG_URL);
     expect(downloadLink).not.toHaveAttribute('download');
     downloadLink.addEventListener('click', (event) => event.preventDefault(), { once: true });
@@ -1628,13 +1628,13 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     tempDirs.push(tmpRoot);
     const tmpDir = path.join(tmpRoot, '.t3-dotdir-test');
 
-    const fakeDmgDir = path.join(tmpDir, 'release', '0.5.0');
+    const fakeDmgDir = path.join(tmpDir, 'release', '0.5.1');
     const fakeDistDir = path.join(tmpDir, 'dist-web');
     fs.mkdirSync(fakeDmgDir, { recursive: true });
     fs.mkdirSync(fakeDistDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDistDir, 'index.html'), '<!doctype html><title>Open Flow</title>');
-    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.5.0-arm64.dmg');
-    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.5.0');
+    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.5.1-arm64.dmg');
+    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.5.1');
     fs.writeFileSync(fakeDmgPath, dmgBytes);
 
     const { app } = createApp({
@@ -1651,14 +1651,14 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.0
+      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.1
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as {
         version: string;
         capabilities: Record<string, boolean>;
       };
-      expect(health.version).toBe('0.5.0');
+      expect(health.version).toBe('0.5.1');
       expect(health.capabilities.onboarding).toBe(true);
       expect(health.capabilities.macInstaller).toBe(true);
 
@@ -1667,7 +1667,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
-      expect(info.version).toBe('0.5.0');
+      expect(info.version).toBe('0.5.1');
       expect(info.sizeBytes).toBe(dmgBytes.length);
       expect(typeof info.sha256).toBe('string');
       expect((info.sha256 as string).length).toBe(64);
@@ -1676,7 +1676,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       // 3. DMG download streams exact bytes with attachment header
       const dlRes = await fetch(`${base}/download/mac`);
       expect(dlRes.status).toBe(200);
-      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.5.0-arm64.dmg');
+      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.5.1-arm64.dmg');
       const dlBuf = Buffer.from(await dlRes.arrayBuffer());
       expect(dlBuf.equals(dmgBytes)).toBe(true);
 
@@ -1784,7 +1784,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
-      expect(info.version).toBe('0.5.0');
+      expect(info.version).toBe('0.5.1');
       expect(info.sizeBytes).toBe(122241024);
       expect(info.remoteUrl).toBe(remoteUrl);
 
@@ -1824,19 +1824,19 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports SERVICE_VERSION 0.5.0
+      // 1. Health reports SERVICE_VERSION 0.5.1
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('0.5.0');
+      expect(health.version).toBe('0.5.1');
 
-      // 2. /api/installer/info returns 0.5.0 defaults when no DMG exists
+      // 2. /api/installer/info returns 0.5.1 defaults when no DMG exists
       const infoRes = await fetch(`${base}/api/installer/info`);
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(false);
-      expect(info.version).toBe('0.5.0');
-      expect(info.filename).toBe('Open-Flow-0.5.0-arm64.dmg');
+      expect(info.version).toBe('0.5.1');
+      expect(info.filename).toBe('Open-Flow-0.5.1-arm64.dmg');
 
       // 3. POST /api/onboarding preserves step IDs + mouseVerified + testWpm + testedTranscript
       for (const stepId of [
@@ -2083,55 +2083,39 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
     });
     expect(jumpedToComic?.id).toBe('comic-book');
 
-    // 4. speed-burst (150+ WPM on every 5th session when no word tier is crossed)
-    const speedBurst = detectNewlyUnlockedMilestone({
-      previousTotalWords: 110,
-      newTotalWords: 130,
-      sessionWpm: 162,
-      streakDays: 2,
-      sessionCount: 5,
-    });
-    expect(speedBurst).toEqual({
-      id: 'speed-burst',
-      emoji: '⚡',
-      title: 'Speed Demon!',
-      headline: 'You just spoke at 162 WPM!',
-      funFact: 'That is 3.6× faster than average typing speed.',
-    });
-
-    // Does not trigger speed-burst on non-multiple-of-5 sessions or under 150 WPM
+    // 4. Does NOT nag on every 5th session speed burst or every 250 words
     expect(
       detectNewlyUnlockedMilestone({
         previousTotalWords: 110,
         newTotalWords: 130,
         sessionWpm: 162,
         streakDays: 2,
-        sessionCount: 4,
+        sessionCount: 5,
       }),
     ).toBeNull();
     expect(
       detectNewlyUnlockedMilestone({
-        previousTotalWords: 110,
-        newTotalWords: 130,
-        sessionWpm: 149,
+        previousTotalWords: 240,
+        newTotalWords: 260,
+        sessionWpm: 130,
         streakDays: 2,
-        sessionCount: 5,
+        sessionCount: 3,
       }),
     ).toBeNull();
 
-    // 5. Mini 250-word check-in between major milestones
-    const checkIn250 = detectNewlyUnlockedMilestone({
-      previousTotalWords: 240,
-      newTotalWords: 260,
+    // 5. Calm 1,000-word check-in between major book milestones
+    const checkIn1000 = detectNewlyUnlockedMilestone({
+      previousTotalWords: 985,
+      newTotalWords: 1012,
       sessionWpm: 130,
       streakDays: 2,
-      sessionCount: 3,
+      sessionCount: 18,
     });
-    expect(checkIn250?.id).toBe('words-250');
-    expect(checkIn250?.title).toBe('260 Words!');
+    expect(checkIn1000?.id).toBe('words-1000');
+    expect(checkIn1000?.title).toBe('1,000 Words!');
   });
 
-  it('OverlayApp renders the bottom Milestone Celebration Banner when lastOutcome.milestoneUnlocked is present and hides it when absent or dismissed', async () => {
+  it('OverlayApp stays silent on normal pasted dictations, shows standalone Milestone Banner when unlocked, and shows Copy Card ONLY when not injected', async () => {
     const unlockedComic = detectNewlyUnlockedMilestone({
       previousTotalWords: 485,
       newTotalWords: 515,
@@ -2142,7 +2126,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
     expect(unlockedComic?.id).toBe('comic-book');
 
     const outcomeWithMilestone: LastDictationOutcome = {
-      text: 'Ship Open Flow 0.5.0 with local AI and milestone banners.',
+      text: 'Ship Open Flow 0.5.1 with calm silent pasting and rare milestone banners.',
       injected: true,
       wpm: 152,
       wordCount: 10,
@@ -2153,7 +2137,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
       timestamp: 1734720000000,
     };
 
-    // 1. Controlled Bottom Pill with milestoneUnlocked -> renders celebration banner + outcome card
+    // 1. Controlled Bottom Pill with injected: true + milestoneUnlocked -> renders ONLY standalone milestone banner (NO Copy card!)
     const { container, rerender, unmount } = render(
       <OverlayApp
         position="bottom"
@@ -2178,13 +2162,10 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
     expect(banner).toHaveTextContent('Milestone');
     expect(banner).toHaveTextContent('You already talked as much as a comic book!');
     expect(banner).toHaveTextContent('515 words spoken');
+    expect(screen.getByRole('button', { name: /dismiss milestone/i })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
 
-    const outcomeCard = screen.getByRole('region', { name: /latest transcription/i });
-    expect(outcomeCard).toHaveClass('of-outcome-card--with-milestone');
-    expect(outcomeCard).toHaveTextContent('Pasted ✓ · 152 WPM');
-    expect(outcomeCard).toHaveTextContent(outcomeWithMilestone.text);
-
-    // 2. Without milestoneUnlocked -> banner disappears while outcome card remains
+    // 2. Normal paste (injected: true, milestoneUnlocked: null) -> ZERO popups below (neither banner nor Copy card!)
     rerender(
       <OverlayApp
         position="bottom"
@@ -2193,6 +2174,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
           transcript: outcomeWithMilestone.text,
           lastOutcome: {
             ...outcomeWithMilestone,
+            injected: true,
             milestoneUnlocked: null,
             timestamp: outcomeWithMilestone.timestamp + 1000,
           },
@@ -2201,20 +2183,47 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
     );
     expect(rootEl).not.toHaveAttribute('data-has-milestone', 'true');
     expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
-    expect(screen.getByRole('region', { name: /latest transcription/i })).not.toHaveClass(
-      'of-outcome-card--with-milestone',
+    expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+
+    // 3. Void dictation (injected: false, no textbox focused) -> Copy Card appears so text is never lost!
+    rerender(
+      <OverlayApp
+        position="bottom"
+        state={{
+          status: 'idle',
+          transcript: outcomeWithMilestone.text,
+          lastOutcome: {
+            ...outcomeWithMilestone,
+            injected: false,
+            reason: 'Select a textbox first, then dictate',
+            milestoneUnlocked: null,
+            timestamp: outcomeWithMilestone.timestamp + 2000,
+          },
+        }}
+      />,
     );
+    const copyCard = screen.getByRole('region', { name: /latest transcription/i });
+    expect(copyCard).toHaveTextContent('Select a textbox first, then dictate');
+    expect(copyCard).toHaveTextContent(outcomeWithMilestone.text);
+    expect(screen.getByRole('button', { name: /copy transcript/i })).toBeInTheDocument();
     unmount();
 
-    // 3. Uncontrolled mode via window.openflow.events.onStateChanged pops up celebration banner & dismisses cleanly
+    // 4. Uncontrolled mode: normal injected dictation stays 100% silent; milestone unlocks standalone banner & dismisses cleanly
     let stateChangedListener: ((payload: unknown) => void) | undefined;
+    let transcriptCreatedListener: ((payload: unknown) => void) | undefined;
+    let settingsChangedListener: ((payload: unknown) => void) | undefined;
     (window as unknown as Record<string, unknown>).openflow = {
       app: {
         getState: vi.fn(async () => ({ status: 'idle' })),
       },
       settings: {
         get: vi.fn(async () => ({
-          general: { overlayPosition: 'bottom', notchStyle: 'pill', overlayAlwaysVisible: true },
+          general: {
+            overlayPosition: 'bottom',
+            notchStyle: 'pill',
+            overlayAlwaysVisible: true,
+            showMilestonePopups: true,
+          },
         })),
       },
       events: {
@@ -2226,8 +2235,18 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
         },
         onAudioLevel: vi.fn(() => () => undefined),
         onPartialTranscript: vi.fn(() => () => undefined),
-        onTranscriptCreated: vi.fn(() => () => undefined),
-        onSettingsChanged: vi.fn(() => () => undefined),
+        onTranscriptCreated: (cb: (payload: unknown) => void) => {
+          transcriptCreatedListener = cb;
+          return () => {
+            transcriptCreatedListener = undefined;
+          };
+        },
+        onSettingsChanged: (cb: (payload: unknown) => void) => {
+          settingsChangedListener = cb;
+          return () => {
+            settingsChangedListener = undefined;
+          };
+        },
         onError: vi.fn(() => () => undefined),
       },
     };
@@ -2242,6 +2261,32 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
 
     render(<OverlayApp initialState={{ status: 'idle' }} position="bottom" />);
 
+    // 4a. Normal pasted dictation (no milestone) emits transcript-created + state-changed -> ZERO popup below!
+    act(() => {
+      transcriptCreatedListener?.({
+        id: 't-normal-1',
+        formattedText: 'Just a regular sentence pasted cleanly.',
+        injected: true,
+      });
+      stateChangedListener?.({
+        status: 'idle',
+        lastOutcome: {
+          text: 'Just a regular sentence pasted cleanly.',
+          injected: true,
+          wpm: 140,
+          wordCount: 6,
+          totalWords: 120,
+          averageWpm: 140,
+          streakDays: 2,
+          milestoneUnlocked: null,
+          timestamp: Date.now(),
+        },
+      });
+    });
+    expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+
+    // 4b. Milestone unlocked on pasted dictation -> ONLY compact milestone banner slides up & dismisses via its own button
     act(() => {
       stateChangedListener?.({
         status: 'idle',
@@ -2254,7 +2299,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
           averageWpm: 165,
           streakDays: 1,
           milestoneUnlocked: firstWordsMilestone,
-          timestamp: Date.now(),
+          timestamp: Date.now() + 1000,
         },
       });
     });
@@ -2265,10 +2310,63 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
     expect(liveBanner).toHaveTextContent('🎉');
     expect(liveBanner).toHaveTextContent('Your voice just typed for you!');
     expect(liveBanner).toHaveTextContent('165 WPM');
-
-    fireEvent.click(screen.getByRole('button', { name: /dismiss transcript/i }));
-    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /dismiss milestone/i }));
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+
+    // 4c. Turning showMilestonePopups OFF clears live banner & re-enabling does NOT resurrect stale banner
+    act(() => {
+      stateChangedListener?.({
+        status: 'idle',
+        lastOutcome: {
+          text: 'Second milestone banner to test toggle clear.',
+          injected: true,
+          wpm: 155,
+          wordCount: 7,
+          totalWords: 500,
+          averageWpm: 150,
+          streakDays: 3,
+          milestoneUnlocked: unlockedComic,
+          timestamp: Date.now() + 2000,
+        },
+      });
+    });
+    expect(screen.getByRole('region', { name: /milestone unlocked: comic book unlocked!/i })).toBeInTheDocument();
+
+    act(() => {
+      settingsChangedListener?.({ general: { showMilestonePopups: false } });
+    });
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+
+    act(() => {
+      settingsChangedListener?.({ general: { showMilestonePopups: true } });
+    });
+    expect(screen.queryByRole('region', { name: /milestone unlocked:/i })).not.toBeInTheDocument();
+
+    // 4d. Stale void lastTranscript during status: 'injecting' does NOT flash a ghost Copy Card,
+    // and hovering the wide pill during transcribing releases click-through on done/idle
+    const setInteractiveSpy = vi.fn();
+    (
+      (window as unknown as Record<string, unknown>).openflow as Record<string, unknown>
+    ).overlay = { setInteractive: setInteractiveSpy };
+
+    act(() => {
+      stateChangedListener?.({ status: 'transcribing' });
+    });
+    const pillEl = screen.getByRole('status');
+    fireEvent.mouseEnter(pillEl);
+    expect(setInteractiveSpy).toHaveBeenCalledWith(true);
+
+    act(() => {
+      stateChangedListener?.({
+        status: 'injecting',
+        lastOutcome: null,
+        lastTranscript: { formattedText: 'STALE VOID TEXT', injected: false },
+      });
+    });
+    expect(screen.queryByRole('region', { name: /latest transcription/i })).not.toBeInTheDocument();
+    expect(setInteractiveSpy).toHaveBeenLastCalledWith(false);
 
     delete (window as unknown as Record<string, unknown>).openflow;
   });
@@ -2335,7 +2433,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
 
     try {
       const version = await shim.invoke(IPC_CHANNELS.APP_GET_VERSION);
-      expect(version).toBe('0.5.0');
+      expect(version).toBe('0.5.1');
 
       const settings = await shim.settings.get();
       expect(settings.general.overlayPosition).toBe('bottom');

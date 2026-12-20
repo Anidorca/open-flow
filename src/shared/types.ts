@@ -921,6 +921,7 @@ export interface GeneralSettings {
   overlayPosition: OverlayPosition;
   notchStyle?: NotchStyle;
   overlayAlwaysVisible: boolean;
+  showMilestonePopups?: boolean;
   soundEffects: boolean;
   theme: ThemePreference;
 }

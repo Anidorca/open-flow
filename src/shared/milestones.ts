@@ -250,29 +250,17 @@ export function detectNewlyUnlockedMilestone(
     }
   }
 
-  // 3. Speed milestone (150+ WPM burst) every ~5 sessions
-  if (input.sessionWpm >= 150 && (input.sessionCount ?? 0) % 5 === 0) {
-    const mult = Number((input.sessionWpm / AVERAGE_TYPING_WPM).toFixed(1));
-    return {
-      id: 'speed-burst',
-      emoji: '⚡',
-      title: 'Speed Demon!',
-      headline: `You just spoke at ${Math.round(input.sessionWpm)} WPM!`,
-      funFact: `That is ${mult}× faster than average typing speed.`,
-    };
-  }
-
-  // 4. Every 250 words mini fun-fact check-in between major milestones
-  if (Math.floor(prev / 250) < Math.floor(next / 250) && next >= 250) {
+  // 3. Every 1,000 words calm milestone check-in between major book milestones
+  if (Math.floor(prev / 1000) < Math.floor(next / 1000) && next >= 1000) {
     const summary = buildMilestoneSummary({
       totalWords: next,
       averageWpm: input.sessionWpm || 140,
       streakDays: input.streakDays,
     });
     return {
-      id: `words-${Math.floor(next / 250) * 250}`,
+      id: `words-${Math.floor(next / 1000) * 1000}`,
       emoji: summary.current.emoji,
-      title: `${next.toLocaleString()} Words!`,
+      title: `${(Math.floor(next / 1000) * 1000).toLocaleString()} Words!`,
       headline: summary.headline,
       funFact: summary.funFact,
     };

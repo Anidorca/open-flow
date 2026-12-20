@@ -60,7 +60,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.5.1';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -342,6 +342,7 @@ function createDefaultSettings(): Settings {
       overlayPosition: 'bottom',
       notchStyle: 'pill',
       overlayAlwaysVisible: true,
+      showMilestonePopups: true,
       soundEffects: true,
       theme: 'system',
     },
@@ -439,6 +440,9 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
     }
     if (typeof g.overlayAlwaysVisible === 'boolean') {
       next.general.overlayAlwaysVisible = g.overlayAlwaysVisible;
+    }
+    if (typeof g.showMilestonePopups === 'boolean') {
+      next.general.showMilestonePopups = g.showMilestonePopups;
     }
     if (typeof g.soundEffects === 'boolean') next.general.soundEffects = g.soundEffects;
     if (g.theme !== undefined) next.general.theme = normalizeTheme(g.theme, next.general.theme);
@@ -2054,13 +2058,17 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         computeWebStreakDays(updatedTranscripts, transcriptItem.createdAt),
       );
 
-      const milestoneUnlocked = detectNewlyUnlockedMilestone({
-        previousTotalWords,
-        newTotalWords: totalWords,
-        sessionWpm: wpm,
-        streakDays,
-        sessionCount: updatedTranscripts.length,
-      });
+      const showMilestonePopups =
+        settings.general.showMilestonePopups !== false && settings.privacy.saveHistory !== false;
+      const milestoneUnlocked = showMilestonePopups
+        ? detectNewlyUnlockedMilestone({
+            previousTotalWords,
+            newTotalWords: totalWords,
+            sessionWpm: wpm,
+            streakDays,
+            sessionCount: updatedTranscripts.length,
+          })
+        : null;
 
       const lastOutcome: LastDictationOutcome = {
         text: formattedText || rawText,

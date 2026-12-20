@@ -241,9 +241,9 @@ const IDLE_BARS = [0.22, 0.28, 0.36, 0.42, 0.48, 0.48, 0.42, 0.36, 0.28, 0.22] a
 
 export const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   available: true,
-  filename: 'Open Flow-0.5.0-arm64.dmg',
-  downloadFilename: 'Open-Flow-0.5.0-arm64.dmg',
-  version: '0.5.0',
+  filename: 'Open Flow-0.5.1-arm64.dmg',
+  downloadFilename: 'Open-Flow-0.5.1-arm64.dmg',
+  version: '0.5.1',
   arch: 'arm64',
   platform: 'darwin',
   sizeBytes: 0,
@@ -252,7 +252,7 @@ export const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   sha256: null,
   downloadUrl: '/download/mac',
   remoteUrl:
-    'https://github.com/Anidorca/open-flow/releases/download/v0.5.0/Open-Flow-0.5.0-arm64.dmg',
+    'https://github.com/Anidorca/open-flow/releases/download/v0.5.1/Open-Flow-0.5.1-arm64.dmg',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -4180,7 +4180,7 @@ export function AkaiOnboardingFlow({
   const terminalDownloadUrl = installerInfo.remoteUrl
     ? installerInfo.remoteUrl
     : `${originUrl}${installerInfo.downloadUrl}`;
-  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.0-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.0-arm64.dmg'}`;
+  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.1-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.1-arm64.dmg'}`;
 
   const handleCopyTerminal = useCallback(async () => {
     try {
@@ -5745,7 +5745,7 @@ export function AkaiOnboardingFlow({
                     }}
                   >
                     <DownloadIcon />
-                    <span>Download Mac App (v{installerInfo.version || '0.5.0'})</span>
+                    <span>Download Mac App (v{installerInfo.version || '0.5.1'})</span>
                   </a>
 
                   <button

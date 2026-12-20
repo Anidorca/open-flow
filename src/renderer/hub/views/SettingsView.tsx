@@ -35,6 +35,7 @@ export interface OpenFlowSettings {
   language: string;
   sttEngine: SpeechEngineMode;
   overlayAlwaysVisible: boolean;
+  showMilestonePopups: boolean;
   provider: ApiProvider;
   openaiApiKey: string;
   groqApiKey: string;
@@ -158,6 +159,7 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   language: 'auto',
   sttEngine: 'whisper-local',
   overlayAlwaysVisible: true,
+  showMilestonePopups: true,
   provider: 'groq',
   openaiApiKey: '',
   groqApiKey: '',
@@ -703,6 +705,13 @@ function extractSettingsPayload(
         ? general.overlayAlwaysVisible
         : undefined;
 
+  const showMilestonePopups =
+    typeof raw.showMilestonePopups === 'boolean'
+      ? raw.showMilestonePopups
+      : typeof general?.showMilestonePopups === 'boolean'
+        ? general.showMilestonePopups
+        : undefined;
+
   const rawOverlayPosition = raw.overlayPosition ?? general?.overlayPosition;
   const overlayPosition: OverlayPositionSetting | undefined =
     rawOverlayPosition === 'top' ||
@@ -868,6 +877,7 @@ function extractSettingsPayload(
     ...(language !== undefined ? { language } : {}),
     ...(sttEngine !== undefined ? { sttEngine } : {}),
     ...(overlayAlwaysVisible !== undefined ? { overlayAlwaysVisible } : {}),
+    ...(showMilestonePopups !== undefined ? { showMilestonePopups } : {}),
     ...(provider !== undefined ? { provider } : {}),
     ...(openaiApiKey !== undefined ? { openaiApiKey } : {}),
     ...(groqApiKey !== undefined ? { groqApiKey } : {}),
@@ -929,6 +939,10 @@ function mergeSettings(
       typeof incoming.overlayAlwaysVisible === 'boolean'
         ? incoming.overlayAlwaysVisible
         : base.overlayAlwaysVisible,
+    showMilestonePopups:
+      typeof incoming.showMilestonePopups === 'boolean'
+        ? incoming.showMilestonePopups
+        : base.showMilestonePopups,
     provider: resolvedProvider,
     openaiApiKey:
       typeof incoming.openaiApiKey === 'string' ? incoming.openaiApiKey : base.openaiApiKey,
@@ -1073,6 +1087,7 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       overlayPosition: next.overlayPosition,
       notchStyle: next.notchStyle,
       overlayAlwaysVisible: next.overlayAlwaysVisible,
+      showMilestonePopups: next.showMilestonePopups,
     },
     hotkeys: {
       ...(pushToTalk !== undefined ? { pushToTalk } : {}),
@@ -1142,6 +1157,7 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
     a.language === b.language &&
     a.sttEngine === b.sttEngine &&
     a.overlayAlwaysVisible === b.overlayAlwaysVisible &&
+    a.showMilestonePopups === b.showMilestonePopups &&
     a.provider === b.provider &&
     a.openaiApiKey === b.openaiApiKey &&
     a.groqApiKey === b.groqApiKey &&
@@ -2826,6 +2842,21 @@ export function SettingsView({
                 updateForm(
                   { overlayAlwaysVisible: checked },
                   { general: { overlayAlwaysVisible: checked } },
+                )
+              }
+            />
+          </div>
+
+          <div className="of-divider-top">
+            <ToggleSwitch
+              id={`${baseId}-milestone-popups`}
+              checked={form.showMilestonePopups}
+              label="Milestone popups"
+              description="Show a quick celebration popup from below when you hit a new word milestone (Bottom Bar mode)."
+              onChange={(checked) =>
+                updateForm(
+                  { showMilestonePopups: checked },
+                  { general: { showMilestonePopups: checked } },
                 )
               }
             />
