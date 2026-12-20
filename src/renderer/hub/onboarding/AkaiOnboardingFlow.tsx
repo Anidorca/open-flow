@@ -1497,7 +1497,7 @@ export function AkaiOnboardingFlow({
     if (!bridge?.app?.checkPermissions) return;
 
     let cancelled = false;
-    const poll = window.setInterval(async () => {
+    const checkNow = async () => {
       try {
         const perm = await bridge.app?.checkPermissions?.();
         if (!cancelled && perm) {
@@ -1507,11 +1507,20 @@ export function AkaiOnboardingFlow({
       } catch {
         // Ignore poll errors.
       }
-    }, 1500);
+    };
+
+    const poll = window.setInterval(() => {
+      void checkNow();
+    }, 600);
+    const onFocus = () => {
+      void checkNow();
+    };
+    window.addEventListener('focus', onFocus);
 
     return () => {
       cancelled = true;
       window.clearInterval(poll);
+      window.removeEventListener('focus', onFocus);
     };
   }, [effectiveWebMode, step]);
 
