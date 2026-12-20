@@ -887,6 +887,8 @@ export interface SnippetStats {
 // ---------------------------------------------------------------------------
 
 export type OverlayPosition = 'top' | 'bottom' | 'cursor';
+export type NotchStyle = 'notch' | 'pill';
+export type KeyboardPreset = 'macbook' | 'mx-keys' | 'custom';
 export type ThemePreference = 'system' | 'light' | 'dark';
 
 export interface GeneralSettings {
@@ -894,6 +896,7 @@ export interface GeneralSettings {
   showDockIcon: boolean;
   showInMenuBar: boolean;
   overlayPosition: OverlayPosition;
+  notchStyle?: NotchStyle;
   overlayAlwaysVisible: boolean;
   soundEffects: boolean;
   theme: ThemePreference;
@@ -904,6 +907,12 @@ export interface HotkeySettings {
   toggleDictation: string;
   commandMode: string;
   cancelKey: string;
+  /** Optional MX Mouse / external mouse side button (e.g. 'Mouse4', 'Mouse5', 'MouseMiddle', 'Mouse6', or ''). */
+  mouseButton?: string;
+  /** Optional secondary mouse button to send/press Enter (e.g. 'Mouse5' or ''). */
+  mouseSendButton?: string;
+  /** Hardware preset ('macbook' | 'mx-keys' | 'custom'). */
+  keyboardPreset?: KeyboardPreset;
   callRecording?: string;
   transformSelection?: string;
   quickT3Note?: string;
@@ -1000,15 +1009,31 @@ export interface T3IntegrationSettings {
   autoAttachContext: boolean;
 }
 
-/** Step identifier within the Akai Signup, Onboarding, and Installation flow. */
+/** Step identifier within the Wispr-style Onboarding & Installation flow. */
 export type OnboardingStepId =
+  | 'permissions'
+  | 'shortcut'
+  | 'test'
+  | 'ready'
   | 'account'
   | 'profile'
   | 'engine'
-  | 'permissions'
   | 'install';
 
-/** User account details collected during Signup / Sign In. */
+/** Native macOS keyboard/mouse input event streamed from openflow-input-helper. */
+export interface NativeInputEvent {
+  kind: 'key' | 'mouse';
+  action: 'down' | 'up';
+  /** Normalized trigger string (e.g. 'Ctrl+Alt', 'RightAlt', 'Fn', 'Mouse4', 'Mouse5', 'MouseMiddle'). */
+  trigger: string;
+  /** Currently held normalized keys/buttons. */
+  held: string[];
+  buttonNumber?: number;
+  keyCode?: number;
+  timestamp: number;
+}
+
+/** User account details collected during Signup / Sign In (optional). */
 export interface OnboardingAccountProfile {
   fullName: string;
   email: string;
@@ -1020,7 +1045,7 @@ export interface OnboardingAccountProfile {
   createdAt: number;
 }
 
-/** Persisted state for Signup, Onboarding, and Mac Installation setup. */
+/** Persisted state for Onboarding and Mac Installation setup. */
 export interface OnboardingSettings {
   completed: boolean;
   completedAt: number | null;
@@ -1030,7 +1055,10 @@ export interface OnboardingSettings {
   macAppInstalled?: boolean;
   micVerified?: boolean;
   hotkeyVerified?: boolean;
+  mouseVerified?: boolean;
   installerDownloaded?: boolean;
+  testWpm?: number;
+  testedTranscript?: string;
 }
 
 /** Complete persisted user configuration. */
@@ -1123,6 +1151,7 @@ export const IPC_CHANNELS = {
   APP_OPEN_HUB: 'app:open-hub',
   APP_CLOSE_HUB: 'app:close-hub',
   APP_TOGGLE_OVERLAY: 'app:toggle-overlay',
+  OVERLAY_SET_INTERACTIVE: 'overlay:set-interactive',
   APP_CHECK_PERMISSIONS: 'app:check-permissions',
   APP_REQUEST_PERMISSION: 'app:request-permission',
   APP_OPEN_PERMISSION_SETTINGS: 'app:open-permission-settings',
@@ -1196,6 +1225,7 @@ export const IPC_CHANNELS = {
   PROVIDER_TEST: 'provider:test',
   CONTEXT_ACTIVE_APP: 'context:active-app',
   TEXT_INJECT: 'text:inject',
+  INPUT_SET_TEST_MODE: 'input:set-test-mode',
 
   // Main -> Renderer push events
   EVENT_STATE_CHANGED: 'event:state-changed',
@@ -1207,6 +1237,7 @@ export const IPC_CHANNELS = {
   EVENT_RECORDING_START: 'event:recording-start',
   EVENT_RECORDING_STOP: 'event:recording-stop',
   EVENT_CALL_UPDATED: 'event:call-updated',
+  EVENT_NATIVE_INPUT: 'event:native-input',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -1232,6 +1263,10 @@ export interface IpcInvokeMap {
   [IPC_CHANNELS.APP_TOGGLE_OVERLAY]: {
     args: [visible?: boolean];
     result: boolean;
+  };
+  [IPC_CHANNELS.OVERLAY_SET_INTERACTIVE]: {
+    args: [interactive: boolean];
+    result: void;
   };
   [IPC_CHANNELS.APP_CHECK_PERMISSIONS]: {
     args: [];
@@ -1460,6 +1495,10 @@ export interface IpcInvokeMap {
     args: [text: string];
     result: boolean;
   };
+  [IPC_CHANNELS.INPUT_SET_TEST_MODE]: {
+    args: [enabled: boolean];
+    result: { active: boolean; helperAvailable: boolean };
+  };
 }
 
 export type IpcInvokeChannel = keyof IpcInvokeMap;
@@ -1482,6 +1521,7 @@ export interface IpcEventMap {
   [IPC_CHANNELS.EVENT_RECORDING_START]: { mode: DictationMode; timestamp: number };
   [IPC_CHANNELS.EVENT_RECORDING_STOP]: { reason: 'completed' | 'cancelled' | 'timeout'; timestamp: number };
   [IPC_CHANNELS.EVENT_CALL_UPDATED]: CallRecording;
+  [IPC_CHANNELS.EVENT_NATIVE_INPUT]: NativeInputEvent;
 }
 
 export type IpcEventChannel = keyof IpcEventMap;

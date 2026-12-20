@@ -15,10 +15,15 @@ import {
   loadOnboardingState,
   resolveRouteOnboardingIntent,
 } from '../src/renderer/hub/onboarding/AkaiOnboardingFlow';
+import { SettingsView } from '../src/renderer/hub/views/SettingsView';
 import { installWebShim } from '../src/renderer/shared/webShim';
+import type { NativeInputEvent } from '../src/shared/types';
 
 const require = createRequire(import.meta.url);
 const { createApp } = require('../server/index.js');
+
+const REMOTE_RELEASE_DMG_URL =
+  'https://github.com/Anidorca/open-flow/releases/download/v0.2.0/Open-Flow-0.2.0-arm64.dmg';
 
 function ensureMatchMedia(): void {
   if (!window.matchMedia) {
@@ -38,7 +43,7 @@ function ensureMatchMedia(): void {
   }
 }
 
-describe('Akai Signup, Onboarding & Installation Flow', () => {
+describe('Wispr 4-Step Onboarding, MX Keys/Mouse & Live Transcription Notch Flow', () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -52,9 +57,9 @@ describe('Akai Signup, Onboarding & Installation Flow', () => {
           return new Response(
             JSON.stringify({
               available: true,
-              filename: 'Open Flow-0.1.0-arm64.dmg',
-              downloadFilename: 'Open-Flow-0.1.0-arm64.dmg',
-              version: '0.1.0',
+              filename: 'Open Flow-0.2.0-arm64.dmg',
+              downloadFilename: 'Open-Flow-0.2.0-arm64.dmg',
+              version: '0.2.0',
               arch: 'arm64',
               platform: 'darwin',
               sizeBytes: 122183581,
@@ -62,6 +67,7 @@ describe('Akai Signup, Onboarding & Installation Flow', () => {
               signed: 'ad-hoc',
               sha256: 'a1b2c3d4e5f600112233445566778899',
               downloadUrl: '/download/mac',
+              remoteUrl: REMOTE_RELEASE_DMG_URL,
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
@@ -75,26 +81,47 @@ describe('Akai Signup, Onboarding & Installation Flow', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     clearOnboardingState();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it('resolves web routes cleanly while ignoring Electron file://.../hub/index.html paths', () => {
-    expect(resolveRouteOnboardingIntent('/Applications/Open Flow.app/Contents/Resources/dist/renderer/hub/index.html', '')).toEqual({
+  it('resolves 4-step web routes cleanly while ignoring Electron file://.../hub/index.html paths', () => {
+    expect(
+      resolveRouteOnboardingIntent(
+        '/Applications/Open Flow.app/Contents/Resources/dist/renderer/hub/index.html',
+        '',
+      ),
+    ).toEqual({
       forceShow: false,
       forceHub: false,
+    });
+    expect(resolveRouteOnboardingIntent('/permissions', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'permissions',
     });
     expect(resolveRouteOnboardingIntent('/signup', '')).toEqual({
       forceShow: true,
       forceHub: false,
-      step: 'account',
+      step: 'permissions',
+    });
+    expect(resolveRouteOnboardingIntent('/shortcut', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'shortcut',
+    });
+    expect(resolveRouteOnboardingIntent('/test', '')).toEqual({
+      forceShow: true,
+      forceHub: false,
+      step: 'test',
     });
     expect(resolveRouteOnboardingIntent('/install', '')).toEqual({
       forceShow: true,
       forceHub: false,
-      step: 'install',
+      step: 'ready',
     });
     expect(resolveRouteOnboardingIntent('/app', '')).toEqual({
       forceShow: false,
@@ -103,94 +130,150 @@ describe('Akai Signup, Onboarding & Installation Flow', () => {
     expect(resolveRouteOnboardingIntent('/', '#install')).toEqual({
       forceShow: true,
       forceHub: false,
-      step: 'install',
+      step: 'ready',
     });
   });
 
-  it('validates signup form, completes all 5 Akai stages, persists settings & dictionary, and launches Hub', async () => {
+  it('runs the full 4-step Wispr onboarding with zero corporate fields, MX Keys + MX Mouse detection, Live Notch checking, remoteUrl download, and Hub Home transition', async () => {
     const { unmount } = render(<AppRoot webMode={true} />);
 
-    // First visit automatically launches Akai Onboarding at Step 1 (Account)
+    // First visit launches at Step 1: Permissions
     expect(screen.getByTestId('akai-onboarding-flow')).toBeInTheDocument();
-    expect(screen.getByText(/STEP 01 \/ 05/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: /allow mic & typing/i })).toBeInTheDocument();
 
-    // Empty submission must show validation alert and stay on Step 1
-    fireEvent.click(screen.getByRole('button', { name: /create account & continue/i }));
-    expect(screen.getByRole('alert')).toHaveTextContent(/enter your name/i);
+    // ZERO corporate fields anywhere in onboarding
+    expect(screen.queryByLabelText(/full name/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/organization|workspace name/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/team size|company size/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/department/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/work email/i)).not.toBeInTheDocument();
 
-    // Invalid email must fail validation
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Anid Aliji' } });
-    fireEvent.change(screen.getByLabelText(/work email/i), { target: { value: 'not-an-email' } });
-    fireEvent.click(screen.getByRole('button', { name: /create account & continue/i }));
-    expect(screen.getByRole('alert')).toHaveTextContent(/valid.*email/i);
-
-    // Valid signup advances to Step 2 (Profile & Style)
-    fireEvent.change(screen.getByLabelText(/workspace name/i), { target: { value: 'Orca Labs' } });
-    fireEvent.change(screen.getByLabelText(/work email/i), { target: { value: 'anid@orcainternational.ch' } });
-    fireEvent.change(screen.getByLabelText(/company size/i), { target: { value: '21-200' } });
-    fireEvent.click(screen.getByRole('button', { name: /create account & continue/i }));
-
-    expect(screen.getByText(/STEP 02 \/ 05/i)).toBeInTheDocument();
-    // Pick AI Prompts style and seed custom vocabulary
-    fireEvent.click(screen.getByRole('radio', { name: /ai prompts/i }));
-    fireEvent.change(screen.getByLabelText(/custom dictionary seed words/i), {
-      target: { value: 'AkaiOS, OrcaFlow, HyperDictate' },
+    // Wait for initial async hydration (settings + permissions + installer metadata)
+    await act(async () => {
+      await Promise.resolve();
     });
-    fireEvent.click(screen.getByRole('button', { name: /continue to ai models/i }));
 
-    // Step 3: AI Models (BYOM)
-    expect(screen.getByText(/STEP 03 \/ 05/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('radio', { name: /local whisper/i }));
-    fireEvent.click(screen.getByRole('radio', { name: /built-in local heuristic/i }));
-    fireEvent.click(screen.getByRole('button', { name: /run check/i }));
-    expect(screen.getByRole('status')).toHaveTextContent(/zero api key required/i);
-    fireEvent.click(screen.getByRole('button', { name: /continue to permissions/i }));
-
-    // Step 4: Permissions, Mic & Hotkey
-    expect(screen.getByText(/STEP 04 \/ 05/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /record custom/i }));
-    fireEvent.keyDown(window, { key: ' ', code: 'Space', ctrlKey: true });
-    expect(screen.getByRole('radio', { name: /ctrl \+ space/i })).toHaveAttribute('aria-checked', 'true');
-    fireEvent.click(screen.getByRole('button', { name: /continue to installation/i }));
-
-    // Step 5: Mac App Installation & Finalize
-    expect(screen.getByText(/STEP 05 \/ 05/i)).toBeInTheDocument();
+    // Allow microphone in web mode and continue to Step 2
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^allow$/i }));
+    });
     await waitFor(() => {
-      expect(screen.getAllByText(/116\.5 MB/i).length).toBeGreaterThan(0);
+      expect(screen.getByText(/allowed ✓/i)).toBeInTheDocument();
     });
-    const downloadLink = screen.getByRole('link', { name: /download mac app/i });
-    expect(downloadLink).toHaveAttribute('href', '/download/mac');
+    expect(screen.getByText(/needed after mac install/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // Step 2: Shortcut (MX Keys + MX Mouse)
+    expect(screen.getByRole('heading', { level: 1, name: /pick your shortcut/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: /^mx keys$/i }));
+    expect(screen.getByRole('tab', { name: /^mx keys$/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('radio', { name: /ctrl \+ option/i })).toHaveAttribute('aria-checked', 'true');
+
+    // Live MX Keys (Control+Alt) detection
+    fireEvent.keyDown(window, { key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding ctrl \+ option/i);
+    fireEvent.keyUp(window, { key: 'Alt', code: 'AltLeft', ctrlKey: false, altKey: false });
+    expect(screen.getByRole('status')).toHaveTextContent(/detected ✓/i);
+
+    // Switch to MX Mouse tab -> Mouse 4 live detection + Mouse 5 = Send toggle
+    fireEvent.click(screen.getByRole('tab', { name: /^mx mouse$/i }));
+    fireEvent.mouseDown(window, { button: 3 });
+    expect(screen.getByRole('status')).toHaveTextContent(/holding mouse 4 \(back\)/i);
+    fireEvent.mouseUp(window, { button: 3 });
+    expect(screen.getByRole('status')).toHaveTextContent(/detected ✓ · mouse 4 \(back\)/i);
+
+    const mouse5Switch = screen.getByRole('switch', { name: /mouse 5 \(forward\) = send \/ enter/i });
+    expect(mouse5Switch).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(mouse5Switch);
+    expect(mouse5Switch).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // Step 3: Test Voice & Live Transcription Notch
+    expect(screen.getByRole('heading', { level: 1, name: /try speaking now/i })).toBeInTheDocument();
+    const notch = screen.getByTestId('live-transcription-notch');
+    expect(notch).toHaveAttribute('data-notch-state', 'ready');
+    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'true');
+
+    // Toggle Bottom Bar and back to Top Notch to confirm placement selector works
+    fireEvent.click(screen.getByRole('radio', { name: /bottom bar/i }));
+    expect(screen.getByRole('radio', { name: /bottom bar/i })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('radio', { name: /top notch/i }));
+    expect(screen.getByRole('radio', { name: /top notch/i })).toHaveAttribute('aria-checked', 'true');
+
+    // Run Simulate Voice Test and verify Listening -> Checking text... -> Checked ✓
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: /simulate voice test/i }));
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    expect(screen.getByLabelText(/live microphone waveform/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1450);
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'checking');
+    expect(notch).toHaveTextContent(/checking & cleaning text/i);
+
+    act(() => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'checked');
+    expect(screen.getByText(/checked ✓/i)).toBeInTheDocument();
+    expect(screen.getByText("Hey, let's meet Friday at 4.")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Heard: “Umm hey, let's meet Friday at 3, no actually 4”/i),
+    ).toBeInTheDocument();
+    vi.useRealTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    // Step 4: Ready & Direct GitHub Release download URL (remoteUrl)
+    expect(screen.getByRole('heading', { level: 1, name: /you’re ready to flow/i })).toBeInTheDocument();
+    expect(screen.getByText(/152 WPM/i)).toBeInTheDocument();
+    expect(screen.getByText(/\+ Mouse 4 \(Back\) · M5 Send/i)).toBeInTheDocument();
+
+    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.2\.0\)/i });
+    expect(downloadLink).toHaveAttribute('href', REMOTE_RELEASE_DMG_URL);
+    expect(downloadLink).not.toHaveAttribute('download');
+    downloadLink.addEventListener('click', (event) => event.preventDefault(), { once: true });
     fireEvent.click(downloadLink);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /complete setup & launch open flow/i }));
+      fireEvent.click(screen.getByRole('button', { name: /open web dashboard/i }));
     });
 
-    // Transitions directly into Hub workspace with user's name and saved settings
+    // Transitions directly into Hub Home displaying active shortcuts & Top Notch badge
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 1, name: 'Home' })).toBeInTheDocument();
     });
+    await waitFor(() => {
+      expect(screen.getByTestId('home-keyboard-shortcut')).toHaveTextContent('Ctrl + Option');
+      expect(screen.getByTestId('home-mouse-shortcut')).toHaveTextContent('Mouse 4 (Back)');
+      expect(screen.getByTestId('home-mouse-send-shortcut')).toHaveTextContent('Mouse 5 (Forward) · Send');
+      expect(screen.getByTestId('home-notch-badge')).toHaveTextContent('Top Notch');
+    });
 
+    // Verify persisted onboarding record and settings
     const saved = loadOnboardingState();
     expect(saved?.completed).toBe(true);
-    expect(saved?.account?.fullName).toBe('Anid Aliji');
-    expect(saved?.account?.email).toBe('anid@orcainternational.ch');
+    expect(saved?.hotkeyVerified).toBe(true);
+    expect(saved?.mouseVerified).toBe(true);
     expect(saved?.installerDownloaded).toBe(true);
+    expect(saved?.testedTranscript).toBe("Hey, let's meet Friday at 4.");
 
     const settings = await window.openflow.settings.get();
-    expect(settings.hotkeys.pushToTalk).toBe('Control+Space');
-    expect(settings.formatting.activeStyleCategory).toBe('ai');
+    expect(settings.hotkeys.pushToTalk).toBe('Control+Alt');
+    expect(settings.hotkeys.mouseButton).toBe('Mouse4');
+    expect(settings.hotkeys.mouseSendButton).toBe('Mouse5');
+    expect(settings.hotkeys.keyboardPreset).toBe('mx-keys');
+    expect(settings.general.overlayPosition).toBe('top');
+    expect(settings.general.notchStyle).toBe('notch');
     expect(settings.onboarding?.completed).toBe(true);
 
-    const dictEntries = await window.openflow.dictionary.list();
-    expect(dictEntries.map((d) => d.phrase)).toEqual(
-      expect.arrayContaining(['AkaiOS', 'OrcaFlow', 'HyperDictate']),
-    );
-
-    // Clicking "Setup & Mac Install" in the Hub header re-opens onboarding at Step 5
-    fireEvent.click(screen.getByRole('button', { name: /setup & mac install/i }));
+    // Clicking "Setup" in the Hub header re-opens onboarding at Step 1
+    fireEvent.click(screen.getByRole('button', { name: /^setup$/i }));
     expect(screen.getByTestId('akai-onboarding-flow')).toBeInTheDocument();
-    expect(screen.getByText(/STEP 05 \/ 05/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: /allow mic & typing/i })).toBeInTheDocument();
 
     // Remounting AppRoot after completion opens directly into the Hub workspace
     unmount();
@@ -200,53 +283,646 @@ describe('Akai Signup, Onboarding & Installation Flow', () => {
     });
   });
 
-  it('handles Electron native install state, login mode, corrupted localStorage, and huge vocabulary stress safely', async () => {
+  it('streams native CGEvent input in Electron mode, handles corrupted localStorage, and persists SettingsView MX/Notch options', async () => {
     window.localStorage.setItem(ONBOARDING_STORAGE_KEY, '{corrupt-json!!!');
     expect(loadOnboardingState()).toBeNull();
 
+    let nativeListener: ((event: NativeInputEvent) => void) | undefined;
+    const setTestModeSpy = vi.fn(async (enabled: boolean) => ({
+      active: enabled,
+      helperAvailable: true,
+    }));
+    const updateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
+
+    (window as unknown as Record<string, unknown>).openflow = {
+      app: {
+        checkPermissions: vi.fn(async () => ({ microphone: 'granted', accessibility: 'granted' })),
+        requestPermission: vi.fn(async () => true),
+        openPermissionSettings: vi.fn(async () => true),
+      },
+      input: {
+        setTestMode: setTestModeSpy,
+      },
+      events: {
+        onNativeInput: (cb: (event: NativeInputEvent) => void) => {
+          nativeListener = cb;
+          return () => {
+            nativeListener = undefined;
+          };
+        },
+      },
+      settings: {
+        get: vi.fn(async () => ({
+          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          hotkeys: { pushToTalk: 'Control+Alt', mouseButton: '', mouseSendButton: '', keyboardPreset: 'mx-keys' },
+        })),
+        update: updateSpy,
+      },
+    };
+
     const onComplete = vi.fn();
-    render(
-      <AkaiOnboardingFlow
-        initialStep="account"
-        webMode={false}
-        onComplete={onComplete}
-      />,
+    const { unmount } = render(
+      <AkaiOnboardingFlow initialStep="shortcut" webMode={false} onComplete={onComplete} />,
     );
 
-    // Switch to Log in mode (does not require Full Name)
-    fireEvent.click(screen.getByRole('tab', { name: /^log in$/i }));
-    fireEvent.change(screen.getByLabelText(/work email/i), { target: { value: 'ops@orca.ch' } });
-    fireEvent.click(screen.getByRole('button', { name: /continue to setup/i }));
+    expect(setTestModeSpy).toHaveBeenCalledWith(true);
 
-    // Stress test huge vocabulary string (100 distinct long terms + duplicates) with zero React key warnings
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const hugeVocab = [
-      ...Array.from({ length: 100 }, (_, i) => `Term${i}_${'X'.repeat(120)}`),
-      'DuplicateTerm',
-      'duplicateterm',
-    ].join(', ');
-    fireEvent.change(screen.getByLabelText(/custom dictionary seed words/i), {
-      target: { value: hugeVocab },
+    // Native CGEvent Mouse 4 press detected cleanly on MX Mouse tab
+    fireEvent.click(screen.getByRole('tab', { name: /^mx mouse$/i }));
+    act(() => {
+      nativeListener?.({
+        kind: 'mouse',
+        action: 'down',
+        trigger: 'Mouse4',
+        held: ['Mouse4'],
+        buttonNumber: 3,
+        timestamp: Date.now(),
+      });
     });
-    expect(screen.getAllByText(/24 terms/i).length).toBeGreaterThan(0);
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole('status')).toHaveTextContent(/holding mouse 4 \(back\)/i);
+    act(() => {
+      nativeListener?.({
+        kind: 'mouse',
+        action: 'up',
+        trigger: 'Mouse4',
+        held: [],
+        buttonNumber: 3,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(/detected ✓ · mouse 4 \(back\)/i);
 
-    // Jump directly to Install step in Electron mode
-    fireEvent.click(screen.getByRole('button', { name: /05.*install & verify/i }));
-    expect(screen.getByText(/RUNNING INSTALLED MAC APP/i)).toBeInTheDocument();
+    // Jump to Ready step in Electron mode (no Download Mac App link)
+    fireEvent.click(screen.getByRole('button', { name: /^done$/i }));
     expect(screen.queryByRole('link', { name: /download mac app/i })).not.toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /complete setup & launch open flow/i }));
+      fireEvent.click(screen.getByRole('button', { name: /start using open flow/i }));
     });
     expect(onComplete).toHaveBeenCalledWith(
       expect.objectContaining({
         onboarding: expect.objectContaining({
           completed: true,
           macAppInstalled: true,
+          mouseVerified: true,
         }),
       }),
     );
+
+    unmount();
+    expect(setTestModeSpy).toHaveBeenCalledWith(false);
+
+    // Verify SettingsView exposes MX Keys / MX Mouse Shortcuts + Transcription Notch controls
+    installWebShim({ force: true });
+    const onSave = vi.fn();
+    render(<SettingsView onSave={onSave} />);
+
+    fireEvent.click(screen.getByRole('radio', { name: /^mouse 4 \(back\)$/i }));
+    const mouseSendGroup = screen.getByRole('radiogroup', { name: /mx mouse send button/i });
+    const mouse5SendBtn = Array.from(mouseSendGroup.querySelectorAll('button')).find((b) =>
+      /mouse 5 \(forward\)/i.test(b.textContent ?? ''),
+    );
+    expect(mouse5SendBtn).toBeDefined();
+    fireEvent.click(mouse5SendBtn!);
+
+    fireEvent.click(screen.getByRole('radio', { name: /bottom bar/i }));
+    fireEvent.click(screen.getByRole('radio', { name: /floating pill/i }));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /save settings/i }));
+    });
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mouseButton: 'Mouse4',
+        mouseSendButton: 'Mouse5',
+        overlayPosition: 'bottom',
+        notchStyle: 'pill',
+      }),
+    );
+  });
+
+  it('Step 2 custom recorder cancels cleanly on Escape, records multi-key Control+Alt on release without committing bare Control, and allows toggling/clearing MX Mouse', async () => {
+    let nativeListener: ((event: NativeInputEvent) => void) | undefined;
+    const updateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
+
+    (window as unknown as Record<string, unknown>).openflow = {
+      app: {
+        checkPermissions: vi.fn(async () => ({ microphone: 'granted', accessibility: 'granted' })),
+        requestPermission: vi.fn(async () => true),
+        openPermissionSettings: vi.fn(async () => true),
+      },
+      input: {
+        setTestMode: vi.fn(async (enabled: boolean) => ({ active: enabled, helperAvailable: true })),
+      },
+      events: {
+        onNativeInput: (cb: (event: NativeInputEvent) => void) => {
+          nativeListener = cb;
+          return () => {
+            nativeListener = undefined;
+          };
+        },
+      },
+      settings: {
+        get: vi.fn(async () => ({
+          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          hotkeys: {
+            pushToTalk: 'Fn',
+            mouseButton: '',
+            mouseSendButton: '',
+            keyboardPreset: 'macbook',
+          },
+        })),
+        update: updateSpy,
+      },
+    };
+
+    const onComplete = vi.fn();
+    render(<AkaiOnboardingFlow initialStep="shortcut" webMode={false} onComplete={onComplete} />);
+
+    // Wait for initial settings hydration (pushToTalk: 'Fn')
+    await waitFor(() => {
+      expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
+    });
+
+    // 1. Escape via DOM cancels custom recording without saving "Escape"
+    fireEvent.click(screen.getByRole('button', { name: /record custom key or mouse button/i }));
+    expect(screen.getByRole('button', { name: /press any key or mouse button/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(screen.getByRole('button', { name: /record custom key or mouse button/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
+
+    // 2. Escape via native CGEvent also cancels without saving "Escape"
+    fireEvent.click(screen.getByRole('button', { name: /record custom key or mouse button/i }));
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Escape',
+        held: ['Escape'],
+        keyCode: 53,
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('button', { name: /record custom key or mouse button/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/active shortcut fn \(globe\)/i)).toBeInTheDocument();
+
+    // 3. Multi-key Control+Alt via native CGEvent: first modifier down does NOT commit bare Control!
+    fireEvent.click(screen.getByRole('button', { name: /record custom key or mouse button/i }));
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Ctrl',
+        held: ['Ctrl'],
+        timestamp: Date.now(),
+      });
+    });
+    // Still recording after bare Ctrl down!
+    expect(screen.getByRole('button', { name: /press any key or mouse button/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/active shortcut ctrl$/i)).not.toBeInTheDocument();
+
+    // Add Alt while still holding Ctrl -> still recording until release!
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Ctrl+Alt',
+        held: ['Ctrl', 'Alt'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('button', { name: /press any key or mouse button/i })).toBeInTheDocument();
+
+    // Release Alt -> commits Control+Alt!
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'Alt',
+        held: ['Ctrl'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('button', { name: /record custom key or mouse button/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/active shortcut ctrl \+ option/i)).toBeInTheDocument();
+
+    // 4. RightAlt recorded on modifier release
+    fireEvent.click(screen.getByRole('button', { name: /record custom key or mouse button/i }));
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'RightAlt',
+        held: ['RightAlt'],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByRole('button', { name: /press any key or mouse button/i })).toBeInTheDocument();
+    act(() => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'RightAlt',
+        held: [],
+        timestamp: Date.now(),
+      });
+    });
+    expect(screen.getByLabelText(/active shortcut right option/i)).toBeInTheDocument();
+
+    // 5. MX Mouse Mouse4 can be toggled off and cleared so clicking MX Mouse tab doesn't lock it in
+    fireEvent.click(screen.getByRole('tab', { name: /^mx mouse$/i }));
+    const mouse4Switch = screen.getByRole('switch', {
+      name: /enable mx mouse talk button \(mouse 4\)/i,
+    });
+    expect(mouse4Switch).toHaveAttribute('aria-checked', 'true');
+
+    // Toggle Mouse4 OFF
+    fireEvent.click(mouse4Switch);
+    expect(mouse4Switch).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('status')).toHaveTextContent(/mx mouse talk button is off/i);
+
+    // Switching away and returning respects the user's OFF toggle
+    fireEvent.click(screen.getByRole('tab', { name: /^mx keys$/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /^mx mouse$/i }));
+    expect(
+      screen.getByRole('switch', { name: /enable mx mouse talk button \(mouse 4\)/i }),
+    ).toHaveAttribute('aria-checked', 'false');
+
+    // Re-enable Mouse4 + Mouse5, then Clear resets both cleanly
+    fireEvent.click(screen.getByRole('switch', { name: /enable mx mouse talk button \(mouse 4\)/i }));
+    fireEvent.click(screen.getByRole('switch', { name: /mouse 5 \(forward\) = send \/ enter/i }));
+    expect(
+      screen.getByRole('switch', { name: /enable mx mouse talk button \(mouse 4\)/i }),
+    ).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
+    expect(
+      screen.getByRole('switch', { name: /enable mx mouse talk button \(mouse 4\)/i }),
+    ).toHaveAttribute('aria-checked', 'false');
+    expect(
+      screen.getByRole('switch', { name: /mouse 5 \(forward\) = send \/ enter/i }),
+    ).toHaveAttribute('aria-checked', 'false');
+
+    // Complete setup and confirm mouseButton is empty & mouseVerified is false
+    fireEvent.click(screen.getByRole('button', { name: /^done$/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /start using open flow/i }));
+    });
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotkeys: expect.objectContaining({
+          pushToTalk: 'RightAlt',
+          mouseButton: '',
+          mouseSendButton: '',
+        }),
+      }),
+    );
+    expect(onComplete).toHaveBeenCalledWith(
+      expect.objectContaining({
+        onboarding: expect.objectContaining({
+          mouseVerified: false,
+        }),
+      }),
+    );
+  });
+
+  it('Step 1 Electron does not double-open System Settings and applies desktop safe-area class; Step 3 supports hold (>=260ms), tap toggle, Electron IPC dictation, API key saving, and multi-key native release', async () => {
+    const requestPermissionSpy = vi.fn(async () => false);
+    const openPermissionSettingsSpy = vi.fn(async () => true);
+    const dictationStartSpy = vi.fn(async () => undefined);
+    const dictationStopSpy = vi
+      .fn<() => Promise<{ rawText?: string; formattedText?: string; wpm?: number } | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        rawText: "Umm hey, let's meet Friday at 3, no actually 4",
+        formattedText: "Umm hey, let's meet Friday at 3, no actually 4",
+        wpm: 164,
+      })
+      .mockResolvedValueOnce({
+        rawText: 'Uh ship the build now',
+        formattedText: 'Ship the build now.',
+        wpm: 145,
+      });
+    const settingsUpdateSpy = vi.fn(async (patch: Record<string, unknown>) => patch);
+    let nativeListener: ((event: NativeInputEvent) => void) | undefined;
+
+    // Install a fake webkitSpeechRecognition & fetch spy to PROVE Electron mode never uses either!
+    const fakeSpeechCtor = vi.fn();
+    (window as unknown as Record<string, unknown>).webkitSpeechRecognition = fakeSpeechCtor;
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    (window as unknown as Record<string, unknown>).openflow = {
+      app: {
+        checkPermissions: vi.fn(async () => ({
+          microphone: 'not-determined',
+          accessibility: 'not-determined',
+        })),
+        requestPermission: requestPermissionSpy,
+        openPermissionSettings: openPermissionSettingsSpy,
+      },
+      input: {
+        setTestMode: vi.fn(async (enabled: boolean) => ({ active: enabled, helperAvailable: true })),
+      },
+      dictation: {
+        start: dictationStartSpy,
+        stop: dictationStopSpy,
+        cancel: vi.fn(async () => undefined),
+      },
+      events: {
+        onNativeInput: (cb: (event: NativeInputEvent) => void) => {
+          nativeListener = cb;
+          return () => {
+            nativeListener = undefined;
+          };
+        },
+        onPartialTranscript: vi.fn(() => () => undefined),
+        onAudioLevel: vi.fn(() => () => undefined),
+        onError: vi.fn(() => () => undefined),
+      },
+      settings: {
+        get: vi.fn(async () => ({
+          general: { overlayPosition: 'top', notchStyle: 'notch' },
+          hotkeys: {
+            pushToTalk: 'Control+Alt',
+            mouseButton: '',
+            mouseSendButton: '',
+            keyboardPreset: 'mx-keys',
+          },
+          transcription: {
+            sttProvider: 'openai',
+            sttModel: 'whisper-1',
+            language: 'auto',
+            openaiApiKey: '',
+            groqApiKey: '',
+            deepgramApiKey: '',
+            localWhisperModelPath: '',
+            customEndpointUrl: '',
+          },
+        })),
+        update: settingsUpdateSpy,
+      },
+    };
+
+    render(<AkaiOnboardingFlow initialStep="permissions" webMode={false} onComplete={vi.fn()} />);
+
+    // Desktop class applied so macOS traffic lights at x:12..80 never overlap .akai-brand
+    expect(screen.getByTestId('akai-onboarding-flow')).toHaveClass('is-desktop');
+
+    // Step 1: clicking Accessibility Allow calls requestPermission ONLY (no duplicate openPermissionSettings!)
+    const allowButtons = screen.getAllByRole('button', { name: /^allow$/i });
+    await act(async () => {
+      fireEvent.click(allowButtons[1]!);
+    });
+    expect(requestPermissionSpy).toHaveBeenCalledWith('accessibility');
+    expect(openPermissionSettingsSpy).not.toHaveBeenCalled();
+
+    // Jump to Step 3: Test Voice
+    fireEvent.click(screen.getByRole('button', { name: /test voice/i }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const speakBtn = screen.getByRole('button', { name: /hold or click to speak/i });
+    const notch = screen.getByTestId('live-transcription-notch');
+
+    // 1. Hold >= 260ms press-and-hold starts on pointerDown and stops & checks on pointerUp!
+    vi.useFakeTimers();
+    fireEvent.pointerDown(speakBtn, { pointerId: 1, button: 0, pointerType: 'mouse' });
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    expect(dictationStartSpy).toHaveBeenCalledTimes(1);
+    expect(fakeSpeechCtor).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(320);
+    });
+    fireEvent.pointerUp(speakBtn, { pointerId: 1, button: 0, pointerType: 'mouse' });
+    // Trailing browser click after pointerUp must be ignored
+    fireEvent.click(speakBtn);
+
+    expect(dictationStopSpy).toHaveBeenCalledTimes(1);
+    expect(notch).toHaveAttribute('data-notch-state', 'checking');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    // Missing API key is NEVER swallowed as "No words were heard" — opens key box with clear message!
+    expect(screen.getByRole('alert')).toHaveTextContent(/add an openai or groq api key/i);
+    expect(screen.getByLabelText(/openai or groq api key/i)).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. Paste Groq API key -> auto-saved via settings.update before transcribing!
+    // Quick tap (< 260ms) toggles listening ON, second tap toggles OFF!
+    fireEvent.change(screen.getByLabelText(/openai or groq api key/i), {
+      target: { value: 'gsk_test_onboarding_key_123' },
+    });
+
+    await act(async () => {
+      fireEvent.pointerDown(screen.getByRole('button', { name: /hold or click to speak/i }), {
+        pointerId: 2,
+        button: 0,
+        pointerType: 'mouse',
+      });
+      await Promise.resolve();
+    });
+    expect(settingsUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        transcription: expect.objectContaining({
+          sttProvider: 'groq',
+          groqApiKey: 'gsk_test_onboarding_key_123',
+        }),
+      }),
+    );
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+
+    // Quick release (80ms < 260ms) keeps listening ON!
+    act(() => {
+      vi.advanceTimersByTime(80);
+    });
+    fireEvent.pointerUp(screen.getByRole('button', { name: /stop & check text/i }), {
+      pointerId: 2,
+      button: 0,
+      pointerType: 'mouse',
+    });
+    fireEvent.click(screen.getByRole('button', { name: /stop & check text/i }));
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+    expect(dictationStopSpy).toHaveBeenCalledTimes(1);
+
+    // Second quick tap stops & checks!
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    fireEvent.pointerDown(screen.getByRole('button', { name: /stop & check text/i }), {
+      pointerId: 3,
+      button: 0,
+      pointerType: 'mouse',
+    });
+    fireEvent.pointerUp(screen.getByRole('button', { name: /stop & check text/i }), {
+      pointerId: 3,
+      button: 0,
+      pointerType: 'mouse',
+    });
+    expect(dictationStopSpy).toHaveBeenCalledTimes(2);
+    expect(notch).toHaveAttribute('data-notch-state', 'checking');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'checked');
+    expect(notch).toHaveTextContent(/164 WPM/i);
+    expect(screen.getByText("Hey, let's meet Friday at 4.")).toBeInTheDocument();
+    expect(screen.getAllByText(/164 WPM/i).length).toBeGreaterThanOrEqual(1);
+
+    // 3. Multi-key native release: holding Control+Alt starts, releasing constituent 'Control' stops & checks!
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'down',
+        trigger: 'Ctrl+Alt',
+        held: ['Ctrl', 'Alt'],
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'listening');
+
+    await act(async () => {
+      nativeListener?.({
+        kind: 'key',
+        action: 'up',
+        trigger: 'Ctrl',
+        held: ['Alt'],
+        timestamp: Date.now(),
+      });
+      await Promise.resolve();
+    });
+    expect(dictationStopSpy).toHaveBeenCalledTimes(3);
+    expect(notch).toHaveAttribute('data-notch-state', 'checking');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(notch).toHaveAttribute('data-notch-state', 'checked');
+    expect(screen.getByText('Ship the build now.')).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    delete (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+  });
+
+  it('Step 3 Web mode joins SpeechRecognition segments with spaces and handles 401 MISSING_API_KEY clearly', async () => {
+    let createdRec: {
+      onresult: ((e: unknown) => void) | null;
+      onerror: ((e: unknown) => void) | null;
+      onend: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+      abort: ReturnType<typeof vi.fn>;
+    } | null = null;
+
+    class MockSpeechRecognition {
+      continuous = false;
+      interimResults = false;
+      lang = '';
+      onresult: ((e: unknown) => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn();
+      abort = vi.fn();
+      constructor() {
+        createdRec = this;
+      }
+    }
+
+    (window as unknown as Record<string, unknown>).SpeechRecognition = MockSpeechRecognition;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: vi.fn() }],
+        })),
+      },
+    });
+
+    // Mock MediaRecorder so /api/transcribe 401 path is exercised when no Web Speech text was produced
+    class MockMediaRecorder {
+      state: 'inactive' | 'recording' = 'inactive';
+      mimeType = 'audio/webm';
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      start() {
+        this.state = 'recording';
+        this.ondataavailable?.({ data: new Blob(['fake-audio'], { type: 'audio/webm' }) });
+      }
+      stop() {
+        this.state = 'inactive';
+        this.onstop?.();
+      }
+    }
+    vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes('/api/transcribe')) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'MISSING_API_KEY', message: 'Missing API key for transcription provider "groq".' },
+            }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    render(<AkaiOnboardingFlow initialStep="test" webMode={true} onComplete={vi.fn()} />);
+
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /hold or click to speak/i }));
+      await Promise.resolve();
+    });
+    expect(createdRec).not.toBeNull();
+
+    // Emit multiple results WITHOUT trailing spaces -> must join with space, NOT smash together!
+    act(() => {
+      createdRec?.onresult?.({
+        resultIndex: 0,
+        results: {
+          length: 2,
+          0: { isFinal: true, length: 1, 0: { transcript: 'Umm hey' } },
+          1: { isFinal: true, length: 1, 0: { transcript: "let's meet Friday" } },
+        },
+      });
+    });
+    expect(screen.getByText("Umm hey let's meet Friday")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /stop & check text/i }));
+    await act(async () => {
+      vi.advanceTimersByTime(700);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Hey let's meet Friday.")).toBeInTheDocument();
+
+    // Second run: SpeechRecognition produces no text -> /api/transcribe returns 401 MISSING_API_KEY -> helpful alert + key input shown!
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /hold or click to speak/i }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /stop & check text/i }));
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(700);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/requires an openai or groq api key/i);
+    expect(screen.getByLabelText(/openai or groq api key/i)).toBeInTheDocument();
+
+    vi.useRealTimers();
+    delete (window as unknown as Record<string, unknown>).SpeechRecognition;
   });
 });
 
@@ -264,13 +940,13 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     tempDirs.push(tmpRoot);
     const tmpDir = path.join(tmpRoot, '.t3-dotdir-test');
 
-    const fakeDmgDir = path.join(tmpDir, 'release', '0.1.0');
+    const fakeDmgDir = path.join(tmpDir, 'release', '0.2.0');
     const fakeDistDir = path.join(tmpDir, 'dist-web');
     fs.mkdirSync(fakeDmgDir, { recursive: true });
     fs.mkdirSync(fakeDistDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDistDir, 'index.html'), '<!doctype html><title>Open Flow</title>');
-    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.1.0-arm64.dmg');
-    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.1.0');
+    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.2.0-arm64.dmg');
+    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.2.0');
     fs.writeFileSync(fakeDmgPath, dmgBytes);
 
     const { app } = createApp({
@@ -307,7 +983,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       // 3. DMG download streams exact bytes with attachment header
       const dlRes = await fetch(`${base}/download/mac`);
       expect(dlRes.status).toBe(200);
-      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.1.0-arm64.dmg');
+      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.2.0-arm64.dmg');
       const dlBuf = Buffer.from(await dlRes.arrayBuffer());
       expect(dlBuf.equals(dmgBytes)).toBe(true);
 
@@ -342,7 +1018,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           completed: true,
-          lastStep: 'install',
+          lastStep: 'ready',
           account: {
             fullName: 'Anid Aliji',
             email: 'anid@orcainternational.ch',
@@ -397,8 +1073,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
   it('redirects /download/mac to remote GitHub Release URL when no local DMG exists and fallback URL is configured', async () => {
     const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-remote-dmg-'));
     tempDirs.push(emptyDir);
-    const remoteUrl =
-      'https://github.com/Anidorca/open-flow/releases/download/v0.1.0/Open-Flow-0.1.0-arm64.dmg';
+    const remoteUrl = REMOTE_RELEASE_DMG_URL;
 
     const { app } = createApp({
       releaseDir: emptyDir,
@@ -432,6 +1107,98 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const htmlBody = await htmlRes.text();
       expect(htmlBody).toContain(remoteUrl);
       expect(htmlBody).toContain('sessionStorage');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('preserves v0.2.0 onboarding fields (lastStep, mouseVerified, testWpm, testedTranscript) and returns 0.2.0 defaults when no DMG exists', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openflow-v020-srv-'));
+    tempDirs.push(tmpDir);
+    const emptyReleaseDir = path.join(tmpDir, 'empty-release');
+    fs.mkdirSync(emptyReleaseDir, { recursive: true });
+
+    const { app } = createApp({
+      dataDir: path.join(tmpDir, 'data'),
+      releaseDir: emptyReleaseDir,
+    });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+
+      // 1. Health reports SERVICE_VERSION 0.2.0
+      const healthRes = await fetch(`${base}/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { version: string };
+      expect(health.version).toBe('0.2.0');
+
+      // 2. /api/installer/info returns 0.2.0 defaults when no DMG exists
+      const infoRes = await fetch(`${base}/api/installer/info`);
+      expect(infoRes.status).toBe(200);
+      const info = (await infoRes.json()) as Record<string, unknown>;
+      expect(info.available).toBe(false);
+      expect(info.version).toBe('0.2.0');
+      expect(info.filename).toBe('Open-Flow-0.2.0-arm64.dmg');
+
+      // 3. POST /api/onboarding preserves v0.2.0 step IDs + mouseVerified + testWpm + testedTranscript
+      for (const stepId of ['permissions', 'shortcut', 'test', 'ready', 'account', 'profile', 'engine', 'install']) {
+        const stepRes = await fetch(`${base}/api/onboarding`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lastStep: stepId }),
+        });
+        expect(stepRes.status).toBe(200);
+        const stepJson = (await stepRes.json()) as { lastStep: string };
+        expect(stepJson.lastStep).toBe(stepId);
+      }
+
+      const saveRes = await fetch(`${base}/api/onboarding`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          completed: true,
+          lastStep: 'ready',
+          hotkeyVerified: true,
+          mouseVerified: true,
+          testWpm: 152,
+          testedTranscript: "Hey, let's meet Friday at 4.",
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+      const saved = (await saveRes.json()) as Record<string, unknown>;
+      expect(saved.lastStep).toBe('ready');
+      expect(saved.mouseVerified).toBe(true);
+      expect(saved.testWpm).toBe(152);
+      expect(saved.testedTranscript).toBe("Hey, let's meet Friday at 4.");
+
+      const getRes = await fetch(`${base}/api/onboarding`);
+      expect(getRes.status).toBe(200);
+      const fetched = (await getRes.json()) as Record<string, unknown>;
+      expect(fetched.lastStep).toBe('ready');
+      expect(fetched.mouseVerified).toBe(true);
+      expect(fetched.testWpm).toBe(152);
+      expect(fetched.testedTranscript).toBe("Hey, let's meet Friday at 4.");
+
+      // 4. Concurrent POST /api/onboarding writes succeed without temp-file ENOENT races
+      const concurrentSaves = await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          fetch(`${base}/api/onboarding`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              lastStep: 'ready',
+              testWpm: 150 + idx,
+            }),
+          }),
+        ),
+      );
+      for (const res of concurrentSaves) {
+        expect(res.status).toBe(200);
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

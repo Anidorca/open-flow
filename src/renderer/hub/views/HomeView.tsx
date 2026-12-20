@@ -490,6 +490,41 @@ function normalizeRecentList(raw: unknown): RecentActivityItem[] {
   return normalized.sort((a, b) => b.createdAt - a.createdAt);
 }
 
+interface InputAndNotchSummary {
+  shortcut: string | null;
+  mouseButton: string | null;
+  mouseSendButton: string | null;
+  overlayPosition: 'top' | 'bottom' | 'cursor';
+  notchStyle: 'notch' | 'pill';
+}
+
+function formatShortcutPill(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase().replace(/\s+/g, '');
+  if (lower === 'control+alt' || lower === 'ctrl+alt' || lower === 'control+option' || lower === 'ctrl+option') {
+    return 'Ctrl + Option';
+  }
+  if (lower === 'rightalt' || lower === 'rightoption') return 'Right Option';
+  if (lower === 'fn' || lower === 'globe') return 'Fn';
+  if (lower === 'alt+space' || lower === 'option+space') return 'Option + Space';
+  if (lower === 'mouse4' || lower === 'mouseback') return 'Mouse 4 (Back)';
+  if (lower === 'mouse5' || lower === 'mouseforward') return 'Mouse 5 (Forward)';
+  if (lower === 'mousemiddle' || lower === 'mouse3') return 'Middle Click';
+  if (lower === 'mouse6') return 'Mouse 6 (Thumb)';
+  return trimmed
+    .replace(/\bCommandOrControl\b/g, '⌘/Ctrl')
+    .replace(/\bControl\b/g, 'Ctrl')
+    .replace(/\bAlt\b/g, 'Option')
+    .replace(/\+/g, ' + ');
+}
+
+function formatNotchPlacementLabel(position: 'top' | 'bottom' | 'cursor'): string {
+  if (position === 'bottom') return 'Bottom Bar';
+  if (position === 'cursor') return 'Follow Cursor';
+  return 'Top Notch';
+}
+
 function extractShortcutFromSettings(raw: unknown): string | null {
   if (!isRecord(raw)) {
     return null;
@@ -504,6 +539,35 @@ function extractShortcutFromSettings(raw: unknown): string | null {
     return raw.pushToTalkHotkey.trim();
   }
   return null;
+}
+
+function extractInputAndNotchFromSettings(raw: unknown): InputAndNotchSummary | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const hotkeys = isRecord(raw.hotkeys) ? raw.hotkeys : undefined;
+  const general = isRecord(raw.general) ? raw.general : undefined;
+
+  const shortcut = extractShortcutFromSettings(raw);
+  const mouseButton =
+    readNonEmptyString(hotkeys?.mouseButton) ?? readNonEmptyString(raw.mouseButton);
+  const mouseSendButton =
+    readNonEmptyString(hotkeys?.mouseSendButton) ?? readNonEmptyString(raw.mouseSendButton);
+
+  const rawPos = general?.overlayPosition ?? raw.overlayPosition;
+  const overlayPosition: 'top' | 'bottom' | 'cursor' =
+    rawPos === 'top' || rawPos === 'bottom' || rawPos === 'cursor' ? rawPos : 'top';
+
+  const rawStyle = general?.notchStyle ?? raw.notchStyle;
+  const notchStyle: 'notch' | 'pill' = rawStyle === 'pill' ? 'pill' : 'notch';
+
+  return {
+    shortcut,
+    mouseButton,
+    mouseSendButton,
+    overlayPosition,
+    notchStyle,
+  };
 }
 
 function extractEngineSummary(raw: unknown): EngineSummary | null {
@@ -1286,6 +1350,39 @@ const SCOPED_STYLES = `
   border: 1px solid var(--of-border-strong);
   color: var(--of-text);
   box-shadow: 0 1px 0 var(--of-border);
+}
+
+.of-home-kbd--mouse {
+  background: var(--of-brand-soft);
+  border-color: transparent;
+  color: var(--of-brand);
+}
+
+.of-home-kbd--send {
+  background: var(--of-surface-muted);
+  border-color: var(--of-border);
+  color: var(--of-text-muted);
+}
+
+.of-home-notch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 560;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface);
+  color: var(--of-text-muted);
+}
+
+.of-home-notch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--of-brand);
+  flex-shrink: 0;
 }
 
 .of-home-header-actions {
@@ -2074,6 +2171,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [bridgePermissions, setBridgePermissions] = useState<Partial<PermissionStatusMap>>({});
   const [bridgeRecent, setBridgeRecent] = useState<RecentActivityItem[]>([]);
   const [bridgeShortcut, setBridgeShortcut] = useState<string | null>(null);
+  const [bridgeMouseButton, setBridgeMouseButton] = useState<string | null>(null);
+  const [bridgeMouseSendButton, setBridgeMouseSendButton] = useState<string | null>(null);
+  const [bridgeOverlayPosition, setBridgeOverlayPosition] = useState<'top' | 'bottom' | 'cursor'>('top');
   const [engineSummary, setEngineSummary] = useState<EngineSummary | null>(null);
   const [isRefreshingPerms, setIsRefreshingPerms] = useState(false);
   const [isRefreshingActivity, setIsRefreshingActivity] = useState(false);
@@ -2112,6 +2212,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }, [isLocalTesting]);
 
   const shortcutLabel = shortcutLabelProp ?? bridgeShortcut ?? DEFAULT_SHORTCUT_LABEL;
+  const formattedShortcutLabel = useMemo(
+    () => (shortcutLabelProp ? shortcutLabelProp : formatShortcutPill(shortcutLabel)),
+    [shortcutLabel, shortcutLabelProp],
+  );
+  const formattedMouseButton = useMemo(
+    () => (bridgeMouseButton ? formatShortcutPill(bridgeMouseButton) : null),
+    [bridgeMouseButton],
+  );
+  const formattedMouseSendButton = useMemo(
+    () => (bridgeMouseSendButton ? formatShortcutPill(bridgeMouseSendButton) : null),
+    [bridgeMouseSendButton],
+  );
+  const notchPlacementLabel = useMemo(
+    () => formatNotchPlacementLabel(bridgeOverlayPosition),
+    [bridgeOverlayPosition],
+  );
 
   const recentItems: RecentActivityItem[] = useMemo(() => {
     if (recentTranscriptsProp) {
@@ -2208,9 +2324,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
           setAudioLevel(fetchedState.audioLevel);
         }
       }
-      const shortcut = extractShortcutFromSettings(fetchedSettings);
-      if (shortcut) {
-        setBridgeShortcut(shortcut);
+      const inputAndNotch = extractInputAndNotchFromSettings(fetchedSettings);
+      if (inputAndNotch) {
+        if (inputAndNotch.shortcut) {
+          setBridgeShortcut(inputAndNotch.shortcut);
+        }
+        setBridgeMouseButton(inputAndNotch.mouseButton);
+        setBridgeMouseSendButton(inputAndNotch.mouseSendButton);
+        setBridgeOverlayPosition(inputAndNotch.overlayPosition);
       }
       const summary = extractEngineSummary(fetchedSettings);
       if (summary) {
@@ -2361,9 +2482,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (bridge.events?.onSettingsChanged) {
       registerCleanup(
         bridge.events.onSettingsChanged((nextSettings) => {
-          const shortcut = extractShortcutFromSettings(nextSettings);
-          if (shortcut) {
-            setBridgeShortcut(shortcut);
+          const inputAndNotch = extractInputAndNotchFromSettings(nextSettings);
+          if (inputAndNotch) {
+            if (inputAndNotch.shortcut) {
+              setBridgeShortcut(inputAndNotch.shortcut);
+            }
+            setBridgeMouseButton(inputAndNotch.mouseButton);
+            setBridgeMouseSendButton(inputAndNotch.mouseSendButton);
+            setBridgeOverlayPosition(inputAndNotch.overlayPosition);
           }
           const summary = extractEngineSummary(nextSettings);
           if (summary) {
@@ -2992,11 +3118,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <h1 className="of-home-title">{greeting}</h1>
             <p className="of-home-subtitle">
               <span>Hold</span>
-              <kbd className="of-home-kbd">{shortcutLabel}</kbd>
+              <kbd className="of-home-kbd" data-testid="home-keyboard-shortcut">
+                {formattedShortcutLabel}
+              </kbd>
+              {formattedMouseButton ? (
+                <>
+                  <span>or</span>
+                  <kbd className="of-home-kbd of-home-kbd--mouse" data-testid="home-mouse-shortcut">
+                    {formattedMouseButton}
+                  </kbd>
+                </>
+              ) : null}
+              {formattedMouseSendButton ? (
+                <kbd className="of-home-kbd of-home-kbd--send" data-testid="home-mouse-send-shortcut">
+                  {formattedMouseSendButton} · Send
+                </kbd>
+              ) : null}
               <span>anywhere to dictate cleanly at speaking speed.</span>
             </p>
           </div>
           <div className="of-home-header-actions">
+            <span
+              className="of-home-notch-pill"
+              data-testid="home-notch-badge"
+              title={`Transcription Notch: ${notchPlacementLabel}`}
+            >
+              <span className="of-home-notch-dot" aria-hidden="true" />
+              {notchPlacementLabel}
+            </span>
             <span className="of-home-status-pill" role="status">
               <span
                 className={`of-home-status-dot ${
@@ -3067,9 +3216,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
               icon={<ClockIcon />}
             />
             <StatCard
-              label="Daily streak"
+              label="Sessions & streak"
               value={streakDays > 0 ? `${streakDays}d` : '0d'}
-              badge={todayWords > 0 ? 'Active today' : undefined}
+              badge={
+                typeof stats.dictationCount === 'number' && stats.dictationCount > 0
+                  ? `${formatNumber(stats.dictationCount)} ${stats.dictationCount === 1 ? 'session' : 'sessions'}`
+                  : todayWords > 0
+                    ? 'Active today'
+                    : undefined
+              }
               badgeTone="warm"
               detail={
                 streakDays > 0

@@ -12,6 +12,9 @@ export type ToneStyle =
   | 'code'
   | 'custom';
 export type HotkeyActivationMode = 'hold' | 'toggle';
+export type KeyboardPresetMode = 'mx-keys' | 'macbook' | 'custom';
+export type OverlayPositionSetting = 'top' | 'bottom' | 'cursor';
+export type NotchStyleSetting = 'notch' | 'pill';
 export type T3NoteBotSendMode = 'always' | 'trigger';
 export type T3NoteKind = 'note' | 'task' | 'idea' | 'bug' | 'meeting-note' | 'command';
 export type HotkeyRecordingTarget =
@@ -42,6 +45,11 @@ export interface OpenFlowSettings {
   hotkey: string;
   toggleHotkey: string;
   cancelHotkey: string;
+  mouseButton: string;
+  mouseSendButton: string;
+  keyboardPreset: KeyboardPresetMode;
+  overlayPosition: OverlayPositionSetting;
+  notchStyle: NotchStyleSetting;
   quickT3NoteHotkey: string;
   callRecordingHotkey: string;
   transformSelectionHotkey: string;
@@ -135,6 +143,11 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   hotkey: 'RightOption',
   toggleHotkey: '',
   cancelHotkey: 'Escape',
+  mouseButton: '',
+  mouseSendButton: '',
+  keyboardPreset: 'mx-keys',
+  overlayPosition: 'top',
+  notchStyle: 'notch',
   quickT3NoteHotkey: '',
   callRecordingHotkey: '',
   transformSelectionHotkey: '',
@@ -220,12 +233,56 @@ interface HotkeyPreset {
 }
 
 const HOTKEY_PRESETS: readonly HotkeyPreset[] = [
+  { value: 'Control+Alt', label: 'Ctrl + Option (MX Keys)', hint: 'Logitech MX Keys favorite' },
   { value: 'RightOption', label: 'Right Option (⌥)', hint: 'Single thumb key on Mac' },
   { value: 'RightCommand', label: 'Right Command (⌘)', hint: 'Quick right-hand tap/hold' },
   { value: 'Fn', label: 'Fn / Globe', hint: 'Standard dictation key' },
   { value: 'Alt+Space', label: 'Option + Space', hint: 'Cross-app chord' },
   { value: 'CommandOrControl+Shift+Space', label: '⌘/Ctrl + Shift + Space', hint: 'Global shortcut' },
   { value: 'Control+Space', label: 'Ctrl + Space', hint: 'Classic trigger' },
+] as const;
+
+const KEYBOARD_PRESET_OPTIONS: readonly {
+  id: KeyboardPresetMode;
+  label: string;
+  hint: string;
+  recommendedHotkey?: string;
+}[] = [
+  { id: 'mx-keys', label: 'MX Keys', hint: 'Ctrl + Option', recommendedHotkey: 'Control+Alt' },
+  { id: 'macbook', label: 'MacBook', hint: 'Fn / Globe', recommendedHotkey: 'Fn' },
+  { id: 'custom', label: 'Custom', hint: 'Any shortcut' },
+] as const;
+
+const MOUSE_BUTTON_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: '', label: 'None' },
+  { value: 'Mouse4', label: 'Mouse 4 (Back)' },
+  { value: 'Mouse5', label: 'Mouse 5 (Forward)' },
+  { value: 'MouseMiddle', label: 'Middle Click' },
+  { value: 'Mouse6', label: 'Mouse 6 (Thumb)' },
+] as const;
+
+const MOUSE_SEND_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: '', label: 'None' },
+  { value: 'Mouse5', label: 'Mouse 5 (Forward)' },
+] as const;
+
+const OVERLAY_POSITION_OPTIONS: readonly {
+  value: OverlayPositionSetting;
+  label: string;
+  hint: string;
+}[] = [
+  { value: 'top', label: 'Top Notch', hint: 'Anchored cleanly at top center' },
+  { value: 'bottom', label: 'Bottom Bar', hint: 'Floating bar above the Dock' },
+  { value: 'cursor', label: 'Follow Cursor', hint: 'Appears near your mouse pointer' },
+] as const;
+
+const NOTCH_STYLE_OPTIONS: readonly {
+  value: NotchStyleSetting;
+  label: string;
+  hint: string;
+}[] = [
+  { value: 'notch', label: 'MacBook Notch', hint: 'Seamless camera-notch island' },
+  { value: 'pill', label: 'Floating Pill', hint: 'Rounded floating capsule' },
 ] as const;
 
 const CANCEL_KEY_PRESETS: readonly { value: string; label: string }[] = [
@@ -428,6 +485,7 @@ function extractSettingsPayload(
 ): Partial<OpenFlowSettings> {
   if (!isRecord(raw)) return {};
 
+  const general = isRecord(raw.general) ? raw.general : undefined;
   const transcription = isRecord(raw.transcription) ? raw.transcription : undefined;
   const formatting = isRecord(raw.formatting) ? raw.formatting : undefined;
   const hotkeys = isRecord(raw.hotkeys) ? raw.hotkeys : undefined;
@@ -596,6 +654,40 @@ function extractSettingsPayload(
   const cancelHotkey =
     rawCancelHotkey !== undefined && rawCancelHotkey.trim() ? rawCancelHotkey.trim() : undefined;
 
+  const mouseButton =
+    typeof raw.mouseButton === 'string'
+      ? raw.mouseButton.trim()
+      : typeof hotkeys?.mouseButton === 'string'
+        ? hotkeys.mouseButton.trim()
+        : undefined;
+
+  const mouseSendButton =
+    typeof raw.mouseSendButton === 'string'
+      ? raw.mouseSendButton.trim()
+      : typeof hotkeys?.mouseSendButton === 'string'
+        ? hotkeys.mouseSendButton.trim()
+        : undefined;
+
+  const rawKeyboardPreset = raw.keyboardPreset ?? hotkeys?.keyboardPreset;
+  const keyboardPreset: KeyboardPresetMode | undefined =
+    rawKeyboardPreset === 'mx-keys' ||
+    rawKeyboardPreset === 'macbook' ||
+    rawKeyboardPreset === 'custom'
+      ? rawKeyboardPreset
+      : undefined;
+
+  const rawOverlayPosition = raw.overlayPosition ?? general?.overlayPosition;
+  const overlayPosition: OverlayPositionSetting | undefined =
+    rawOverlayPosition === 'top' ||
+    rawOverlayPosition === 'bottom' ||
+    rawOverlayPosition === 'cursor'
+      ? rawOverlayPosition
+      : undefined;
+
+  const rawNotchStyle = raw.notchStyle ?? general?.notchStyle;
+  const notchStyle: NotchStyleSetting | undefined =
+    rawNotchStyle === 'notch' || rawNotchStyle === 'pill' ? rawNotchStyle : undefined;
+
   const quickT3NoteHotkey =
     typeof raw.quickT3NoteHotkey === 'string'
       ? raw.quickT3NoteHotkey.trim()
@@ -677,6 +769,11 @@ function extractSettingsPayload(
     ...(hotkey !== undefined ? { hotkey } : {}),
     ...(toggleHotkey !== undefined ? { toggleHotkey } : {}),
     ...(cancelHotkey !== undefined ? { cancelHotkey } : {}),
+    ...(mouseButton !== undefined ? { mouseButton } : {}),
+    ...(mouseSendButton !== undefined ? { mouseSendButton } : {}),
+    ...(keyboardPreset !== undefined ? { keyboardPreset } : {}),
+    ...(overlayPosition !== undefined ? { overlayPosition } : {}),
+    ...(notchStyle !== undefined ? { notchStyle } : {}),
     ...(quickT3NoteHotkey !== undefined ? { quickT3NoteHotkey } : {}),
     ...(callRecordingHotkey !== undefined ? { callRecordingHotkey } : {}),
     ...(transformSelectionHotkey !== undefined ? { transformSelectionHotkey } : {}),
@@ -737,6 +834,28 @@ function mergeSettings(
       typeof incoming.cancelHotkey === 'string' && incoming.cancelHotkey.trim()
         ? incoming.cancelHotkey
         : base.cancelHotkey,
+    mouseButton:
+      typeof incoming.mouseButton === 'string' ? incoming.mouseButton : base.mouseButton,
+    mouseSendButton:
+      typeof incoming.mouseSendButton === 'string'
+        ? incoming.mouseSendButton
+        : base.mouseSendButton,
+    keyboardPreset:
+      incoming.keyboardPreset === 'mx-keys' ||
+      incoming.keyboardPreset === 'macbook' ||
+      incoming.keyboardPreset === 'custom'
+        ? incoming.keyboardPreset
+        : base.keyboardPreset,
+    overlayPosition:
+      incoming.overlayPosition === 'top' ||
+      incoming.overlayPosition === 'bottom' ||
+      incoming.overlayPosition === 'cursor'
+        ? incoming.overlayPosition
+        : base.overlayPosition,
+    notchStyle:
+      incoming.notchStyle === 'notch' || incoming.notchStyle === 'pill'
+        ? incoming.notchStyle
+        : base.notchStyle,
     quickT3NoteHotkey:
       typeof incoming.quickT3NoteHotkey === 'string'
         ? incoming.quickT3NoteHotkey
@@ -784,10 +903,17 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       anthropic: next.anthropicApiKey,
       deepgram: next.deepgramApiKey,
     },
+    general: {
+      overlayPosition: next.overlayPosition,
+      notchStyle: next.notchStyle,
+    },
     hotkeys: {
       ...(pushToTalk !== undefined ? { pushToTalk } : {}),
       toggleDictation,
       cancelKey: next.cancelHotkey,
+      mouseButton: next.mouseButton,
+      mouseSendButton: next.mouseSendButton,
+      keyboardPreset: next.keyboardPreset,
       commandMode: next.commandModeHotkey,
       callRecording: next.callRecordingHotkey,
       transformSelection: next.transformSelectionHotkey,
@@ -851,6 +977,11 @@ function writeLocalSettings(next: OpenFlowSettings): void {
 }
 
 function formatHotkeyDisplay(accelerator: string): string {
+  if (accelerator === 'RightAlt') return 'Right Option (⌥)';
+  if (accelerator === 'Mouse4') return 'Mouse 4 (Back)';
+  if (accelerator === 'Mouse5') return 'Mouse 5 (Forward)';
+  if (accelerator === 'MouseMiddle') return 'Middle Click';
+  if (accelerator === 'Mouse6') return 'Mouse 6 (Thumb)';
   const preset = HOTKEY_PRESETS.find((item) => item.value === accelerator);
   if (preset) return preset.label;
   return accelerator
@@ -925,6 +1056,9 @@ function formatKeyEventToShortcut(event: KeyboardEvent): string | null {
     event.key === 'Shift';
 
   if (isBareModifier) {
+    if (event.ctrlKey && event.altKey) {
+      return 'Control+Alt';
+    }
     return MODIFIER_CODES[event.code] ?? null;
   }
 
@@ -963,6 +1097,11 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
     a.hotkey === b.hotkey &&
     a.toggleHotkey === b.toggleHotkey &&
     a.cancelHotkey === b.cancelHotkey &&
+    a.mouseButton === b.mouseButton &&
+    a.mouseSendButton === b.mouseSendButton &&
+    a.keyboardPreset === b.keyboardPreset &&
+    a.overlayPosition === b.overlayPosition &&
+    a.notchStyle === b.notchStyle &&
     a.quickT3NoteHotkey === b.quickT3NoteHotkey &&
     a.callRecordingHotkey === b.callRecordingHotkey &&
     a.transformSelectionHotkey === b.transformSelectionHotkey &&
@@ -1007,6 +1146,20 @@ const IconKeyboard = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="2" y="4" width="20" height="16" rx="2" />
     <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
+  </svg>
+);
+
+const IconMouse = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="6" y="3" width="12" height="18" rx="6" />
+    <line x1="12" y1="7" x2="12" y2="11" />
+  </svg>
+);
+
+const IconNotch = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2" y="4" width="20" height="15" rx="3" />
+    <path d="M8.5 4v2.5a1.5 1.5 0 0 0 1.5 1.5h4a1.5 1.5 0 0 0 1.5-1.5V4" />
   </svg>
 );
 
@@ -1261,6 +1414,8 @@ export function SettingsView({
       { label: 'Primary dictation', value: form.hotkey.trim() },
       { label: 'Hands-free toggle', value: form.toggleHotkey.trim() },
       { label: 'Cancel dictation', value: form.cancelHotkey.trim() },
+      { label: 'MX Mouse dictation', value: form.mouseButton.trim() },
+      { label: 'MX Mouse send', value: form.mouseSendButton.trim() },
       { label: 'Quick T3 Note', value: form.quickT3NoteHotkey.trim() },
       { label: 'Call recording', value: form.callRecordingHotkey.trim() },
       { label: 'Transform selection', value: form.transformSelectionHotkey.trim() },
@@ -1286,6 +1441,8 @@ export function SettingsView({
     form.cancelHotkey,
     form.commandModeHotkey,
     form.hotkey,
+    form.mouseButton,
+    form.mouseSendButton,
     form.quickT3NoteHotkey,
     form.toggleHotkey,
     form.transformSelectionHotkey,
@@ -1308,6 +1465,8 @@ export function SettingsView({
       hotkey: current.hotkey.trim() || DEFAULT_SETTINGS.hotkey,
       toggleHotkey: current.toggleHotkey.trim(),
       cancelHotkey: current.cancelHotkey.trim() || DEFAULT_SETTINGS.cancelHotkey,
+      mouseButton: current.mouseButton.trim(),
+      mouseSendButton: current.mouseSendButton.trim(),
       quickT3NoteHotkey: current.quickT3NoteHotkey.trim(),
       callRecordingHotkey: current.callRecordingHotkey.trim(),
       transformSelectionHotkey: current.transformSelectionHotkey.trim(),
@@ -2376,6 +2535,165 @@ export function SettingsView({
                 ))}
               </div>
             )}
+          </div>
+        </section>
+
+        {/* Section 3b: MX Keys & MX Mouse Shortcuts */}
+        <section className="of-card" aria-labelledby={`${baseId}-mx-heading`}>
+          <div className="of-card-header">
+            <div className="of-card-icon">
+              <IconMouse />
+            </div>
+            <div>
+              <h3 id={`${baseId}-mx-heading`} className="of-card-title">
+                MX Keys &amp; MX Mouse Shortcuts
+              </h3>
+              <p className="of-card-subtitle">
+                Tailor keyboard presets and Logitech MX Master thumb buttons for effortless hands-on dictation.
+              </p>
+            </div>
+          </div>
+
+          <div className="of-segmented-row" style={{ borderTop: 'none', paddingTop: 0 }}>
+            <div>
+              <span className="of-toggle-label">Keyboard Preset</span>
+              <p className="of-toggle-desc">
+                Choose your hardware layout to apply the most ergonomic hold-to-talk trigger.
+              </p>
+            </div>
+            <div className="of-segmented" role="radiogroup" aria-label="Keyboard hardware preset">
+              {KEYBOARD_PRESET_OPTIONS.map((preset) => {
+                const selected = form.keyboardPreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-seg-btn ${selected ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      setRecordingTarget(null);
+                      updateForm({
+                        keyboardPreset: preset.id,
+                        ...(preset.recommendedHotkey ? { hotkey: preset.recommendedHotkey } : {}),
+                      });
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="of-subsection">
+            <span className="of-field-label">MX Mouse Dictation Button</span>
+            <p className="of-toggle-desc" style={{ marginBottom: 10 }}>
+              Hold a side or middle mouse button to dictate alongside your keyboard shortcut.
+            </p>
+            <div className="of-chip-row" role="radiogroup" aria-label="MX Mouse dictation button">
+              {MOUSE_BUTTON_OPTIONS.map((option) => {
+                const selected = form.mouseButton === option.value;
+                return (
+                  <button
+                    key={option.value || 'none'}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
+                    onClick={() => updateForm({ mouseButton: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="of-subsection">
+            <span className="of-field-label">MX Mouse Send / Enter Button</span>
+            <p className="of-toggle-desc" style={{ marginBottom: 10 }}>
+              Optionally tap your forward thumb button to press Enter and send right after speaking.
+            </p>
+            <div className="of-chip-row" role="radiogroup" aria-label="MX Mouse send button">
+              {MOUSE_SEND_OPTIONS.map((option) => {
+                const selected = form.mouseSendButton === option.value;
+                return (
+                  <button
+                    key={option.value || 'none'}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
+                    onClick={() => updateForm({ mouseSendButton: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Section 3c: Transcription Notch */}
+        <section className="of-card" aria-labelledby={`${baseId}-notch-heading`}>
+          <div className="of-card-header">
+            <div className="of-card-icon">
+              <IconNotch />
+            </div>
+            <div>
+              <h3 id={`${baseId}-notch-heading`} className="of-card-title">
+                Transcription Notch
+              </h3>
+              <p className="of-card-subtitle">
+                Choose where the live listening waveform and text checker appear while you dictate.
+              </p>
+            </div>
+          </div>
+
+          <div className="of-preset-grid" role="radiogroup" aria-label="Transcription notch position">
+            {OVERLAY_POSITION_OPTIONS.map((option) => {
+              const selected = form.overlayPosition === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`of-preset-chip ${selected ? 'is-selected' : ''}`}
+                  onClick={() => updateForm({ overlayPosition: option.value })}
+                >
+                  <span className="of-preset-label">{option.label}</span>
+                  <span className="of-preset-hint">{option.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="of-segmented-row">
+            <div>
+              <span className="of-toggle-label">Notch Style</span>
+              <p className="of-toggle-desc">
+                Extend seamlessly from the MacBook camera notch or float as a rounded pill.
+              </p>
+            </div>
+            <div className="of-segmented" role="radiogroup" aria-label="Transcription notch style">
+              {NOTCH_STYLE_OPTIONS.map((option) => {
+                const selected = form.notchStyle === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-seg-btn ${selected ? 'is-selected' : ''}`}
+                    onClick={() => updateForm({ notchStyle: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
 

@@ -12,7 +12,7 @@ const path = require('path');
 const express = require('express');
 
 const SERVICE_NAME = 'open-flow-server';
-const SERVICE_VERSION = '1.0.0';
+const SERVICE_VERSION = '0.2.0';
 
 const DEFAULT_PORT = 3001;
 const DEFAULT_HOST = '0.0.0.0';
@@ -1817,6 +1817,39 @@ function resolveDistWebIndex(distWebDir) {
 }
 
 const installerHashCache = new Map();
+const MAX_INSTALLER_HASH_CACHE_ENTRIES = 32;
+
+function computeFileSha256Async(filePath, cacheKey) {
+  const cached = installerHashCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  if (installerHashCache.size >= MAX_INSTALLER_HASH_CACHE_ENTRIES) {
+    const oldestKey = installerHashCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      installerHashCache.delete(oldestKey);
+    }
+  }
+
+  const hashPromise = new Promise((resolve) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+    });
+    stream.on('end', () => {
+      resolve(hash.digest('hex'));
+    });
+    stream.on('error', () => {
+      installerHashCache.delete(cacheKey);
+      resolve(null);
+    });
+  });
+
+  installerHashCache.set(cacheKey, hashPromise);
+  return hashPromise;
+}
 
 function formatBytesHuman(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -1872,23 +1905,23 @@ function findLatestMacDmg(releaseDir, explicitDmgPath) {
 function resolveMacInstallerInfo(
   releaseDir,
   explicitDmgPath,
-  { computeSha256 = false, fallbackUrl = '', fallbackSizeBytes = 0, fallbackSha256 = null } = {}
+  { fallbackUrl = '', fallbackSizeBytes = 0, fallbackSha256 = null } = {}
 ) {
   const filePath = findLatestMacDmg(releaseDir, explicitDmgPath);
   if (!filePath) {
     if (fallbackUrl) {
-      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.1.0-arm64.dmg');
+      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.2.0-arm64.dmg');
       const versionMatch = urlFilename.match(/(\d+\.\d+\.\d+)/);
       const archMatch = urlFilename.match(/(arm64|x64|universal)/i);
       return {
         available: true,
         filename: urlFilename,
         downloadFilename: urlFilename.replace(/[^A-Za-z0-9._-]+/g, '-'),
-        version: versionMatch ? versionMatch[1] : '0.1.0',
+        version: versionMatch ? versionMatch[1] : '0.2.0',
         arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
         platform: 'darwin',
         sizeBytes: fallbackSizeBytes,
-        sizeFormatted: fallbackSizeBytes > 0 ? formatBytesHuman(fallbackSizeBytes) : '116.5 MB',
+        sizeFormatted: fallbackSizeBytes > 0 ? formatBytesHuman(fallbackSizeBytes) : '116.6 MB',
         signed: 'ad-hoc',
         sha256: fallbackSha256,
         downloadUrl: '/download/mac',
@@ -1898,8 +1931,8 @@ function resolveMacInstallerInfo(
     }
     return {
       available: false,
-      filename: 'Open-Flow-0.1.0-arm64.dmg',
-      version: '0.1.0',
+      filename: 'Open-Flow-0.2.0-arm64.dmg',
+      version: '0.2.0',
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
@@ -1916,8 +1949,8 @@ function resolveMacInstallerInfo(
   } catch {
     return {
       available: false,
-      filename: 'Open-Flow-0.1.0-arm64.dmg',
-      version: '0.1.0',
+      filename: 'Open-Flow-0.2.0-arm64.dmg',
+      version: '0.2.0',
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
@@ -1932,44 +1965,40 @@ function resolveMacInstallerInfo(
   const rawName = path.basename(filePath);
   const versionMatch = rawName.match(/(\d+\.\d+\.\d+)/);
   const archMatch = rawName.match(/(arm64|x64|universal)/i);
-  const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}`;
-  let sha256 = installerHashCache.get(cacheKey) ?? null;
-
-  if (computeSha256 && !sha256) {
-    try {
-      const hash = crypto.createHash('sha256');
-      const fd = fs.openSync(filePath, 'r');
-      const chunk = Buffer.allocUnsafe(1024 * 1024);
-      try {
-        let bytesRead = 0;
-        while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
-          hash.update(chunk.subarray(0, bytesRead));
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      sha256 = hash.digest('hex');
-      installerHashCache.set(cacheKey, sha256);
-    } catch {
-      sha256 = null;
-    }
-  }
 
   return {
     available: true,
     filename: rawName,
     downloadFilename: rawName.replace(/[^A-Za-z0-9._-]+/g, '-'),
-    version: versionMatch ? versionMatch[1] : '0.1.0',
+    version: versionMatch ? versionMatch[1] : '0.2.0',
     arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
     platform: 'darwin',
     sizeBytes: stat.size,
     sizeFormatted: formatBytesHuman(stat.size),
     signed: 'ad-hoc',
-    sha256,
+    sha256: null,
     updatedAt: new Date(stat.mtimeMs).toISOString(),
     downloadUrl: '/download/mac',
     filePath,
+    _cacheKey: `${filePath}:${stat.size}:${stat.mtimeMs}`,
   };
+}
+
+async function resolveMacInstallerInfoAsync(
+  releaseDir,
+  explicitDmgPath,
+  { computeSha256 = false, fallbackUrl = '', fallbackSizeBytes = 0, fallbackSha256 = null } = {}
+) {
+  const info = resolveMacInstallerInfo(releaseDir, explicitDmgPath, {
+    fallbackUrl,
+    fallbackSizeBytes,
+    fallbackSha256,
+  });
+  const { _cacheKey, ...cleanInfo } = info;
+  if (computeSha256 && cleanInfo.available && cleanInfo.filePath && !cleanInfo.sha256 && _cacheKey) {
+    cleanInfo.sha256 = await computeFileSha256Async(cleanInfo.filePath, _cacheKey);
+  }
+  return cleanInfo;
 }
 
 function createOnboardingStore(dataFile) {
@@ -1999,9 +2028,20 @@ function createOnboardingStore(dataFile) {
     const dir = path.dirname(dataFile);
     fs.mkdirSync(dir, { recursive: true });
     const serialized = JSON.stringify(Object.fromEntries(namespaces.entries()), null, 2);
-    const tmpFile = `${dataFile}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, serialized, 'utf8');
-    fs.renameSync(tmpFile, dataFile);
+    const tmpFile = `${dataFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpFile, serialized, 'utf8');
+      fs.renameSync(tmpFile, dataFile);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) {
+          fs.unlinkSync(tmpFile);
+        }
+      } catch {
+        // Ignore cleanup errors.
+      }
+      throw err;
+    }
   }
 
   loadFromDisk();
@@ -2015,7 +2055,7 @@ function createOnboardingStore(dataFile) {
     get(namespaceId) {
       return namespaces.get(namespaceId) ?? {
         completed: false,
-        lastStep: 'account',
+        lastStep: 'permissions',
         account: null,
         setupId: null,
         updatedAt: null,
@@ -2034,8 +2074,17 @@ function createOnboardingStore(dataFile) {
         throw new HttpError(400, 'INVALID_EMAIL', 'Please provide a valid email address.');
       }
 
-      const validSteps = new Set(['account', 'profile', 'engine', 'permissions', 'install']);
-      const lastStep = validSteps.has(body.lastStep) ? body.lastStep : (prev.lastStep || 'account');
+      const validSteps = new Set([
+        'permissions',
+        'shortcut',
+        'test',
+        'ready',
+        'account',
+        'profile',
+        'engine',
+        'install',
+      ]);
+      const lastStep = validSteps.has(body.lastStep) ? body.lastStep : (prev.lastStep || 'permissions');
 
       const account = rawAccount
         ? {
@@ -2057,6 +2106,20 @@ function createOnboardingStore(dataFile) {
           }
         : (prev.account ?? null);
 
+      const hasValidTestWpm =
+        typeof body.testWpm === 'number' &&
+        Number.isFinite(body.testWpm) &&
+        body.testWpm >= 0 &&
+        body.testWpm <= 1000;
+      const testWpm = hasValidTestWpm
+        ? Math.round(body.testWpm)
+        : (typeof prev.testWpm === 'number' && Number.isFinite(prev.testWpm) ? prev.testWpm : undefined);
+
+      const testedTranscript =
+        typeof body.testedTranscript === 'string'
+          ? sanitizeText(body.testedTranscript, 2000)
+          : (typeof prev.testedTranscript === 'string' ? prev.testedTranscript : undefined);
+
       const nowIso = new Date().toISOString();
       const record = {
         setupId: prev.setupId || `of_${crypto.randomBytes(6).toString('hex')}`,
@@ -2068,7 +2131,10 @@ function createOnboardingStore(dataFile) {
         macAppInstalled: typeof body.macAppInstalled === 'boolean' ? body.macAppInstalled : Boolean(prev.macAppInstalled),
         micVerified: typeof body.micVerified === 'boolean' ? body.micVerified : Boolean(prev.micVerified),
         hotkeyVerified: typeof body.hotkeyVerified === 'boolean' ? body.hotkeyVerified : Boolean(prev.hotkeyVerified),
+        mouseVerified: typeof body.mouseVerified === 'boolean' ? body.mouseVerified : Boolean(prev.mouseVerified),
         installerDownloaded: typeof body.installerDownloaded === 'boolean' ? body.installerDownloaded : Boolean(prev.installerDownloaded),
+        ...(testWpm !== undefined ? { testWpm } : {}),
+        ...(testedTranscript !== undefined ? { testedTranscript } : {}),
         updatedAt: nowIso,
       };
 
@@ -2236,7 +2302,7 @@ function createApp(overrides = {}) {
       // refresh timer is unloaded instead of re-triggering downloads in a loop.
       if (!wantsRaw && acceptHeader.includes('text/html')) {
         const safeUrl = info.remoteUrl.replace(/["'<>]/g, '');
-        const safeName = String(info.downloadFilename || 'Open-Flow-0.1.0-arm64.dmg').replace(/["'<>]/g, '');
+        const safeName = String(info.downloadFilename || 'Open-Flow-0.2.0-arm64.dmg').replace(/["'<>]/g, '');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.status(200).send(`<!doctype html>
 <html lang="en">
@@ -2288,15 +2354,19 @@ function createApp(overrides = {}) {
     });
   });
 
-  app.get('/api/installer/info', (_req, res) => {
-    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
-      computeSha256: true,
-      fallbackUrl: config.macDmgFallbackUrl,
-      fallbackSizeBytes: config.macDmgFallbackSizeBytes,
-      fallbackSha256: config.macDmgFallbackSha256,
-    });
-    const { filePath: _omitFilePath, ...publicInfo } = info;
-    return res.status(200).json(publicInfo);
+  app.get('/api/installer/info', async (_req, res, next) => {
+    try {
+      const info = await resolveMacInstallerInfoAsync(config.releaseDir, config.macDmgPath, {
+        computeSha256: true,
+        fallbackUrl: config.macDmgFallbackUrl,
+        fallbackSizeBytes: config.macDmgFallbackSizeBytes,
+        fallbackSha256: config.macDmgFallbackSha256,
+      });
+      const { filePath: _omitFilePath, ...publicInfo } = info;
+      return res.status(200).json(publicInfo);
+    } catch (err) {
+      return next(err);
+    }
   });
 
   // Serve built web frontend assets from dist-web/ when present.

@@ -81,7 +81,7 @@ export function HubRoot({
   const effectiveSetupDone = setupCompleted ?? localSetupDone;
 
   const handleOpenSetup = useCallback(
-    (step: OnboardingStepId = 'account') => {
+    (step: OnboardingStepId = 'permissions') => {
       if (onOpenSetup) {
         onOpenSetup(step);
       } else {
@@ -129,14 +129,14 @@ export function HubRoot({
     <button
       type="button"
       className="hub-setup-trigger-btn"
-      onClick={() => handleOpenSetup(effectiveSetupDone ? 'install' : 'account')}
-      title={effectiveSetupDone ? 'Open Setup & Mac Installer' : 'Complete Signup, Onboarding & Install'}
+      onClick={() => handleOpenSetup('permissions')}
+      title="Open Setup"
     >
       <span
         className={`hub-setup-trigger-dot${effectiveSetupDone ? '' : ' is-pending'}`}
         aria-hidden="true"
       />
-      <span>{effectiveSetupDone ? 'Setup & Mac Install' : 'Complete Setup'}</span>
+      <span>Setup</span>
     </button>
   );
 
@@ -176,7 +176,7 @@ export function AppRoot({ webMode }: AppRootProps = {}): React.ReactElement {
     return !Boolean(initialStored?.completed);
   });
   const [onboardingStep, setOnboardingStep] = useState<OnboardingStepId | undefined>(
-    routeIntent.step ?? initialStored?.lastStep ?? 'account',
+    routeIntent.step ?? initialStored?.lastStep ?? 'permissions',
   );
   const [userName, setUserName] = useState<string | undefined>(
     initialStored?.account?.fullName || undefined,
@@ -242,7 +242,7 @@ export function AppRoot({ webMode }: AppRootProps = {}): React.ReactElement {
     cleanBrowserRoute();
   }, [cleanBrowserRoute]);
 
-  const handleReopenSetup = useCallback((step: OnboardingStepId = 'account') => {
+  const handleReopenSetup = useCallback((step: OnboardingStepId = 'permissions') => {
     setOnboardingStep(step);
     setShowOnboarding(true);
   }, []);

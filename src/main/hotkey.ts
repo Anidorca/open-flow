@@ -82,16 +82,23 @@ export interface HotkeyStatus {
   state: HotkeyState;
   mode: HotkeyMode;
   accelerator: string;
+  secondaryAccelerators?: string[];
   cancelAccelerator: string | null;
   isRegistered: boolean;
+  isNativeOnly?: boolean;
   isDisposed: boolean;
   activeSince: number | null;
   durationMs: number;
 }
 
 export interface HotkeyManagerOptions {
-  /** Initial Electron accelerator (e.g. 'Alt+Space' or 'CommandOrControl+Shift+Space'). */
+  /** Initial Electron accelerator or native trigger (e.g. 'Alt+Space', 'Ctrl+Alt', 'RightAlt', 'Fn', 'Mouse4'). */
   accelerator?: string;
+  /**
+   * Optional additional triggers (e.g. MX Mouse side button 'Mouse4' alongside a keyboard shortcut)
+   * that share the exact same debounce, push-to-talk, toggle, and timeout state machine.
+   */
+  secondaryAccelerators?: string[];
   /** Interaction mode: 'push-to-talk' or 'toggle'. Defaults to 'push-to-talk'. */
   mode?: HotkeyMode;
   /**
@@ -128,6 +135,12 @@ export interface HotkeyManagerOptions {
   shortcutAdapter?: GlobalShortcutAdapter;
   /** Optional native key-release monitor for push-to-talk key-up detection. */
   keyReleaseMonitor?: KeyReleaseMonitor | null;
+  /**
+   * When true, skip registering accelerators with Electron's `globalShortcut` because
+   * the native input helper (`NativeInputHelper`) owns press/release detection.
+   * Defaults to false (only native-only triggers skip `globalShortcut`).
+   */
+  useNativeInput?: boolean;
   /** Optional clock override for deterministic timing in tests. */
   now?: () => number;
   onStart?: (event: HotkeyStartEvent) => void;
@@ -172,9 +185,67 @@ const MODIFIER_ALIASES: Record<string, string> = {
   meta: 'Super',
   win: 'Super',
   windows: 'Super',
+  fn: 'Fn',
+  globe: 'Fn',
+  function: 'Fn',
 };
 
-const MODIFIER_ORDER = ['CommandOrControl', 'Control', 'Alt', 'AltGr', 'Shift', 'Super'];
+const MODIFIER_ORDER = ['CommandOrControl', 'Control', 'Alt', 'AltGr', 'Shift', 'Super', 'Fn'];
+
+const CANONICAL_MODIFIER_SET = new Set<string>(MODIFIER_ORDER);
+
+/**
+ * Triggers that require the native macOS input helper (`openflow-input-helper`) because
+ * Electron's `globalShortcut` rejects mouse buttons, side-specific modifiers, `Fn`, and `CapsLock`.
+ */
+const NATIVE_TRIGGER_KEY_ALIASES: Record<string, string> = {
+  rightalt: 'RightAlt',
+  rightopt: 'RightAlt',
+  rightoption: 'RightAlt',
+  ralt: 'RightAlt',
+  ropt: 'RightAlt',
+  leftalt: 'LeftAlt',
+  leftopt: 'LeftAlt',
+  leftoption: 'LeftAlt',
+  lalt: 'LeftAlt',
+  lopt: 'LeftAlt',
+  rightctrl: 'RightCtrl',
+  rightcontrol: 'RightCtrl',
+  rctrl: 'RightCtrl',
+  leftctrl: 'LeftCtrl',
+  leftcontrol: 'LeftCtrl',
+  lctrl: 'LeftCtrl',
+  rightcmd: 'RightCmd',
+  rightcommand: 'RightCmd',
+  rcmd: 'RightCmd',
+  leftcmd: 'LeftCmd',
+  leftcommand: 'LeftCmd',
+  lcmd: 'LeftCmd',
+  rightshift: 'RightShift',
+  rshift: 'RightShift',
+  leftshift: 'LeftShift',
+  lshift: 'LeftShift',
+  capslock: 'CapsLock',
+  mousemiddle: 'MouseMiddle',
+  mouse3: 'MouseMiddle',
+  middlemouse: 'MouseMiddle',
+  middleclick: 'MouseMiddle',
+  mouse4: 'Mouse4',
+  mouseback: 'Mouse4',
+  sideback: 'Mouse4',
+  mouse5: 'Mouse5',
+  mouseforward: 'Mouse5',
+  sideforward: 'Mouse5',
+  mouse6: 'Mouse6',
+  mousethumb: 'Mouse6',
+  thumbbutton: 'Mouse6',
+  mouse7: 'Mouse7',
+};
+
+const NATIVE_ONLY_CANONICAL_TOKENS = new Set<string>([
+  'Fn',
+  ...Object.values(NATIVE_TRIGGER_KEY_ALIASES),
+]);
 
 const KEY_ALIASES: Record<string, string> = {
   ' ': 'Space',
@@ -208,7 +279,7 @@ const KEY_ALIASES: Record<string, string> = {
   '+': 'Plus',
   minus: 'Minus',
   '-': 'Minus',
-  capslock: 'Capslock',
+  capslock: 'CapsLock',
   numlock: 'Numlock',
   scrolllock: 'Scrolllock',
   printscreen: 'PrintScreen',
@@ -231,7 +302,9 @@ export function getDefaultAccelerator(platform: NodeJS.Platform = process.platfo
 
 /**
  * Normalizes human-friendly accelerator aliases (e.g. "Option+Space", "Cmd+Shift+Space")
- * into a canonical Electron accelerator string and validates structure.
+ * as well as native MX Keys & MX Mouse triggers ("Fn", "RightOption", "Ctrl+Alt",
+ * "CapsLock", "Mouse4", "Mouse5", "MouseMiddle", "Mouse6", "Mouse7") into a canonical
+ * trigger string and validates structure.
  */
 export function normalizeAccelerator(rawAccelerator: string): string {
   const trimmed = rawAccelerator.trim();
@@ -268,6 +341,10 @@ export function normalizeAccelerator(rawAccelerator: string): string {
   }
 
   if (keys.length === 0) {
+    // Allow standalone 'Fn' and multi-modifier chords (e.g. 'Ctrl+Alt' / 'Control+Alt') as native triggers.
+    if (modifiers.size >= 2 || (modifiers.size === 1 && modifiers.has('Fn'))) {
+      return MODIFIER_ORDER.filter((mod) => modifiers.has(mod)).join('+');
+    }
     throw new Error(`Invalid accelerator "${rawAccelerator}": must include a non-modifier key.`);
   }
 
@@ -280,9 +357,19 @@ export function normalizeAccelerator(rawAccelerator: string): string {
 }
 
 function normalizeKeyToken(token: string, lower: string): string {
+  const nativeAliased = NATIVE_TRIGGER_KEY_ALIASES[lower];
+  if (nativeAliased) {
+    return nativeAliased;
+  }
+
   const aliased = KEY_ALIASES[lower];
   if (aliased) {
     return aliased;
+  }
+
+  const mouseMatch = /^mouse([4-9]|[1-9]\d+)$/i.exec(token);
+  if (mouseMatch) {
+    return `Mouse${mouseMatch[1]}`;
   }
 
   if (/^[a-z]$/i.test(token)) {
@@ -298,6 +385,47 @@ function normalizeKeyToken(token: string, lower: string): string {
   }
 
   return token;
+}
+
+/**
+ * Returns `true` when the trigger cannot be registered via Electron's `globalShortcut`
+ * (e.g. `Fn`, `RightAlt`, `RightOption`, `Ctrl+Alt`, `Control+Alt`, `CapsLock`,
+ * `Mouse4`, `Mouse5`, `MouseMiddle`, `Mouse6`, `Mouse7`) and must be handled by
+ * the native macOS input helper instead.
+ */
+export function isNativeOnlyTrigger(accelerator: string): boolean {
+  if (typeof accelerator !== 'string' || !accelerator.trim()) {
+    return false;
+  }
+
+  let normalized: string;
+  try {
+    normalized = normalizeAccelerator(accelerator);
+  } catch {
+    return false;
+  }
+
+  const tokens = normalized.endsWith('++')
+    ? [...normalized.slice(0, -2).split('+'), '+']
+    : normalized.split('+');
+
+  if (tokens.length === 0) {
+    return false;
+  }
+
+  if (
+    tokens.some(
+      (token) => NATIVE_ONLY_CANONICAL_TOKENS.has(token) || /^Mouse([4-9]|[1-9]\d+)$/.test(token),
+    )
+  ) {
+    return true;
+  }
+
+  if (tokens.every((token) => CANONICAL_MODIFIER_SET.has(token))) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -369,15 +497,21 @@ export class HotkeyManager extends EventEmitter {
   };
 
   private accelerator: string;
+  private secondaryAccelerators: string[];
   private cancelAccelerator: string | null;
   private mode: HotkeyMode;
   private state: HotkeyState = 'idle';
   private registeredAccelerator: string | null = null;
+  private registeredSecondaryAccelerators: string[] = [];
+  private useNativeInput: boolean;
+  private nativeRegistered = false;
   private registeredCancelAccelerator: string | null = null;
   private keyReleaseMonitor: KeyReleaseMonitor | null;
   private releaseWatchCleanup: (() => void) | null = null;
 
   private activeSince: number | null = null;
+  private activeTriggerAccelerator: string | null = null;
+  private activeNativeTrigger: string | null = null;
   private lastTriggerAt = -Infinity;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private pttRepeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -409,6 +543,7 @@ export class HotkeyManager extends EventEmitter {
         : null;
     this.pttSecondPressStops = options.pttSecondPressStops ?? false;
     this.keyReleaseMonitor = options.keyReleaseMonitor ?? null;
+    this.useNativeInput = Boolean(options.useNativeInput);
 
     this.callbacks = {
       onStart: options.onStart,
@@ -417,10 +552,14 @@ export class HotkeyManager extends EventEmitter {
       onStateChange: options.onStateChange,
       onError: options.onError,
     };
+
+    this.secondaryAccelerators = this.normalizeSecondaryList(options.secondaryAccelerators);
   }
 
   /**
    * Registers the configured (or provided) global shortcut with Electron.
+   * Native-only triggers (e.g. `Fn`, `RightAlt`, `Ctrl+Alt`, `CapsLock`, `Mouse4`)
+   * are marked registered without calling Electron's `globalShortcut`.
    */
   public register(accelerator?: string): HotkeyRegistrationResult {
     if (this.disposed) {
@@ -435,33 +574,44 @@ export class HotkeyManager extends EventEmitter {
       return this.failRegistration(accelerator ?? this.accelerator, message);
     }
 
+    const skipAdapter = this.shouldSkipAdapterFor(normalized);
+
     if (
       this.registeredAccelerator === normalized &&
-      this.safeIsRegistered(normalized)
+      ((skipAdapter && this.nativeRegistered) ||
+        (!skipAdapter && !this.nativeRegistered && this.safeIsRegistered(normalized)))
     ) {
       this.accelerator = normalized;
+      this.syncSecondaryAdapterRegistrations();
       return { ok: true, accelerator: normalized };
     }
 
-    if (this.registeredAccelerator && this.registeredAccelerator !== normalized) {
+    if (
+      this.registeredAccelerator &&
+      (this.registeredAccelerator !== normalized || this.nativeRegistered !== skipAdapter)
+    ) {
       this.unregisterInternal('shortcut-changed');
     }
 
-    try {
-      const registered = this.adapter.register(normalized, this.handleShortcutTriggered);
-      if (!registered) {
-        return this.failRegistration(
-          normalized,
-          `Failed to register global shortcut "${normalized}". It may be in use by another application.`,
-        );
+    if (!skipAdapter) {
+      try {
+        const registered = this.adapter.register(normalized, this.handleShortcutTriggered);
+        if (!registered) {
+          return this.failRegistration(
+            normalized,
+            `Failed to register global shortcut "${normalized}". It may be in use by another application.`,
+          );
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return this.failRegistration(normalized, message);
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return this.failRegistration(normalized, message);
     }
 
     this.accelerator = normalized;
     this.registeredAccelerator = normalized;
+    this.nativeRegistered = skipAdapter;
+    this.syncSecondaryAdapterRegistrations();
     this.emit('registered', { accelerator: normalized });
     return { ok: true, accelerator: normalized };
   }
@@ -470,7 +620,12 @@ export class HotkeyManager extends EventEmitter {
    * Unregisters any global shortcuts managed by this instance and cancels any active session.
    */
   public unregister(): void {
-    if (this.disposed && !this.registeredAccelerator && !this.registeredCancelAccelerator) {
+    if (
+      this.disposed &&
+      !this.registeredAccelerator &&
+      !this.registeredCancelAccelerator &&
+      this.registeredSecondaryAccelerators.length === 0
+    ) {
       return;
     }
     this.unregisterInternal('shortcut-changed');
@@ -493,7 +648,7 @@ export class HotkeyManager extends EventEmitter {
       return this.failRegistration(accelerator, message);
     }
 
-    if (normalized === this.accelerator && (!this.registeredAccelerator || this.safeIsRegistered(normalized))) {
+    if (normalized === this.accelerator && (!this.registeredAccelerator || this.isRegistered())) {
       return { ok: true, accelerator: normalized };
     }
 
@@ -505,6 +660,7 @@ export class HotkeyManager extends EventEmitter {
         this.cancel('shortcut-changed');
       }
       this.accelerator = normalized;
+      this.secondaryAccelerators = this.secondaryAccelerators.filter((item) => item !== normalized);
       return { ok: true, accelerator: normalized };
     }
 
@@ -514,8 +670,32 @@ export class HotkeyManager extends EventEmitter {
       // Roll back to previous shortcut so the user is not left without a hotkey.
       this.accelerator = previousAccelerator;
       this.register(previousAccelerator);
+    } else {
+      this.secondaryAccelerators = this.secondaryAccelerators.filter((item) => item !== normalized);
     }
     return result;
+  }
+
+  /**
+   * Updates optional secondary triggers (e.g. MX Mouse side button `Mouse4` alongside a keyboard hotkey).
+   */
+  public setSecondaryAccelerators(accelerators: readonly string[]): string[] {
+    if (this.disposed) {
+      return [];
+    }
+    this.secondaryAccelerators = this.normalizeSecondaryList(accelerators);
+    if (this.registeredAccelerator !== null) {
+      this.syncSecondaryAdapterRegistrations();
+    }
+    return [...this.secondaryAccelerators];
+  }
+
+  public getSecondaryAccelerators(): string[] {
+    return [...this.secondaryAccelerators];
+  }
+
+  public getAllAccelerators(): string[] {
+    return [this.accelerator, ...this.secondaryAccelerators];
   }
 
   /**
@@ -548,6 +728,109 @@ export class HotkeyManager extends EventEmitter {
     if (this.state === 'active' && this.mode === 'push-to-talk' && monitor) {
       this.attachReleaseWatch();
     }
+  }
+
+  /**
+   * Handles a native trigger press (`down`) from `NativeInputHelper` (MX Keys modifiers,
+   * MX Mouse side buttons, or standard keyboard shortcuts).
+   * Returns `true` if the trigger matched this manager and drove a state transition or upgrade.
+   */
+  public handleNativeTriggerDown(trigger: string): boolean {
+    if (this.disposed || typeof trigger !== 'string' || !trigger.trim()) {
+      return false;
+    }
+
+    let normalized: string;
+    try {
+      normalized = normalizeAccelerator(trigger);
+    } catch {
+      return false;
+    }
+
+    if (
+      this.state === 'active' &&
+      this.cancelAccelerator !== null &&
+      normalized === this.cancelAccelerator
+    ) {
+      return this.transitionToIdle('cancel', 'escape', this.now());
+    }
+
+    if (!this.matchesManagedTrigger(normalized)) {
+      return false;
+    }
+
+    const timestamp = this.now();
+
+    if (this.mode === 'toggle') {
+      if (this.isDebounced(timestamp)) {
+        return false;
+      }
+
+      if (this.state === 'idle') {
+        this.transitionToActive(timestamp, normalized, true);
+        return true;
+      }
+
+      this.lastTriggerAt = timestamp;
+      return this.transitionToIdle('stop', 'toggle', timestamp);
+    }
+
+    // Push-to-talk mode
+    if (this.state === 'idle') {
+      if (this.isDebounced(timestamp)) {
+        return false;
+      }
+      this.transitionToActive(timestamp, normalized, true);
+      return true;
+    }
+
+    // Already active in push-to-talk mode: if started by Electron's globalShortcut just moments ago,
+    // upgrade this session to native key-up tracking and cancel any repeat-watchdog timer.
+    if (this.activeNativeTrigger === null) {
+      this.activeNativeTrigger = normalized;
+      if (this.pttRepeatTimer !== null) {
+        clearTimeout(this.pttRepeatTimer);
+        this.pttRepeatTimer = null;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Handles a native trigger release (`up`) from `NativeInputHelper`.
+   * Stops (or cancels if shorter than `minHoldDurationMs`) an active push-to-talk session.
+   * No-op in toggle mode or when idle.
+   */
+  public handleNativeTriggerUp(trigger: string): boolean {
+    if (
+      this.disposed ||
+      this.state !== 'active' ||
+      this.mode !== 'push-to-talk' ||
+      typeof trigger !== 'string' ||
+      !trigger.trim()
+    ) {
+      return false;
+    }
+
+    let normalized: string;
+    try {
+      normalized = normalizeAccelerator(trigger);
+    } catch {
+      return false;
+    }
+
+    if (!this.matchesManagedTrigger(normalized)) {
+      return false;
+    }
+
+    // If a specific native trigger owns the active session, ignore unrelated trigger releases.
+    if (this.activeNativeTrigger !== null && this.activeNativeTrigger !== normalized) {
+      return false;
+    }
+
+    return this.release();
   }
 
   /**
@@ -595,14 +878,102 @@ export class HotkeyManager extends EventEmitter {
   }
 
   /**
+   * Toggles whether this manager delegates standard accelerators to `NativeInputHelper`
+   * instead of Electron's `globalShortcut`, updating adapter registrations cleanly
+   * without cancelling an active dictation session.
+   */
+  public setUseNativeInput(enabled: boolean): HotkeyRegistrationResult {
+    if (this.disposed) {
+      return this.failRegistration(this.accelerator, 'HotkeyManager has been disposed.');
+    }
+
+    const nextEnabled = Boolean(enabled);
+    this.useNativeInput = nextEnabled;
+
+    if (this.registeredAccelerator === null) {
+      return { ok: true, accelerator: this.accelerator };
+    }
+
+    const activeAccel = this.registeredAccelerator;
+    const shouldSkip = this.shouldSkipAdapterFor(activeAccel);
+
+    if (shouldSkip && !this.nativeRegistered) {
+      this.nativeRegistered = true;
+      try {
+        this.adapter.unregister(activeAccel);
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)));
+      }
+    } else if (!shouldSkip && (this.nativeRegistered || !this.safeIsRegistered(activeAccel))) {
+      try {
+        const registered = this.adapter.register(activeAccel, this.handleShortcutTriggered);
+        if (!registered) {
+          return this.failRegistration(
+            activeAccel,
+            `Failed to register global shortcut "${activeAccel}". It may be in use by another application.`,
+          );
+        }
+        this.nativeRegistered = false;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return this.failRegistration(activeAccel, message);
+      }
+    }
+
+    this.syncSecondaryAdapterRegistrations();
+    return { ok: true, accelerator: activeAccel };
+  }
+
+  /**
    * Cancels an active session (works in both push-to-talk and toggle modes).
    */
   public cancel(reason: HotkeyCancelReason = 'cancel'): boolean {
     if (this.state !== 'active') {
+      // Defensive cleanup so temporary cancel shortcuts (e.g. Escape) never stay registered.
+      this.clearTimers();
+      this.cleanupReleaseWatch();
+      this.unregisterCancelShortcut();
       return false;
     }
 
     return this.transitionToIdle('cancel', reason, this.now());
+  }
+
+  /**
+   * Silently resets this manager back to `idle`, clearing all timers and unregistering
+   * the temporary cancel shortcut (`Escape`) without invoking `onStop`/`onCancel` callbacks.
+   * Safe to call from main-process stop/cancel/error handlers to prevent state desync.
+   */
+  public resetToIdle(): boolean {
+    this.clearTimers();
+    this.cleanupReleaseWatch();
+    this.unregisterCancelShortcut();
+
+    if (this.state !== 'active') {
+      return false;
+    }
+
+    const previousState = this.state;
+    const timestamp = this.now();
+    const effectiveAccelerator = this.activeTriggerAccelerator ?? this.accelerator;
+
+    this.state = 'idle';
+    this.activeSince = null;
+    this.activeTriggerAccelerator = null;
+    this.activeNativeTrigger = null;
+    this.lastTriggerAt = timestamp;
+
+    const stateEvent: HotkeyStateChangeEvent = {
+      state: 'idle',
+      previousState,
+      mode: this.mode,
+      accelerator: effectiveAccelerator,
+      timestamp,
+      reason: 'manual',
+    };
+    this.callbacks.onStateChange?.(stateEvent);
+    this.emit('state-change', stateEvent);
+    return true;
   }
 
   public getMode(): HotkeyMode {
@@ -622,10 +993,13 @@ export class HotkeyManager extends EventEmitter {
   }
 
   public isRegistered(): boolean {
-    return (
-      this.registeredAccelerator !== null &&
-      this.safeIsRegistered(this.registeredAccelerator)
-    );
+    if (this.registeredAccelerator === null) {
+      return false;
+    }
+    if (this.nativeRegistered) {
+      return true;
+    }
+    return this.safeIsRegistered(this.registeredAccelerator);
   }
 
   public isDisposed(): boolean {
@@ -638,8 +1012,10 @@ export class HotkeyManager extends EventEmitter {
       state: this.state,
       mode: this.mode,
       accelerator: this.accelerator,
+      secondaryAccelerators: [...this.secondaryAccelerators],
       cancelAccelerator: this.cancelAccelerator,
       isRegistered: this.isRegistered(),
+      isNativeOnly: isNativeOnlyTrigger(this.accelerator),
       isDisposed: this.disposed,
       activeSince: this.activeSince,
       durationMs: this.state === 'active' ? this.computeDuration(now) : 0,
@@ -660,6 +1036,10 @@ export class HotkeyManager extends EventEmitter {
   }
 
   private readonly handleShortcutTriggered = (): void => {
+    this.handleShortcutTriggeredFor(this.accelerator);
+  };
+
+  private handleShortcutTriggeredFor(triggerAccelerator: string): void {
     if (this.disposed) {
       return;
     }
@@ -672,7 +1052,7 @@ export class HotkeyManager extends EventEmitter {
       }
 
       if (this.state === 'idle') {
-        this.transitionToActive(timestamp);
+        this.transitionToActive(timestamp, triggerAccelerator, false);
       } else {
         this.lastTriggerAt = timestamp;
         this.transitionToIdle('stop', 'toggle', timestamp);
@@ -685,7 +1065,12 @@ export class HotkeyManager extends EventEmitter {
       if (this.isDebounced(timestamp)) {
         return;
       }
-      this.transitionToActive(timestamp);
+      this.transitionToActive(timestamp, triggerAccelerator, false);
+      return;
+    }
+
+    // If driven by native key-up tracking, ignore globalShortcut repeats so we never arm repeat timeout.
+    if (this.activeNativeTrigger !== null) {
       return;
     }
 
@@ -701,7 +1086,7 @@ export class HotkeyManager extends EventEmitter {
       this.lastTriggerAt = timestamp;
       this.transitionToIdle('stop', 'second-press', timestamp);
     }
-  };
+  }
 
   private readonly handleCancelShortcutTriggered = (): void => {
     if (this.disposed || this.state !== 'active') {
@@ -717,14 +1102,20 @@ export class HotkeyManager extends EventEmitter {
     return timestamp - this.lastTriggerAt < this.debounceMs;
   }
 
-  private transitionToActive(timestamp: number): void {
+  private transitionToActive(
+    timestamp: number,
+    triggerAccelerator: string = this.accelerator,
+    isNativeSource = false,
+  ): void {
     const previousState = this.state;
     this.state = 'active';
     this.activeSince = timestamp;
+    this.activeTriggerAccelerator = triggerAccelerator;
+    this.activeNativeTrigger = isNativeSource ? triggerAccelerator : null;
     this.lastTriggerAt = timestamp;
 
     this.armMaxDurationTimer();
-    if (this.mode === 'push-to-talk') {
+    if (this.mode === 'push-to-talk' && !isNativeSource) {
       if (this.pttRepeatTimeoutMs !== null) {
         this.armRepeatTimer();
       }
@@ -732,16 +1123,18 @@ export class HotkeyManager extends EventEmitter {
     }
     this.registerCancelShortcut();
 
+    const effectiveAccelerator = this.activeTriggerAccelerator ?? this.accelerator;
+
     const startEvent: HotkeyStartEvent = {
       mode: this.mode,
-      accelerator: this.accelerator,
+      accelerator: effectiveAccelerator,
       timestamp,
     };
     const stateEvent: HotkeyStateChangeEvent = {
       state: 'active',
       previousState,
       mode: this.mode,
-      accelerator: this.accelerator,
+      accelerator: effectiveAccelerator,
       timestamp,
     };
 
@@ -772,9 +1165,13 @@ export class HotkeyManager extends EventEmitter {
 
     const previousState = this.state;
     const durationMs = this.computeDuration(timestamp);
+    const effectiveAccelerator = this.activeTriggerAccelerator ?? this.accelerator;
 
     this.state = 'idle';
     this.activeSince = null;
+    this.activeTriggerAccelerator = null;
+    this.activeNativeTrigger = null;
+    this.lastTriggerAt = timestamp;
 
     this.clearTimers();
     this.cleanupReleaseWatch();
@@ -784,7 +1181,7 @@ export class HotkeyManager extends EventEmitter {
       state: 'idle',
       previousState,
       mode: this.mode,
-      accelerator: this.accelerator,
+      accelerator: effectiveAccelerator,
       timestamp,
       reason,
     };
@@ -792,7 +1189,7 @@ export class HotkeyManager extends EventEmitter {
     if (outcome === 'stop') {
       const stopEvent: HotkeyStopEvent = {
         mode: this.mode,
-        accelerator: this.accelerator,
+        accelerator: effectiveAccelerator,
         timestamp,
         durationMs,
         reason: reason as HotkeyStopReason,
@@ -802,7 +1199,7 @@ export class HotkeyManager extends EventEmitter {
     } else {
       const cancelEvent: HotkeyCancelEvent = {
         mode: this.mode,
-        accelerator: this.accelerator,
+        accelerator: effectiveAccelerator,
         timestamp,
         durationMs,
         reason: reason as HotkeyCancelReason,
@@ -908,7 +1305,12 @@ export class HotkeyManager extends EventEmitter {
   }
 
   private registerCancelShortcut(): void {
-    if (!this.cancelAccelerator || this.cancelAccelerator === this.accelerator) {
+    if (
+      !this.cancelAccelerator ||
+      this.cancelAccelerator === this.accelerator ||
+      this.secondaryAccelerators.includes(this.cancelAccelerator) ||
+      isNativeOnlyTrigger(this.cancelAccelerator)
+    ) {
       return;
     }
     if (this.registeredCancelAccelerator) {
@@ -950,18 +1352,110 @@ export class HotkeyManager extends EventEmitter {
       this.unregisterCancelShortcut();
     }
 
+    this.unregisterSecondaryAdapterRegistrations();
+
     if (!this.registeredAccelerator) {
       return;
     }
 
     const previous = this.registeredAccelerator;
+    const wasNative = this.nativeRegistered;
     this.registeredAccelerator = null;
-    try {
-      this.adapter.unregister(previous);
-    } catch (err) {
-      this.reportError(err instanceof Error ? err : new Error(String(err)));
+    this.nativeRegistered = false;
+
+    if (!wasNative) {
+      try {
+        this.adapter.unregister(previous);
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)));
+      }
     }
     this.emit('unregistered', { accelerator: previous });
+  }
+
+  private normalizeSecondaryList(rawList: readonly string[] | undefined): string[] {
+    if (!Array.isArray(rawList)) {
+      return [];
+    }
+    const seen = new Set<string>([this.accelerator]);
+    const normalizedList: string[] = [];
+    for (const raw of rawList) {
+      if (typeof raw !== 'string' || !raw.trim()) {
+        continue;
+      }
+      try {
+        const normalized = normalizeAccelerator(raw);
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          normalizedList.push(normalized);
+        }
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+    return normalizedList;
+  }
+
+  private matchesManagedTrigger(normalizedTrigger: string): boolean {
+    return (
+      normalizedTrigger === this.accelerator ||
+      this.secondaryAccelerators.includes(normalizedTrigger)
+    );
+  }
+
+  private shouldSkipAdapterFor(accelerator: string): boolean {
+    return this.useNativeInput || isNativeOnlyTrigger(accelerator);
+  }
+
+  private syncSecondaryAdapterRegistrations(): void {
+    const desired = this.secondaryAccelerators.filter(
+      (accel) => accel !== this.accelerator && !this.shouldSkipAdapterFor(accel),
+    );
+    const desiredSet = new Set<string>(desired);
+
+    for (const existing of [...this.registeredSecondaryAccelerators]) {
+      if (!desiredSet.has(existing)) {
+        try {
+          this.adapter.unregister(existing);
+        } catch (err) {
+          this.reportError(err instanceof Error ? err : new Error(String(err)));
+        }
+        this.registeredSecondaryAccelerators = this.registeredSecondaryAccelerators.filter(
+          (item) => item !== existing,
+        );
+      }
+    }
+
+    for (const accel of desired) {
+      if (this.registeredSecondaryAccelerators.includes(accel) && this.safeIsRegistered(accel)) {
+        continue;
+      }
+      try {
+        const ok = this.adapter.register(accel, () => {
+          this.handleShortcutTriggeredFor(accel);
+        });
+        if (ok && !this.registeredSecondaryAccelerators.includes(accel)) {
+          this.registeredSecondaryAccelerators.push(accel);
+        }
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  private unregisterSecondaryAdapterRegistrations(): void {
+    if (this.registeredSecondaryAccelerators.length === 0) {
+      return;
+    }
+    const toRemove = [...this.registeredSecondaryAccelerators];
+    this.registeredSecondaryAccelerators = [];
+    for (const accel of toRemove) {
+      try {
+        this.adapter.unregister(accel);
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
   }
 
   private safeIsRegistered(accelerator: string): boolean {

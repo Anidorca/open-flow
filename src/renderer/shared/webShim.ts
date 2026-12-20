@@ -56,7 +56,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.2.0';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -77,6 +77,7 @@ const VALID_INVOKE_CHANNELS = new Set<string>([
   IPC_CHANNELS.APP_OPEN_HUB,
   IPC_CHANNELS.APP_CLOSE_HUB,
   IPC_CHANNELS.APP_TOGGLE_OVERLAY,
+  IPC_CHANNELS.OVERLAY_SET_INTERACTIVE,
   IPC_CHANNELS.APP_CHECK_PERMISSIONS,
   IPC_CHANNELS.APP_REQUEST_PERMISSION,
   IPC_CHANNELS.APP_OPEN_PERMISSION_SETTINGS,
@@ -131,6 +132,7 @@ const VALID_INVOKE_CHANNELS = new Set<string>([
   IPC_CHANNELS.PROVIDER_TEST,
   IPC_CHANNELS.CONTEXT_ACTIVE_APP,
   IPC_CHANNELS.TEXT_INJECT,
+  IPC_CHANNELS.INPUT_SET_TEST_MODE,
 ]);
 
 const VALID_SEND_CHANNELS = new Set<string>([IPC_CHANNELS.AUDIO_CHUNK]);
@@ -145,6 +147,7 @@ const VALID_EVENT_CHANNELS = new Set<string>([
   IPC_CHANNELS.EVENT_RECORDING_START,
   IPC_CHANNELS.EVENT_RECORDING_STOP,
   IPC_CHANNELS.EVENT_CALL_UPDATED,
+  IPC_CHANNELS.EVENT_NATIVE_INPUT,
 ]);
 
 const VALID_DICT_CATEGORIES = new Set<DictionaryCategory>([
@@ -304,7 +307,8 @@ function createDefaultSettings(): Settings {
       launchAtLogin: false,
       showDockIcon: true,
       showInMenuBar: true,
-      overlayPosition: 'bottom',
+      overlayPosition: 'top',
+      notchStyle: 'notch',
       overlayAlwaysVisible: false,
       soundEffects: true,
       theme: 'system',
@@ -314,6 +318,9 @@ function createDefaultSettings(): Settings {
       toggleDictation: 'CommandOrControl+Shift+Space',
       commandMode: '',
       cancelKey: 'Escape',
+      mouseButton: '',
+      mouseSendButton: '',
+      keyboardPreset: 'mx-keys',
     },
     audio: {
       inputDeviceId: '',
@@ -393,6 +400,9 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
     ) {
       next.general.overlayPosition = g.overlayPosition;
     }
+    if (g.notchStyle === 'notch' || g.notchStyle === 'pill') {
+      next.general.notchStyle = g.notchStyle;
+    }
     if (typeof g.overlayAlwaysVisible === 'boolean') {
       next.general.overlayAlwaysVisible = g.overlayAlwaysVisible;
     }
@@ -409,6 +419,20 @@ function mergeSettingsWithPatch(base: Settings, rawPatch: unknown): Settings {
     if (typeof h.toggleDictation === 'string') next.hotkeys.toggleDictation = h.toggleDictation;
     if (typeof h.commandMode === 'string') next.hotkeys.commandMode = h.commandMode;
     if (typeof h.cancelKey === 'string') next.hotkeys.cancelKey = h.cancelKey;
+    if (typeof h.mouseButton === 'string') next.hotkeys.mouseButton = h.mouseButton;
+    if (typeof h.mouseSendButton === 'string') next.hotkeys.mouseSendButton = h.mouseSendButton;
+    if (
+      h.keyboardPreset === 'macbook' ||
+      h.keyboardPreset === 'mx-keys' ||
+      h.keyboardPreset === 'custom'
+    ) {
+      next.hotkeys.keyboardPreset = h.keyboardPreset;
+    }
+    if (typeof h.callRecording === 'string') next.hotkeys.callRecording = h.callRecording;
+    if (typeof h.transformSelection === 'string') {
+      next.hotkeys.transformSelection = h.transformSelection;
+    }
+    if (typeof h.quickT3Note === 'string') next.hotkeys.quickT3Note = h.quickT3Note;
   } else if (typeof patch.hotkey === 'string' && patch.hotkey.trim()) {
     if (patch.hotkeyMode === 'toggle' || patch.activationMode === 'hands-free') {
       next.hotkeys.toggleDictation = patch.hotkey.trim();
@@ -2067,6 +2091,8 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         overlayVisible = typeof visible === 'boolean' ? visible : !overlayVisible;
         return overlayVisible as IpcInvokeMap[C]['result'];
       }
+      case IPC_CHANNELS.OVERLAY_SET_INTERACTIVE:
+        return undefined as IpcInvokeMap[C]['result'];
       case IPC_CHANNELS.APP_CHECK_PERMISSIONS: {
         const perms = await refreshPermissions();
         return perms as IpcInvokeMap[C]['result'];
@@ -2433,6 +2459,8 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         const [text] = args as IpcInvokeMap[typeof IPC_CHANNELS.TEXT_INJECT]['args'];
         return (await copyTextToClipboard(text)) as IpcInvokeMap[C]['result'];
       }
+      case IPC_CHANNELS.INPUT_SET_TEST_MODE:
+        return { active: false, helperAvailable: false } as IpcInvokeMap[C]['result'];
 
       case IPC_CHANNELS.CALLS_LIST:
         return [] as CallRecording[] as IpcInvokeMap[C]['result'];
@@ -2814,6 +2842,10 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       inject: (text) => invoke(IPC_CHANNELS.TEXT_INJECT, text),
     },
 
+    input: {
+      setTestMode: (enabled) => invoke(IPC_CHANNELS.INPUT_SET_TEST_MODE, enabled),
+    },
+
     events: {
       onStateChanged: (listener) => on(IPC_CHANNELS.EVENT_STATE_CHANGED, listener),
       onAudioLevel: (listener) => on(IPC_CHANNELS.EVENT_AUDIO_LEVEL, listener),
@@ -2824,6 +2856,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       onRecordingStart: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_START, listener),
       onRecordingStop: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_STOP, listener),
       onCallUpdated: (listener) => on(IPC_CHANNELS.EVENT_CALL_UPDATED, listener),
+      onNativeInput: () => () => undefined,
     },
 
     dispose(): void {

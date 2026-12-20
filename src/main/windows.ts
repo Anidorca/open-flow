@@ -27,6 +27,7 @@ import {
   IPC_CHANNELS,
   type IpcEventChannel,
   type IpcEventMap,
+  type NotchStyle,
   type OverlayPosition,
   type PartialSettings,
   type PartialTranscriptUpdate,
@@ -36,8 +37,8 @@ import {
 } from '../shared/types';
 
 export const DEFAULT_OVERLAY_SIZE: Readonly<Size> = Object.freeze({
-  width: 420,
-  height: 88,
+  width: 520,
+  height: 104,
 });
 
 export const DEFAULT_HUB_SIZE: Readonly<Size> = Object.freeze({
@@ -53,6 +54,7 @@ export const MIN_HUB_SIZE: Readonly<Size> = Object.freeze({
 export const OVERLAY_SCREEN_MARGIN = 18;
 const CURSOR_OFFSET_Y = 24;
 const CURSOR_CLAMP_PADDING = 8;
+const OVERLAY_DONE_LINGER_MS = 2400;
 
 const HUB_LIGHT_BG = '#ffffff';
 const HUB_DARK_BG = '#131316';
@@ -67,6 +69,7 @@ export interface WindowManagerCallbacks {
   onCancelDictation?: () => void;
   onToggleDictation?: () => void;
   onToggleOverlay?: (visible: boolean) => void;
+  onOverlayPositionChange?: (position: OverlayPosition) => void;
   onOpenHub?: (tab?: string) => void;
   onQuit?: () => void;
 }
@@ -80,6 +83,7 @@ export interface WindowManagerOptions {
   overlaySize?: Size;
   hubSize?: Size;
   overlayPosition?: OverlayPosition;
+  notchStyle?: NotchStyle;
   overlayAlwaysVisible?: boolean;
   overlayFocusable?: boolean;
   showDockIcon?: boolean;
@@ -202,22 +206,59 @@ export function resolveRendererTarget(
 }
 
 /**
- * Computes screen-clamped window bounds for the floating overlay pill.
+ * Computes the safe top inset (in logical pixels) needed to clear the macOS
+ * menu bar and Apple Silicon physical camera notch when anchored in top-notch mode.
+ */
+export function calculateNotchTopInset(
+  position: OverlayPosition,
+  notchStyle: NotchStyle = 'notch',
+  display?: Pick<Display, 'workArea'> & Partial<Pick<Display, 'bounds'>>,
+): number {
+  if (!isMacOS() || position !== 'top' || notchStyle === 'pill') {
+    return 0;
+  }
+
+  const targetDisplay =
+    display ??
+    screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) ??
+    screen.getPrimaryDisplay();
+  const workArea = targetDisplay.workArea;
+  const displayBounds = targetDisplay.bounds ?? workArea;
+  return Math.max(0, Math.round((workArea?.y ?? 0) - (displayBounds?.y ?? 0)));
+}
+
+/**
+ * Computes screen-clamped window bounds for the Transcription Notch / floating overlay pill.
+ * - When `position === 'top'` and `notchStyle === 'pill'`, places cleanly below the menu bar
+ *   and physical camera notch at `y = workArea.y + 8`.
+ * - When `position === 'top'` and `notchStyle !== 'pill'` (`'notch'` mode), anchors flush at
+ *   `y = display.bounds.y` on macOS with height extending below `menuBarHeight` so the black
+ *   notch bridge seamlessly meets the hardware camera bezel while the waveform & status sit
+ *   100% visible below the cutout.
  */
 export function calculateOverlayBounds(
   position: OverlayPosition,
   size: Size = DEFAULT_OVERLAY_SIZE,
-  display?: Pick<Display, 'workArea'>,
+  display?: Pick<Display, 'workArea'> & Partial<Pick<Display, 'bounds'>>,
   cursorPoint?: { x: number; y: number },
   margin = OVERLAY_SCREEN_MARGIN,
+  notchStyle: NotchStyle = 'notch',
 ): Rectangle {
-  const width = Math.max(1, Math.round(size.width));
-  const height = Math.max(1, Math.round(size.height));
+  const width = Number.isFinite(size.width)
+    ? Math.max(1, Math.round(size.width))
+    : DEFAULT_OVERLAY_SIZE.width;
+  const height = Number.isFinite(size.height)
+    ? Math.max(1, Math.round(size.height))
+    : DEFAULT_OVERLAY_SIZE.height;
 
-  const resolvedCursor = cursorPoint ?? screen.getCursorScreenPoint();
+  const resolvedCursor =
+    cursorPoint ??
+    (position === 'cursor' || !display ? screen.getCursorScreenPoint() : { x: 0, y: 0 });
   const targetDisplay =
     display ?? screen.getDisplayNearestPoint(resolvedCursor) ?? screen.getPrimaryDisplay();
   const workArea = targetDisplay.workArea;
+  const displayBounds = targetDisplay.bounds ?? workArea;
+  const menuBarHeight = Math.max(0, Math.round((workArea?.y ?? 0) - (displayBounds?.y ?? 0)));
 
   const minX = workArea.x + CURSOR_CLAMP_PADDING;
   const maxX = workArea.x + workArea.width - width - CURSOR_CLAMP_PADDING;
@@ -225,13 +266,25 @@ export function calculateOverlayBounds(
   const maxY = workArea.y + workArea.height - height - CURSOR_CLAMP_PADDING;
 
   if (position === 'top') {
-    const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = Math.round(workArea.y + margin);
+    const rawX = displayBounds.x + Math.round((displayBounds.width - width) / 2);
+    const x = clamp(rawX, displayBounds.x, displayBounds.x + displayBounds.width - width);
+    if (notchStyle === 'pill') {
+      const pillY = workArea.y + 8;
+      return {
+        x,
+        y: clamp(pillY, workArea.y, Math.max(workArea.y, workArea.y + workArea.height - height)),
+        width,
+        height,
+      };
+    }
+
+    const notchHeight = isMacOS() ? Math.max(height, menuBarHeight + 66) : height;
+    const y = isMacOS() ? displayBounds.y : workArea.y;
     return {
-      x: clamp(x, minX, maxX),
-      y: clamp(y, minY, maxY),
+      x,
+      y,
       width,
-      height,
+      height: notchHeight,
     };
   }
 
@@ -251,7 +304,7 @@ export function calculateOverlayBounds(
     };
   }
 
-  // Default: 'bottom' center above Dock/workArea bottom edge.
+  // 'bottom' center above Dock/workArea bottom edge.
   const x = Math.round(workArea.x + (workArea.width - width) / 2);
   const y = Math.round(workArea.y + workArea.height - height - margin);
   return {
@@ -389,7 +442,7 @@ function formatStatusLabel(status: DictationStatus, error: AppError | null): str
     case 'listening':
       return 'Listening…';
     case 'processing':
-      return 'Transcribing…';
+      return 'Checking text…';
     case 'injecting':
       return 'Inserting text…';
     case 'error':
@@ -429,6 +482,7 @@ export class WindowManager {
 
   private hubDomReady = false;
   private hubReadyToShow = false;
+  private overlayDomReady = false;
   private overlayReady = false;
   private pendingHubShowMode: 'none' | 'focus' | 'inactive' = 'none';
   private overlayManuallyPositioned = false;
@@ -438,6 +492,8 @@ export class WindowManager {
   private disposed = false;
 
   private overlayPosition: OverlayPosition;
+  private notchStyle: NotchStyle;
+  private lastNotchTopInset = 0;
   private overlayAlwaysVisible: boolean;
   private showDockIcon: boolean;
   private showInMenuBar: boolean;
@@ -449,6 +505,7 @@ export class WindowManager {
   private lastSettings: Settings | null = null;
   private lastTrayStatus: DictationStatus = 'idle';
   private lastTrayErrorMessage: string | null = null;
+  private overlayHideTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: WindowManagerOptions = {}) {
     this.options = options;
@@ -462,7 +519,9 @@ export class WindowManager {
     const initHotkeys = options.initialSettings?.hotkeys;
 
     this.overlayPosition =
-      options.overlayPosition ?? initGeneral?.overlayPosition ?? 'bottom';
+      options.overlayPosition ?? initGeneral?.overlayPosition ?? 'top';
+    this.notchStyle =
+      options.notchStyle ?? initGeneral?.notchStyle ?? 'notch';
     this.overlayAlwaysVisible =
       options.overlayAlwaysVisible ?? initGeneral?.overlayAlwaysVisible ?? false;
     this.showDockIcon = options.showDockIcon ?? initGeneral?.showDockIcon ?? true;
@@ -702,13 +761,15 @@ export class WindowManager {
       return existing;
     }
 
+    this.overlayDomReady = false;
     this.overlayReady = false;
     const preloadPath = resolvePreloadPath(this.options.preloadPath);
     if (!preloadPath) {
       console.warn('[windows] Preload script not found; Overlay IPC bridge may be unavailable.');
     }
 
-    const bounds = calculateOverlayBounds(this.overlayPosition, this.overlaySize);
+    const { bounds, notchTopInset } = this.computeOverlayPlacement();
+    this.lastNotchTopInset = notchTopInset;
 
     const windowOptions: BrowserWindowConstructorOptions = {
       x: bounds.x,
@@ -735,6 +796,7 @@ export class WindowManager {
         contextIsolation: true,
         nodeIntegration: false,
         webSecurity: true,
+        backgroundThrottling: false,
         devTools: this.devTools,
       },
     };
@@ -743,6 +805,9 @@ export class WindowManager {
     this.overlayWindow = win;
 
     this.applyOverlayWindowLevel(win);
+    if (typeof win.setIgnoreMouseEvents === 'function') {
+      win.setIgnoreMouseEvents(true, { forward: true });
+    }
     this.configureWindowNavigationGuards(win);
 
     win.on('moved', () => {
@@ -751,11 +816,21 @@ export class WindowManager {
       }
     });
 
+    win.webContents.on('dom-ready', () => {
+      if (win.isDestroyed()) {
+        return;
+      }
+      this.overlayDomReady = true;
+      this.syncOverlayNotchInset(win, this.lastNotchTopInset);
+    });
+
     win.webContents.on('did-finish-load', () => {
       if (win.isDestroyed()) {
         return;
       }
+      this.overlayDomReady = true;
       this.overlayReady = true;
+      this.syncOverlayNotchInset(win, this.lastNotchTopInset);
       this.flushCachedPayloads(win);
     });
 
@@ -777,6 +852,7 @@ export class WindowManager {
     win.on('closed', () => {
       if (this.overlayWindow === win) {
         this.overlayWindow = null;
+        this.overlayDomReady = false;
         this.overlayReady = false;
       }
       this.updateTrayMenu();
@@ -791,6 +867,7 @@ export class WindowManager {
    */
   public showOverlay(options: { reposition?: boolean } = {}): BrowserWindow {
     this.assertNotDisposed();
+    this.clearOverlayHideTimer();
 
     const wasVisible = this.isOverlayVisible();
     const win = this.createOverlayWindow();
@@ -812,8 +889,14 @@ export class WindowManager {
    * Hides the Overlay pill window.
    */
   public hideOverlay(): void {
+    this.clearOverlayHideTimer();
     const win = this.getOverlayWindow();
-    if (!win || !win.isVisible()) {
+    if (!win) {
+      return;
+    }
+    // Always restore pass-through before hiding so interactive hover state can never stick.
+    this.setOverlayIgnoreMouseEvents(true, true);
+    if (!win.isVisible()) {
       return;
     }
     win.hide();
@@ -856,6 +939,18 @@ export class WindowManager {
     this.overlayPosition = position;
     this.overlayManuallyPositioned = false;
     this.repositionOverlay(true);
+    if (this.lastSettings) {
+      this.lastSettings = {
+        ...this.lastSettings,
+        general: {
+          ...this.lastSettings.general,
+          overlayPosition: position,
+        },
+      };
+      this.sendToOverlay(IPC_CHANNELS.EVENT_SETTINGS_CHANGED, this.lastSettings);
+    }
+    this.updateTrayMenu();
+    this.callbacks.onOverlayPositionChange?.(position);
   }
 
   /**
@@ -944,20 +1039,44 @@ export class WindowManager {
     }
 
     const previousStatus = this.lastAppState?.status ?? 'idle';
+    const previousTranscriptId = this.lastAppState?.lastTranscript?.id ?? null;
     this.lastAppState = state;
     const statusChanged = state.status !== this.lastTrayStatus;
     const errorMessage = state.error?.message ?? null;
     const errorChanged = errorMessage !== this.lastTrayErrorMessage;
 
     if (state.status !== 'idle') {
+      this.clearOverlayHideTimer();
       const enteringActiveFromIdle = previousStatus === 'idle' && state.status === 'listening';
       const reposition =
-        (enteringActiveFromIdle && this.overlayPosition === 'cursor') ||
+        (enteringActiveFromIdle &&
+          (this.overlayPosition === 'cursor' || !this.overlayManuallyPositioned)) ||
         (!this.isOverlayVisible() &&
           (!this.overlayManuallyPositioned || this.overlayPosition === 'cursor'));
       this.showOverlay({ reposition });
     } else if (!this.overlayAlwaysVisible) {
-      this.hideOverlay();
+      const completedFreshTranscript =
+        previousStatus === 'injecting' ||
+        (previousStatus === 'processing' &&
+          Boolean(state.lastTranscript?.id) &&
+          state.lastTranscript?.id !== previousTranscriptId);
+
+      if (completedFreshTranscript && this.isOverlayVisible()) {
+        this.clearOverlayHideTimer();
+        this.overlayHideTimer = setTimeout(() => {
+          this.overlayHideTimer = null;
+          if (
+            !this.disposed &&
+            !this.overlayAlwaysVisible &&
+            (this.lastAppState?.status ?? 'idle') === 'idle'
+          ) {
+            this.hideOverlay();
+          }
+        }, OVERLAY_DONE_LINGER_MS);
+        this.overlayHideTimer.unref?.();
+      } else {
+        this.hideOverlay();
+      }
     }
 
     if (statusChanged || errorChanged) {
@@ -1001,13 +1120,24 @@ export class WindowManager {
       }
     }
 
+    let overlayLayoutChanged = false;
     if (general?.overlayPosition) {
-      const changed = general.overlayPosition !== this.overlayPosition;
-      this.overlayPosition = general.overlayPosition;
-      if (changed) {
-        this.overlayManuallyPositioned = false;
-        this.repositionOverlay(true);
+      if (general.overlayPosition !== this.overlayPosition) {
+        this.overlayPosition = general.overlayPosition;
+        overlayLayoutChanged = true;
       }
+    }
+
+    if (general?.notchStyle === 'notch' || general?.notchStyle === 'pill') {
+      if (general.notchStyle !== this.notchStyle) {
+        this.notchStyle = general.notchStyle;
+        overlayLayoutChanged = true;
+      }
+    }
+
+    if (overlayLayoutChanged) {
+      this.overlayManuallyPositioned = false;
+      this.repositionOverlay(true);
     }
 
     if (typeof general?.overlayAlwaysVisible === 'boolean') {
@@ -1105,6 +1235,7 @@ export class WindowManager {
 
     this.disposed = true;
     this.isQuitting = true;
+    this.clearOverlayHideTimer();
 
     if (this.initialized) {
       app.off('before-quit', this.handleBeforeQuit);
@@ -1122,6 +1253,7 @@ export class WindowManager {
       overlay.destroy();
     }
     this.overlayWindow = null;
+    this.overlayDomReady = false;
     this.overlayReady = false;
 
     const hub = this.getHubWindow();
@@ -1131,6 +1263,13 @@ export class WindowManager {
     this.hubWindow = null;
     this.hubDomReady = false;
     this.hubReadyToShow = false;
+  }
+
+  private clearOverlayHideTimer(): void {
+    if (this.overlayHideTimer !== null) {
+      clearTimeout(this.overlayHideTimer);
+      this.overlayHideTimer = null;
+    }
   }
 
   private assertNotDisposed(): void {
@@ -1199,17 +1338,65 @@ export class WindowManager {
     }
   }
 
+  private computeOverlayPlacement(): {
+    display: Display;
+    bounds: Rectangle;
+    notchTopInset: number;
+  } {
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor) ?? screen.getPrimaryDisplay();
+    const bounds = calculateOverlayBounds(
+      this.overlayPosition,
+      this.overlaySize,
+      display,
+      cursor,
+      OVERLAY_SCREEN_MARGIN,
+      this.notchStyle,
+    );
+    const notchTopInset = calculateNotchTopInset(this.overlayPosition, this.notchStyle, display);
+    return { display, bounds, notchTopInset };
+  }
+
+  private syncOverlayNotchInset(win: BrowserWindow, notchTopInset?: number): void {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) {
+      return;
+    }
+    const inset =
+      typeof notchTopInset === 'number' && Number.isFinite(notchTopInset)
+        ? Math.max(0, Math.round(notchTopInset))
+        : calculateNotchTopInset(this.overlayPosition, this.notchStyle);
+    this.lastNotchTopInset = inset;
+
+    if (typeof win.webContents.executeJavaScript !== 'function') {
+      return;
+    }
+    try {
+      const result = win.webContents.executeJavaScript(
+        `document.documentElement.style.setProperty('--notch-top-inset', '${inset}px')`,
+      );
+      if (result && typeof result.catch === 'function') {
+        void result.catch(() => undefined);
+      }
+    } catch {
+      // Ignore script injection errors in partial test mocks or during teardown.
+    }
+  }
+
   private applyOverlayBounds(win: BrowserWindow): void {
     if (win.isDestroyed()) {
       return;
     }
 
-    const bounds = calculateOverlayBounds(this.overlayPosition, this.overlaySize);
+    const { bounds, notchTopInset } = this.computeOverlayPlacement();
+    this.lastNotchTopInset = notchTopInset;
     this.programmaticOverlayMove = true;
     try {
       win.setBounds(bounds, false);
     } finally {
       this.programmaticOverlayMove = false;
+    }
+    if (this.overlayDomReady || this.overlayReady) {
+      this.syncOverlayNotchInset(win, notchTopInset);
     }
   }
 
@@ -1221,6 +1408,36 @@ export class WindowManager {
     const current = win.getBounds();
     const display = screen.getDisplayMatching(current) ?? screen.getPrimaryDisplay();
     const workArea = display.workArea;
+    const displayBounds =
+      ('bounds' in display && display.bounds) ? display.bounds : workArea;
+    const notchTopInset = calculateNotchTopInset(this.overlayPosition, this.notchStyle, display);
+    this.lastNotchTopInset = notchTopInset;
+    if (this.overlayDomReady || this.overlayReady) {
+      this.syncOverlayNotchInset(win, notchTopInset);
+    }
+
+    if (this.overlayPosition === 'top' && this.notchStyle !== 'pill' && isMacOS()) {
+      const nextX = clamp(
+        current.x,
+        displayBounds.x,
+        displayBounds.x + displayBounds.width - current.width,
+      );
+      const nextY = clamp(
+        current.y,
+        displayBounds.y,
+        displayBounds.y + displayBounds.height - current.height,
+      );
+
+      if (nextX !== current.x || nextY !== current.y) {
+        this.programmaticOverlayMove = true;
+        try {
+          win.setPosition(nextX, nextY, false);
+        } finally {
+          this.programmaticOverlayMove = false;
+        }
+      }
+      return;
+    }
 
     const minX = workArea.x + CURSOR_CLAMP_PADDING;
     const maxX = workArea.x + workArea.width - current.width - CURSOR_CLAMP_PADDING;
@@ -1379,16 +1596,16 @@ export class WindowManager {
         label: 'Overlay Position',
         submenu: [
           {
+            label: 'Top Center (Notch)',
+            type: 'radio',
+            checked: this.overlayPosition === 'top',
+            click: () => this.setOverlayPosition('top'),
+          },
+          {
             label: 'Bottom Center',
             type: 'radio',
             checked: this.overlayPosition === 'bottom',
             click: () => this.setOverlayPosition('bottom'),
-          },
-          {
-            label: 'Top Center',
-            type: 'radio',
-            checked: this.overlayPosition === 'top',
-            click: () => this.setOverlayPosition('top'),
           },
           {
             label: 'Near Cursor',

@@ -24,6 +24,7 @@ import {
   type IpcSendChannel,
   type IpcSendMap,
   type KeywordRule,
+  type NativeInputEvent,
   type OpenFlowApi,
   type PartialSettings,
   type PartialTranscriptUpdate,
@@ -62,6 +63,7 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.APP_OPEN_HUB]: true,
   [IPC_CHANNELS.APP_CLOSE_HUB]: true,
   [IPC_CHANNELS.APP_TOGGLE_OVERLAY]: true,
+  [IPC_CHANNELS.OVERLAY_SET_INTERACTIVE]: true,
   [IPC_CHANNELS.APP_CHECK_PERMISSIONS]: true,
   [IPC_CHANNELS.APP_REQUEST_PERMISSION]: true,
   [IPC_CHANNELS.APP_OPEN_PERMISSION_SETTINGS]: true,
@@ -116,6 +118,7 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.PROVIDER_TEST]: true,
   [IPC_CHANNELS.CONTEXT_ACTIVE_APP]: true,
   [IPC_CHANNELS.TEXT_INJECT]: true,
+  [IPC_CHANNELS.INPUT_SET_TEST_MODE]: true,
 };
 
 const SEND_CHANNEL_ALLOWLIST: Record<IpcSendChannel, true> = {
@@ -132,6 +135,7 @@ const EVENT_CHANNEL_ALLOWLIST: Record<IpcEventChannel, true> = {
   [IPC_CHANNELS.EVENT_RECORDING_START]: true,
   [IPC_CHANNELS.EVENT_RECORDING_STOP]: true,
   [IPC_CHANNELS.EVENT_CALL_UPDATED]: true,
+  [IPC_CHANNELS.EVENT_NATIVE_INPUT]: true,
 };
 
 const ALLOWED_INVOKE_CHANNELS = new Set<string>(Object.keys(INVOKE_CHANNEL_ALLOWLIST));
@@ -297,6 +301,14 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     inject: (text: string) => Promise<boolean>;
   };
 
+  input: {
+    setTestMode: (enabled: boolean) => Promise<{ active: boolean; helperAvailable: boolean }>;
+  };
+
+  overlay?: {
+    setInteractive: (interactive: boolean) => Promise<void>;
+  };
+
   events: {
     onStateChanged: (listener: (state: AppState) => void) => Unsubscribe;
     onAudioLevel: (listener: (update: AudioLevelUpdate) => void) => Unsubscribe;
@@ -311,10 +323,15 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
       listener: (payload: IpcEventMap[typeof IPC_CHANNELS.EVENT_RECORDING_STOP]) => void,
     ) => Unsubscribe;
     onCallUpdated: (listener: (call: CallRecording) => void) => Unsubscribe;
+    onNativeInput: (listener: (event: NativeInputEvent) => void) => Unsubscribe;
   };
 }
 
-export const openflowApi: WindowOpenFlowApi = {
+export const openflowApi: WindowOpenFlowApi & {
+  overlay: {
+    setInteractive: (interactive: boolean) => Promise<void>;
+  };
+} = {
   platform: process.platform,
   invoke,
   send,
@@ -425,6 +442,14 @@ export const openflowApi: WindowOpenFlowApi = {
     inject: (text) => invoke(IPC_CHANNELS.TEXT_INJECT, text),
   },
 
+  input: {
+    setTestMode: (enabled) => invoke(IPC_CHANNELS.INPUT_SET_TEST_MODE, enabled),
+  },
+
+  overlay: {
+    setInteractive: (interactive) => invoke(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, interactive),
+  },
+
   events: {
     onStateChanged: (listener) => on(IPC_CHANNELS.EVENT_STATE_CHANGED, listener),
     onAudioLevel: (listener) => on(IPC_CHANNELS.EVENT_AUDIO_LEVEL, listener),
@@ -435,6 +460,7 @@ export const openflowApi: WindowOpenFlowApi = {
     onRecordingStart: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_START, listener),
     onRecordingStop: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_STOP, listener),
     onCallUpdated: (listener) => on(IPC_CHANNELS.EVENT_CALL_UPDATED, listener),
+    onNativeInput: (listener) => on(IPC_CHANNELS.EVENT_NATIVE_INPUT, listener),
   },
 };
 

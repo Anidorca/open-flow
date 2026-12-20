@@ -1,10 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  IPC_CHANNELS,
+  type AudioChunk,
+  type NotchStyle,
+  type OverlayPosition,
+} from '../../shared/types';
+import {
+  computeWaveformFromAnalyser,
+  computeWaveformFromTimeDomain,
+  isAudioRecordingSupported,
+  resamplePcm,
+} from '../shared/audioRecorder';
 import './overlay.css';
 
-/** Supported lifecycle states for the floating dictation overlay pill. */
+export type { NotchStyle, OverlayPosition };
+
+/** Supported lifecycle states for the transcription notch & floating overlay pill. */
 export type OverlayStatus = 'idle' | 'listening' | 'transcribing' | 'done' | 'error';
 
-/** State payload rendered by the overlay pill. */
+/** State payload rendered by the overlay notch / pill. */
 export interface OverlayState {
   status: OverlayStatus;
   /** Normalized microphone RMS/peak level in [0, 1]. */
@@ -29,9 +43,13 @@ export interface OverlayAppProps {
   state?: OverlayState;
   /** Initial state used in uncontrolled mode (defaults to `listening`). */
   initialState?: OverlayState;
-  /** Number of waveform bars to render (clamped to 3..64, default 15). */
+  /** Screen anchor position (`top` MacBook notch, `bottom` floating pill, or `cursor`). */
+  position?: OverlayPosition;
+  /** Visual geometry when anchored at the top (`notch` Dynamic Island style or `pill`). */
+  notchStyle?: NotchStyle;
+  /** Number of waveform bars to render (clamped to 3..64, default 10). */
   barCount?: number;
-  /** Keep the pill visible even when status is `idle`. */
+  /** Keep the resting notch/pill visible even when status is `idle`. */
   showIdle?: boolean;
   /** Called when the user clicks Cancel or presses Escape while listening. */
   onCancel?: () => void;
@@ -56,10 +74,14 @@ interface DictationBridge {
 }
 
 interface OverlayPreloadBridge {
+  platform?: string;
+  isWebShim?: boolean;
   onStateChange?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   onOverlayState?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   onAudioLevel?: (cb: (level: unknown) => void) => Unsubscribe | void;
+  onSettingsChanged?: (cb: (settings: unknown) => void) => Unsubscribe | void;
   on?: (channel: string, cb: (payload: unknown) => void) => Unsubscribe | void;
+  send?: (channel: string, payload: unknown) => void;
   invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
   cancel?: () => void;
   retry?: () => void;
@@ -68,16 +90,27 @@ interface OverlayPreloadBridge {
     getState?: () => Promise<unknown>;
     toggleOverlay?: (visible?: boolean) => Promise<boolean>;
   };
+  audio?: {
+    sendChunk?: (chunk: AudioChunk) => void;
+    listDevices?: () => Promise<unknown>;
+  };
+  settings?: {
+    get?: () => Promise<unknown>;
+  };
   dictation?: DictationBridge;
   events?: {
     onStateChanged?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onAudioLevel?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onPartialTranscript?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onTranscriptCreated?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+    onSettingsChanged?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onError?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+    onRecordingStart?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+    onRecordingStop?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   };
   overlay?: {
     onStateChange?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+    setInteractive?: (interactive: boolean) => Promise<void> | void;
     cancel?: () => void;
     retry?: () => void;
     dismiss?: () => void;
@@ -100,11 +133,119 @@ type WindowWithBridges = {
   electron?: ElectronIpcBridge;
 };
 
-const DEFAULT_BAR_COUNT = 15;
+interface HydratedVisualSettings {
+  position?: OverlayPosition;
+  notchStyle?: NotchStyle;
+  alwaysVisible?: boolean;
+}
+
+interface HydratedAudioSettings {
+  inputDeviceId?: string;
+  noiseSuppression?: boolean;
+  echoCancellation?: boolean;
+  autoGainControl?: boolean;
+}
+
+const DEFAULT_BAR_COUNT = 10;
 const MIN_BAR_COUNT = 3;
 const MAX_BAR_COUNT = 64;
 const MIN_BAR_SCALE = 0.18;
+const EMA_PREV_WEIGHT = 0.85;
+const EMA_NEXT_WEIGHT = 0.15;
+const MAX_TRANSCRIPT_PREVIEW_CHARS = 72;
+const DONE_AUTO_MORPH_MS = 2200;
 const DEFAULT_STATE: OverlayState = { status: 'listening' };
+const CAPTURE_SAMPLE_RATE = 16_000;
+const CAPTURE_SILENCE_RMS_THRESHOLD = 0.015;
+const OVERLAY_WORKLET_PROCESSOR_NAME = 'open-flow-overlay-pcm-capture';
+
+const OVERLAY_PCM_WORKLET_SOURCE = `
+class OpenFlowOverlayPcmProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const opts = (options && options.processorOptions) || {};
+    this._batchFrames = Math.max(128, opts.batchFrames || 1024);
+    this._buffer = new Float32Array(this._batchFrames);
+    this._offset = 0;
+  }
+
+  _flush() {
+    if (this._offset === 0) return;
+    const chunk = this._buffer.slice(0, this._offset);
+    this.port.postMessage({ type: 'samples', samples: chunk }, [chunk.buffer]);
+    this._offset = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0 || !input[0] || input[0].length === 0) {
+      return true;
+    }
+    const ch0 = input[0];
+    const chCount = input.length;
+    const frameCount = ch0.length;
+    let readIdx = 0;
+    while (readIdx < frameCount) {
+      const toCopy = Math.min(this._batchFrames - this._offset, frameCount - readIdx);
+      if (chCount === 1) {
+        this._buffer.set(ch0.subarray(readIdx, readIdx + toCopy), this._offset);
+      } else {
+        const scale = 1 / chCount;
+        for (let i = 0; i < toCopy; i += 1) {
+          let sum = 0;
+          for (let c = 0; c < chCount; c += 1) {
+            const ch = input[c];
+            sum += ch ? ch[readIdx + i] : 0;
+          }
+          this._buffer[this._offset + i] = sum * scale;
+        }
+      }
+      this._offset += toCopy;
+      readIdx += toCopy;
+      if (this._offset >= this._batchFrames) {
+        this._flush();
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('${OVERLAY_WORKLET_PROCESSOR_NAME}', OpenFlowOverlayPcmProcessor);
+`;
+
+function getAudioContextConstructor(): typeof AudioContext | undefined {
+  const g = globalThis as typeof globalThis & {
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return g.AudioContext ?? g.webkitAudioContext;
+}
+
+function float32ToPcmS16Le(samples: Float32Array): Uint8Array {
+  const buffer = new ArrayBuffer(samples.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < samples.length; i += 1) {
+    const raw = samples[i] ?? 0;
+    const finite = Number.isFinite(raw) ? raw : 0;
+    const clamped = finite <= -1 ? -1 : finite >= 1 ? 1 : finite;
+    const intSample =
+      clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(i * 2, intSample, true);
+  }
+  return new Uint8Array(buffer);
+}
+
+function parseAudioSettingsPayload(raw: unknown): HydratedAudioSettings | null {
+  if (!isRecord(raw) || !isRecord(raw.audio)) return null;
+  const audio = raw.audio;
+  const parsed: HydratedAudioSettings = {};
+  if (typeof audio.inputDeviceId === 'string') parsed.inputDeviceId = audio.inputDeviceId;
+  if (typeof audio.noiseSuppression === 'boolean') parsed.noiseSuppression = audio.noiseSuppression;
+  if (typeof audio.echoCancellation === 'boolean') parsed.echoCancellation = audio.echoCancellation;
+  if (typeof audio.autoGainControl === 'boolean') parsed.autoGainControl = audio.autoGainControl;
+  return Object.keys(parsed).length > 0 ? parsed : null;
+}
+
+const SPINNER_SPOKE_ANGLES = [0, 45, 90, 135, 180, 225, 270, 315] as const;
+const SPINNER_SPOKE_OPACITIES = [1, 0.86, 0.72, 0.58, 0.44, 0.32, 0.22, 0.14] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -131,6 +272,38 @@ function mapStatus(value: unknown): OverlayStatus | null {
   }
 }
 
+function parseOverlayPosition(value: unknown): OverlayPosition | undefined {
+  if (value === 'top' || value === 'bottom' || value === 'cursor') {
+    return value;
+  }
+  return undefined;
+}
+
+function parseNotchStyle(value: unknown): NotchStyle | undefined {
+  if (value === 'notch' || value === 'pill') {
+    return value;
+  }
+  return undefined;
+}
+
+function parseSettingsPayload(raw: unknown): HydratedVisualSettings | null {
+  if (!isRecord(raw)) return null;
+  const general = isRecord(raw.general) ? raw.general : raw;
+  const position = parseOverlayPosition(general.overlayPosition ?? general.position);
+  const notchStyle = parseNotchStyle(general.notchStyle);
+  const alwaysVisible =
+    typeof general.overlayAlwaysVisible === 'boolean'
+      ? general.overlayAlwaysVisible
+      : typeof general.showIdle === 'boolean'
+        ? general.showIdle
+        : undefined;
+
+  if (position === undefined && notchStyle === undefined && alwaysVisible === undefined) {
+    return null;
+  }
+  return { position, notchStyle, alwaysVisible };
+}
+
 function clamp01(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return 0;
@@ -155,10 +328,25 @@ function formatDuration(durationMs: number): string {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
 }
 
+function formatTranscriptPreview(text: string | undefined): string {
+  const trimmed = text?.trim() ?? '';
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.length <= MAX_TRANSCRIPT_PREVIEW_CHARS) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_TRANSCRIPT_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
+
+/**
+ * Wispr Flow bell-curve envelope for symmetric center-weighted waveform bars.
+ */
 function getBellEnvelope(index: number, count: number): number {
   if (count <= 1) return 1;
-  const normalized = (index + 0.5) / count;
-  return 0.42 + 0.58 * Math.sin(Math.PI * normalized);
+  const center = (count - 1) / 2;
+  const distFromCenter = index - center;
+  return Math.max(MIN_BAR_SCALE, 1 - (distFromCenter * distFromCenter) / 48);
 }
 
 function extractLevelArray(raw: Record<string, unknown>): number[] | undefined {
@@ -248,7 +436,7 @@ function parseOverlayPayload(raw: unknown): Partial<OverlayState> | null {
   return Object.keys(next).length > 0 ? next : null;
 }
 
-function computeBarScales(
+function computeRawBarScales(
   barCount: number,
   status: OverlayStatus,
   level: number | undefined,
@@ -286,12 +474,48 @@ function computeBarScales(
   return null;
 }
 
+function computeFrozenFallbackScales(barCount: number): number[] {
+  return Array.from({ length: barCount }, (_, i) => {
+    const envelope = getBellEnvelope(i, barCount);
+    return MIN_BAR_SCALE + 0.54 * envelope;
+  });
+}
+
+/** Crisp 14×14px 8-spoke rotating SVG spinner in mint (#c2eae0). */
+function CheckingSpinnerIcon(): React.ReactElement {
+  return (
+    <svg
+      className="of-spinner of-spinner--svg"
+      width="14"
+      height="14"
+      viewBox="0 0 14 14"
+      fill="none"
+      aria-hidden="true"
+    >
+      {SPINNER_SPOKE_ANGLES.map((angle, idx) => (
+        <line
+          key={angle}
+          x1="7"
+          y1="1.35"
+          x2="7"
+          y2="4.05"
+          stroke="#c2eae0"
+          strokeWidth="1.55"
+          strokeLinecap="round"
+          strokeOpacity={SPINNER_SPOKE_OPACITIES[idx]}
+          transform={`rotate(${angle} 7 7)`}
+        />
+      ))}
+    </svg>
+  );
+}
+
 function StatusGlyph({ status }: { status: OverlayStatus }): React.ReactElement {
   switch (status) {
     case 'listening':
       return <span className="of-live-dot" aria-hidden="true" />;
     case 'transcribing':
-      return <span className="of-spinner" aria-hidden="true" />;
+      return <CheckingSpinnerIcon />;
     case 'done':
       return (
         <svg
@@ -299,7 +523,7 @@ function StatusGlyph({ status }: { status: OverlayStatus }): React.ReactElement 
           viewBox="0 0 16 16"
           fill="none"
           stroke="currentColor"
-          strokeWidth="2"
+          strokeWidth="2.1"
           strokeLinecap="round"
           strokeLinejoin="round"
           aria-hidden="true"
@@ -361,14 +585,20 @@ function CloseIcon(): React.ReactElement {
 }
 
 /**
- * Floating pill UI for Open Flow dictation states:
- * `listening` (live animated waveform), `transcribing`, `done`, `error`, and `idle`.
+ * Transcription Notch & Floating Pill UI for Open Flow dictation states:
+ * - `idle` (sleek resting notch tab or hidden)
+ * - `listening` (live 10-bar bell-curve EMA waveform + timer + cancel)
+ * - `transcribing` (frozen dimmed waveform + 14×14px 8-spoke mint spinner + "Checking text…")
+ * - `done` ("Checked ✓" badge + 72-char preview before morphing back to resting)
+ * - `error` (coral/amber alert with Retry & Dismiss)
  */
 export function OverlayApp({
   state: controlledState,
   initialState,
+  position: controlledPosition,
+  notchStyle: controlledNotchStyle,
   barCount: rawBarCount,
-  showIdle = false,
+  showIdle: controlledShowIdle,
   onCancel,
   onRetry,
   onDismiss,
@@ -378,16 +608,98 @@ export function OverlayApp({
   const [internalState, setInternalState] = useState<OverlayState>(
     () => initialState ?? DEFAULT_STATE,
   );
+  const [hydratedPosition, setHydratedPosition] = useState<OverlayPosition>('top');
+  const [hydratedNotchStyle, setHydratedNotchStyle] = useState<NotchStyle | undefined>(undefined);
+  const [hydratedAlwaysVisible, setHydratedAlwaysVisible] = useState<boolean>(false);
+
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [phaseStep, setPhaseStep] = useState<number>(0);
+
   const listenStartedAtRef = useRef<number | null>(null);
+  const emaScalesRef = useRef<number[] | null>(null);
+  const frozenScalesRef = useRef<number[] | null>(null);
+  const lastRawScalesRef = useRef<number[] | null>(null);
+  const doneLingerUntilRef = useRef<number>(0);
+  const doneTimerRef = useRef<number | null>(null);
+  const isInteractiveRef = useRef<boolean>(false);
+  const audioSettingsRef = useRef<HydratedAudioSettings>({});
+  const barCountRef = useRef<number>(barCount);
+  barCountRef.current = barCount;
+
+  const isElectronMac = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const bridge = (window as unknown as WindowWithBridges).openflow;
+    return Boolean(bridge && bridge.isWebShim !== true && bridge.platform === 'darwin');
+  }, []);
 
   const activeState = controlledState ?? internalState;
-  const { status, level, levels, durationMs, startedAt, transcript, errorMessage, modeLabel } = activeState;
+  const { status, level, levels, durationMs, startedAt, transcript, errorMessage, modeLabel } =
+    activeState;
   const isUncontrolled = controlledState === undefined;
+
+  const activePosition: OverlayPosition = controlledPosition ?? hydratedPosition;
+  const activeNotchStyle: NotchStyle =
+    controlledNotchStyle ?? hydratedNotchStyle ?? (activePosition === 'top' ? 'notch' : 'pill');
+  const showIdle = controlledShowIdle ?? hydratedAlwaysVisible;
+
+  const setOverlayInteractive = useCallback((interactive: boolean) => {
+    if (typeof window === 'undefined') return;
+    if (isInteractiveRef.current === interactive) return;
+    isInteractiveRef.current = interactive;
+
+    const bridge = (window as unknown as WindowWithBridges).openflow;
+    if (!bridge) return;
+
+    try {
+      if (typeof bridge.overlay?.setInteractive === 'function') {
+        void Promise.resolve(bridge.overlay.setInteractive(interactive)).catch(() => undefined);
+      } else if (typeof bridge.invoke === 'function') {
+        void Promise.resolve(
+          bridge.invoke(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, interactive),
+        ).catch(() => undefined);
+      }
+    } catch {
+      // Ignore unauthorized or partial-mock invoke errors in unit tests.
+    }
+  }, []);
+
+  const handlePillMouseEnter = useCallback(() => {
+    if (status === 'idle' && !showIdle) return;
+    setOverlayInteractive(true);
+  }, [setOverlayInteractive, showIdle, status]);
+
+  const handlePillMouseLeave = useCallback(() => {
+    setOverlayInteractive(false);
+  }, [setOverlayInteractive]);
+
+  // Always release click-through when entering idle state so a hidden or shrunk pill never traps clicks.
+  useEffect(() => {
+    if (status === 'idle') {
+      setOverlayInteractive(false);
+    }
+  }, [setOverlayInteractive, status]);
+
+  // Reset overlay mouse pass-through on blur or unmount.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onBlur = () => setOverlayInteractive(false);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      setOverlayInteractive(false);
+    };
+  }, [setOverlayInteractive]);
+
   const canCancel = Boolean(onCancel) || isUncontrolled;
   const canRetry = Boolean(onRetry) || isUncontrolled;
   const canDismiss = Boolean(onDismiss) || isUncontrolled;
+
+  const clearDoneTimer = useCallback(() => {
+    if (doneTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(doneTimerRef.current);
+      doneTimerRef.current = null;
+    }
+  }, []);
 
   const applyPatch = useCallback((patch: Partial<OverlayState>) => {
     setInternalState((prev) => {
@@ -431,6 +743,99 @@ export function OverlayApp({
     });
   }, []);
 
+  // Auto-hydrate overlay position & notch style from settings when uncontrolled.
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    if (
+      controlledPosition !== undefined &&
+      controlledNotchStyle !== undefined &&
+      controlledShowIdle !== undefined
+    ) {
+      return undefined;
+    }
+
+    const win = window as unknown as WindowWithBridges;
+    const cleanups: Unsubscribe[] = [];
+    let isMounted = true;
+
+    const handleSettingsPayload = (payload: unknown) => {
+      if (!isMounted) return;
+      const audioParsed = parseAudioSettingsPayload(payload);
+      if (audioParsed) {
+        audioSettingsRef.current = { ...audioSettingsRef.current, ...audioParsed };
+      }
+      const parsed = parseSettingsPayload(payload);
+      if (!parsed) return;
+      if (parsed.position !== undefined) {
+        setHydratedPosition(parsed.position);
+      }
+      if (parsed.notchStyle !== undefined) {
+        setHydratedNotchStyle(parsed.notchStyle);
+      }
+      if (parsed.alwaysVisible !== undefined) {
+        setHydratedAlwaysVisible(parsed.alwaysVisible);
+      }
+    };
+
+    const registerSettingsBridge = (bridge: OverlayPreloadBridge | undefined) => {
+      if (!bridge) return;
+
+      const unsubDirect = bridge.onSettingsChanged?.(handleSettingsPayload);
+      if (typeof unsubDirect === 'function') cleanups.push(unsubDirect);
+
+      if (typeof bridge.on === 'function') {
+        try {
+          const unsubEvt = bridge.on('event:settings-changed', handleSettingsPayload);
+          if (typeof unsubEvt === 'function') cleanups.push(unsubEvt);
+        } catch {
+          // Ignore unauthorized channel errors in partial mocks.
+        }
+      } else if (bridge.events?.onSettingsChanged) {
+        const unsubEvt = bridge.events.onSettingsChanged(handleSettingsPayload);
+        if (typeof unsubEvt === 'function') cleanups.push(unsubEvt);
+      }
+
+      if (typeof bridge.settings?.get === 'function') {
+        void Promise.resolve(bridge.settings.get())
+          .then(handleSettingsPayload)
+          .catch(() => undefined);
+      } else if (typeof bridge.invoke === 'function') {
+        void Promise.resolve(bridge.invoke('settings:get'))
+          .then(handleSettingsPayload)
+          .catch(() => undefined);
+      }
+    };
+
+    registerSettingsBridge(win.openflow);
+    registerSettingsBridge(win.openFlow);
+    registerSettingsBridge(win.openFlowOverlay);
+    registerSettingsBridge(win.electronAPI);
+
+    const onCustomSettingsEvent = (event: Event) => {
+      if (event instanceof CustomEvent) {
+        handleSettingsPayload(event.detail);
+      }
+    };
+    const onWindowSettingsMessage = (event: MessageEvent<unknown>) => {
+      if (!isRecord(event.data)) return;
+      if (event.data.type === 'open-flow:settings-changed') {
+        handleSettingsPayload(event.data.payload ?? event.data);
+      }
+    };
+
+    window.addEventListener('open-flow:settings-changed', onCustomSettingsEvent);
+    window.addEventListener('message', onWindowSettingsMessage);
+
+    return () => {
+      isMounted = false;
+      cleanups.forEach((fn) => fn());
+      window.removeEventListener('open-flow:settings-changed', onCustomSettingsEvent);
+      window.removeEventListener('message', onWindowSettingsMessage);
+    };
+  }, [controlledNotchStyle, controlledPosition, controlledShowIdle]);
+
   // Subscribe to Electron preload bridges (`window.openflow`, etc.) and DOM events when uncontrolled.
   useEffect(() => {
     if (controlledState !== undefined || typeof window === 'undefined') {
@@ -444,9 +849,34 @@ export function OverlayApp({
     const handleStatePayload = (payload: unknown) => {
       if (!isMounted) return;
       const parsed = parseOverlayPayload(payload);
-      if (parsed) {
-        applyPatch(parsed);
+      if (!parsed) return;
+
+      // When main emits `idle` with `lastTranscript` milliseconds after `transcript-created`,
+      // keep the "Checked ✓" confirmation visible briefly before auto-morphing back to resting.
+      if (
+        parsed.status === 'idle' &&
+        doneLingerUntilRef.current > Date.now() &&
+        isRecord(payload) &&
+        isRecord(payload.lastTranscript)
+      ) {
+        const text =
+          typeof payload.lastTranscript.formattedText === 'string'
+            ? payload.lastTranscript.formattedText
+            : undefined;
+        if (text) {
+          applyPatch({ status: 'done', transcript: text });
+        }
+        return;
       }
+
+      if (parsed.status && parsed.status !== 'done') {
+        doneLingerUntilRef.current = 0;
+        clearDoneTimer();
+      } else if (parsed.status === 'done') {
+        doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
+      }
+
+      applyPatch(parsed);
     };
 
     const handleLevelPayload = (payload: unknown) => {
@@ -464,6 +894,20 @@ export function OverlayApp({
         if (parsed) {
           applyPatch(parsed);
         }
+      }
+    };
+
+    const handleTranscriptCreated = (item: unknown) => {
+      if (!isMounted || !isRecord(item)) return;
+      const text =
+        typeof item.formattedText === 'string' && item.formattedText.length > 0
+          ? item.formattedText
+          : typeof item.rawText === 'string'
+            ? item.rawText
+            : undefined;
+      if (text) {
+        doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
+        applyPatch({ status: 'done', transcript: text });
       }
     };
 
@@ -493,6 +937,7 @@ export function OverlayApp({
           if (!isMounted || !isRecord(event)) return;
           const text = typeof event.text === 'string' ? event.text : undefined;
           if (event.isFinal === true) {
+            doneLingerUntilRef.current = Date.now() + DONE_AUTO_MORPH_MS;
             applyPatch({ status: 'done', ...(text !== undefined ? { transcript: text } : {}) });
           } else if (text) {
             applyPatch({ transcript: text });
@@ -502,6 +947,8 @@ export function OverlayApp({
 
         const unsubDictError = bridge.dictation.onError?.((err) => {
           if (!isMounted) return;
+          doneLingerUntilRef.current = 0;
+          clearDoneTimer();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           } else if (typeof err === 'string') {
@@ -530,22 +977,13 @@ export function OverlayApp({
         });
         if (typeof unsubEvtPartial === 'function') cleanups.push(unsubEvtPartial);
 
-        const unsubEvtCreated = bridge.on('event:transcript-created', (item) => {
-          if (!isMounted || !isRecord(item)) return;
-          const text =
-            typeof item.formattedText === 'string' && item.formattedText.length > 0
-              ? item.formattedText
-              : typeof item.rawText === 'string'
-                ? item.rawText
-                : undefined;
-          if (text) {
-            applyPatch({ transcript: text });
-          }
-        });
+        const unsubEvtCreated = bridge.on('event:transcript-created', handleTranscriptCreated);
         if (typeof unsubEvtCreated === 'function') cleanups.push(unsubEvtCreated);
 
         const unsubEvtErr = bridge.on('event:error', (err) => {
           if (!isMounted) return;
+          doneLingerUntilRef.current = 0;
+          clearDoneTimer();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           }
@@ -566,22 +1004,13 @@ export function OverlayApp({
         });
         if (typeof unsubEvtPartial === 'function') cleanups.push(unsubEvtPartial);
 
-        const unsubEvtCreated = bridge.events.onTranscriptCreated?.((item) => {
-          if (!isMounted || !isRecord(item)) return;
-          const text =
-            typeof item.formattedText === 'string' && item.formattedText.length > 0
-              ? item.formattedText
-              : typeof item.rawText === 'string'
-                ? item.rawText
-                : undefined;
-          if (text) {
-            applyPatch({ transcript: text });
-          }
-        });
+        const unsubEvtCreated = bridge.events.onTranscriptCreated?.(handleTranscriptCreated);
         if (typeof unsubEvtCreated === 'function') cleanups.push(unsubEvtCreated);
 
         const unsubEvtErr = bridge.events.onError?.((err) => {
           if (!isMounted) return;
+          doneLingerUntilRef.current = 0;
+          clearDoneTimer();
           if (isRecord(err) && typeof err.message === 'string') {
             applyPatch({ status: 'error', errorMessage: err.message });
           }
@@ -668,7 +1097,424 @@ export function OverlayApp({
       window.removeEventListener('open-flow:audio-level', onCustomLevelEvent);
       window.removeEventListener('message', onWindowMessage);
     };
+  }, [applyPatch, clearDoneTimer, controlledState]);
+
+  // Electron global audio capture: the Overlay window stays alive in the background,
+  // so it captures 16kHz mono PCM on `event:recording-start`, streams chunks to main
+  // via `audio:chunk`, drives the live 10-bar notch waveform, and releases the mic
+  // cleanly on `event:recording-stop` (or unmount). Disabled in web-shim & jsdom tests.
+  useEffect(() => {
+    if (controlledState !== undefined || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const win = window as unknown as WindowWithBridges;
+    const bridge = win.openflow;
+    if (!bridge || bridge.isWebShim === true) {
+      return undefined;
+    }
+
+    const sendAudioChunk =
+      typeof bridge.audio?.sendChunk === 'function'
+        ? (chunk: AudioChunk) => bridge.audio!.sendChunk!(chunk)
+        : typeof bridge.send === 'function'
+          ? (chunk: AudioChunk) => bridge.send!(IPC_CHANNELS.AUDIO_CHUNK, chunk)
+          : null;
+
+    if (!sendAudioChunk) {
+      return undefined;
+    }
+
+    let isMounted = true;
+    let captureSessionId = 0;
+    let captureActive = false;
+    let activeStream: MediaStream | null = null;
+    let activeContext: AudioContext | null = null;
+    let activeSource: MediaStreamAudioSourceNode | null = null;
+    let activeAnalyser: AnalyserNode | null = null;
+    let activeWorklet: AudioWorkletNode | null = null;
+    let activeProcessor: ScriptProcessorNode | null = null;
+    let activeSilentGain: GainNode | null = null;
+    let activeWorkletBlobUrl: string | null = null;
+
+    const releaseAudioResources = () => {
+      if (activeWorklet) {
+        try {
+          activeWorklet.port.onmessage = null;
+          activeWorklet.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        activeWorklet = null;
+      }
+
+      if (activeWorkletBlobUrl) {
+        try {
+          URL.revokeObjectURL(activeWorkletBlobUrl);
+        } catch {
+          // Ignore blob URL cleanup errors.
+        }
+        activeWorkletBlobUrl = null;
+      }
+
+      if (activeProcessor) {
+        try {
+          activeProcessor.onaudioprocess = null;
+          activeProcessor.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        activeProcessor = null;
+      }
+
+      if (activeAnalyser) {
+        try {
+          activeAnalyser.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        activeAnalyser = null;
+      }
+
+      if (activeSource) {
+        try {
+          activeSource.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        activeSource = null;
+      }
+
+      if (activeSilentGain) {
+        try {
+          activeSilentGain.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        activeSilentGain = null;
+      }
+
+      if (activeStream) {
+        for (const track of activeStream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        activeStream = null;
+      }
+
+      if (activeContext) {
+        const ctxToClose = activeContext;
+        activeContext = null;
+        if (ctxToClose.state !== 'closed') {
+          void ctxToClose.close().catch(() => undefined);
+        }
+      }
+    };
+
+    const stopCapture = () => {
+      captureSessionId += 1;
+      captureActive = false;
+      releaseAudioResources();
+    };
+
+    const startCapture = async () => {
+      if (!isMounted || !isAudioRecordingSupported()) {
+        return;
+      }
+
+      stopCapture();
+      captureActive = true;
+      const sessionId = captureSessionId;
+
+      const AudioCtx = getAudioContextConstructor();
+      if (!AudioCtx) {
+        captureActive = false;
+        return;
+      }
+
+      const audioPrefs = audioSettingsRef.current;
+      const preferredDeviceId =
+        audioPrefs.inputDeviceId && audioPrefs.inputDeviceId !== 'default'
+          ? audioPrefs.inputDeviceId
+          : undefined;
+
+      const baseConstraints: MediaTrackConstraints = {
+        channelCount: 1,
+        echoCancellation: audioPrefs.echoCancellation ?? true,
+        noiseSuppression: audioPrefs.noiseSuppression ?? true,
+        autoGainControl: audioPrefs.autoGainControl ?? true,
+        ...(preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : {}),
+      };
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: baseConstraints,
+          video: false,
+        });
+      } catch (firstErr) {
+        if (preferredDeviceId) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: { channelCount: 1 },
+              video: false,
+            });
+          } catch (fallbackErr) {
+            if (isMounted && sessionId === captureSessionId) {
+              const message =
+                fallbackErr instanceof Error
+                  ? fallbackErr.message
+                  : 'Microphone access failed.';
+              applyPatch({ status: 'error', errorMessage: message });
+            }
+            return;
+          }
+        } else {
+          if (isMounted && sessionId === captureSessionId) {
+            const message =
+              firstErr instanceof Error ? firstErr.message : 'Microphone access failed.';
+            applyPatch({ status: 'error', errorMessage: message });
+          }
+          return;
+        }
+      }
+
+      if (!isMounted || sessionId !== captureSessionId) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        return;
+      }
+
+      activeStream = stream;
+
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: CAPTURE_SAMPLE_RATE });
+      } catch {
+        ctx = new AudioCtx();
+      }
+      activeContext = ctx;
+
+      try {
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+      } catch {
+        // Proceed if resume rejects; audio graph setup below will catch unusable contexts.
+      }
+
+      if (!isMounted || sessionId !== captureSessionId) {
+        releaseAudioResources();
+        return;
+      }
+
+      try {
+        const source = ctx.createMediaStreamSource(stream);
+        activeSource = source;
+
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        activeAnalyser = analyser;
+        source.connect(analyser);
+
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        silentGain.connect(ctx.destination);
+        activeSilentGain = silentGain;
+
+        const scratchTime = new Float32Array(analyser.fftSize);
+        const scratchFreq = new Uint8Array(analyser.frequencyBinCount);
+        let sequence = 0;
+
+        const handleMonoSamples = (monoSamples: Float32Array) => {
+          if (!isMounted || sessionId !== captureSessionId || monoSamples.length === 0) {
+            return;
+          }
+
+          const sourceRate = ctx.sampleRate || CAPTURE_SAMPLE_RATE;
+          const resampled =
+            sourceRate === CAPTURE_SAMPLE_RATE
+              ? monoSamples
+              : resamplePcm(monoSamples, sourceRate, CAPTURE_SAMPLE_RATE);
+
+          const pcmBytes = float32ToPcmS16Le(resampled);
+          const targetBars = barCountRef.current;
+          const timeStats = computeWaveformFromTimeDomain(resampled, targetBars);
+          const analyserStats = activeAnalyser
+            ? computeWaveformFromAnalyser(activeAnalyser, targetBars, scratchTime, scratchFreq)
+            : null;
+          const rmsLevel = analyserStats
+            ? Math.max(timeStats.rms, analyserStats.rms)
+            : timeStats.rms;
+          const visualLevel = clamp01(Math.max(rmsLevel * 3.2, timeStats.peak * 0.85));
+          const bars =
+            analyserStats && analyserStats.bars.some((v) => v > 0)
+              ? analyserStats.bars
+              : timeStats.bars.map((v) => clamp01(v * 3.5));
+
+          const chunk: AudioChunk = {
+            data: pcmBytes,
+            sampleRate: CAPTURE_SAMPLE_RATE,
+            channels: 1,
+            format: 'pcm_s16le',
+            sequence: sequence++,
+            timestamp: Date.now(),
+            durationMs: Math.max(1, Math.round((resampled.length / CAPTURE_SAMPLE_RATE) * 1000)),
+            rmsLevel,
+            isSpeech: rmsLevel >= CAPTURE_SILENCE_RMS_THRESHOLD,
+            isFinal: false,
+          };
+
+          try {
+            sendAudioChunk(chunk);
+          } catch {
+            // Ignore IPC send errors if window is tearing down.
+          }
+
+          setInternalState((prev) =>
+            prev.status === 'listening'
+              ? { ...prev, level: visualLevel, levels: bars }
+              : prev,
+          );
+        };
+
+        let attachedWorklet = false;
+        if (
+          typeof AudioWorkletNode !== 'undefined' &&
+          ctx.audioWorklet &&
+          typeof URL?.createObjectURL === 'function'
+        ) {
+          try {
+            const workletBlob = new Blob([OVERLAY_PCM_WORKLET_SOURCE], {
+              type: 'application/javascript',
+            });
+            const workletUrl = URL.createObjectURL(workletBlob);
+            activeWorkletBlobUrl = workletUrl;
+            await ctx.audioWorklet.addModule(workletUrl);
+
+            if (!isMounted || sessionId !== captureSessionId) {
+              releaseAudioResources();
+              return;
+            }
+
+            const batchFrames = ctx.sampleRate > 24_000 ? 2048 : 1024;
+            const workletNode = new AudioWorkletNode(ctx, OVERLAY_WORKLET_PROCESSOR_NAME, {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+              processorOptions: { batchFrames },
+            });
+            workletNode.port.onmessage = (event: MessageEvent) => {
+              const payload = event.data as
+                | { type?: string; samples?: Float32Array }
+                | undefined;
+              if (payload?.type === 'samples' && payload.samples instanceof Float32Array) {
+                handleMonoSamples(payload.samples);
+              }
+            };
+            source.connect(workletNode);
+            workletNode.connect(silentGain);
+            activeWorklet = workletNode;
+            attachedWorklet = true;
+          } catch {
+            if (activeWorkletBlobUrl) {
+              try {
+                URL.revokeObjectURL(activeWorkletBlobUrl);
+              } catch {
+                // Ignore cleanup error.
+              }
+              activeWorkletBlobUrl = null;
+            }
+          }
+        }
+
+        if (!attachedWorklet) {
+          const processor = ctx.createScriptProcessor(2048, 1, 1);
+          processor.onaudioprocess = (event: AudioProcessingEvent) => {
+            if (!isMounted || sessionId !== captureSessionId) return;
+            const ch0 = event.inputBuffer.getChannelData(0);
+            handleMonoSamples(new Float32Array(ch0));
+          };
+          source.connect(processor);
+          processor.connect(silentGain);
+          activeProcessor = processor;
+        }
+      } catch (err) {
+        releaseAudioResources();
+        if (isMounted && sessionId === captureSessionId) {
+          const message = err instanceof Error ? err.message : 'Audio capture failed.';
+          applyPatch({ status: 'error', errorMessage: message });
+        }
+      }
+    };
+
+    const cleanups: Unsubscribe[] = [];
+
+    const onRecordingStart = () => {
+      void startCapture();
+    };
+    const onRecordingStop = () => {
+      stopCapture();
+    };
+    const onStateChanged = (payload: unknown) => {
+      if (isRecord(payload) && payload.isRecording === false && captureActive) {
+        stopCapture();
+      }
+    };
+
+    if (typeof bridge.on === 'function') {
+      try {
+        const unsubStart = bridge.on(IPC_CHANNELS.EVENT_RECORDING_START, onRecordingStart);
+        if (typeof unsubStart === 'function') cleanups.push(unsubStart);
+        const unsubStop = bridge.on(IPC_CHANNELS.EVENT_RECORDING_STOP, onRecordingStop);
+        if (typeof unsubStop === 'function') cleanups.push(unsubStop);
+        const unsubState = bridge.on(IPC_CHANNELS.EVENT_STATE_CHANGED, onStateChanged);
+        if (typeof unsubState === 'function') cleanups.push(unsubState);
+      } catch {
+        // Ignore unauthorized channel errors in partial mocks.
+      }
+    } else if (bridge.events) {
+      const unsubStart = bridge.events.onRecordingStart?.(onRecordingStart);
+      if (typeof unsubStart === 'function') cleanups.push(unsubStart);
+      const unsubStop = bridge.events.onRecordingStop?.(onRecordingStop);
+      if (typeof unsubStop === 'function') cleanups.push(unsubStop);
+      const unsubState = bridge.events.onStateChanged?.(onStateChanged);
+      if (typeof unsubState === 'function') cleanups.push(unsubState);
+    }
+
+    return () => {
+      isMounted = false;
+      cleanups.forEach((fn) => fn());
+      stopCapture();
+    };
   }, [applyPatch, controlledState]);
+
+  // Auto-morph from "done" ("Checked ✓") back to resting "idle" after a brief moment in uncontrolled mode.
+  useEffect(() => {
+    clearDoneTimer();
+    if (!isUncontrolled || status !== 'done' || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    doneTimerRef.current = window.setTimeout(() => {
+      doneTimerRef.current = null;
+      doneLingerUntilRef.current = 0;
+      setInternalState((prev) => (prev.status === 'done' ? { status: 'idle' } : prev));
+    }, DONE_AUTO_MORPH_MS);
+
+    return () => {
+      clearDoneTimer();
+    };
+  }, [clearDoneTimer, isUncontrolled, status, transcript]);
 
   // Advance wave phase slightly whenever scalar level updates arrive.
   useEffect(() => {
@@ -688,14 +1534,17 @@ export function OverlayApp({
       return undefined;
     }
 
-    const anchor = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : Date.now();
+    const anchor =
+      typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : Date.now();
     listenStartedAtRef.current = anchor;
     setElapsedMs(Math.max(0, Date.now() - anchor));
 
     const timer = window.setInterval(() => {
       if (listenStartedAtRef.current === null) return;
       const nextMs = Math.max(0, Date.now() - listenStartedAtRef.current);
-      setElapsedMs((prev) => (Math.floor(prev / 1000) === Math.floor(nextMs / 1000) ? prev : nextMs));
+      setElapsedMs((prev) =>
+        Math.floor(prev / 1000) === Math.floor(nextMs / 1000) ? prev : nextMs,
+      );
     }, 250);
 
     return () => {
@@ -705,6 +1554,9 @@ export function OverlayApp({
 
   const invokeAction = useCallback(
     (action: 'cancel' | 'retry' | 'dismiss') => {
+      doneLingerUntilRef.current = 0;
+      clearDoneTimer();
+
       if (action === 'cancel' && onCancel) {
         onCancel();
         return;
@@ -776,10 +1628,10 @@ export function OverlayApp({
         applyPatch({ status: 'idle' });
       }
     },
-    [applyPatch, isUncontrolled, onCancel, onDismiss, onRetry],
+    [applyPatch, clearDoneTimer, isUncontrolled, onCancel, onDismiss, onRetry],
   );
 
-  // Allow Escape to cancel listening or dismiss errors.
+  // Allow Escape to cancel listening or dismiss errors/done.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -794,24 +1646,57 @@ export function OverlayApp({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [canCancel, canDismiss, invokeAction, status]);
 
-  const barScales = useMemo(
-    () => computeBarScales(barCount, status, level, levels, phaseStep),
+  // Compute raw target bar scales while listening, then apply Wispr EMA (0.85 * prev + 0.15 * next).
+  const rawBarScales = useMemo(
+    () => computeRawBarScales(barCount, status, level, levels, phaseStep),
     [barCount, status, level, levels, phaseStep],
   );
 
-  const isAmbientListening = status === 'listening' && barScales === null;
+  let activeBarScales: number[] | null = null;
+  if (status === 'listening') {
+    if (rawBarScales) {
+      if (lastRawScalesRef.current !== rawBarScales) {
+        const prev = emaScalesRef.current;
+        const smoothed =
+          prev && prev.length === barCount
+            ? rawBarScales.map((nextVal, i) => EMA_PREV_WEIGHT * prev[i] + EMA_NEXT_WEIGHT * nextVal)
+            : rawBarScales;
+        emaScalesRef.current = smoothed;
+        frozenScalesRef.current = smoothed;
+        lastRawScalesRef.current = rawBarScales;
+      }
+      activeBarScales = emaScalesRef.current ?? rawBarScales;
+    } else {
+      emaScalesRef.current = null;
+      lastRawScalesRef.current = null;
+      activeBarScales = null;
+    }
+  } else if (status === 'transcribing') {
+    // Freeze the last listening bar heights (or deterministic bell-curve silhouette) dimmed at 0.38.
+    activeBarScales =
+      frozenScalesRef.current && frozenScalesRef.current.length === barCount
+        ? frozenScalesRef.current
+        : computeFrozenFallbackScales(barCount);
+  } else {
+    emaScalesRef.current = null;
+    lastRawScalesRef.current = null;
+    activeBarScales = null;
+  }
+
+  const isAmbientListening = status === 'listening' && activeBarScales === null;
   const shownDurationMs = typeof durationMs === 'number' ? durationMs : elapsedMs;
+  const transcriptPreview = useMemo(() => formatTranscriptPreview(transcript), [transcript]);
+  const fullTranscriptTrimmed = transcript?.trim() ?? '';
+  const customModeLabel = modeLabel?.trim() ?? '';
 
   const statusText = useMemo(() => {
     switch (status) {
       case 'listening':
-        return modeLabel?.trim() || 'Listening';
+        return customModeLabel || 'Listening';
       case 'transcribing':
-        return 'Transcribing…';
-      case 'done': {
-        const trimmed = transcript?.trim();
-        return trimmed ? trimmed : 'Done';
-      }
+        return 'Checking text…';
+      case 'done':
+        return transcriptPreview ? `Checked — ${transcriptPreview}` : 'Checked';
       case 'error': {
         const trimmed = errorMessage?.trim();
         return trimmed ? trimmed : 'Transcription failed';
@@ -820,12 +1705,17 @@ export function OverlayApp({
       default:
         return 'Ready';
     }
-  }, [errorMessage, modeLabel, status, transcript]);
+  }, [customModeLabel, errorMessage, status, transcriptPreview]);
+
+  const hasActions =
+    (status === 'listening' && canCancel) ||
+    (status === 'error' && (canRetry || canDismiss));
 
   const pillClasses = [
     'of-pill',
     `of-pill--${status}`,
     status === 'idle' && showIdle ? 'of-pill--visible' : '',
+    hasActions ? 'of-pill--has-actions' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -834,6 +1724,7 @@ export function OverlayApp({
     'of-waveform',
     `of-waveform--${status}`,
     isAmbientListening ? 'of-waveform--ambient' : '',
+    status === 'transcribing' ? 'of-waveform--frozen' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -841,93 +1732,145 @@ export function OverlayApp({
   const rootClasses = ['of-overlay-root', className].filter(Boolean).join(' ');
 
   return (
-    <div className={rootClasses}>
+    <div
+      className={rootClasses}
+      data-bar-position={activePosition}
+      data-notch-style={activeNotchStyle}
+      data-electron-mac={isElectronMac ? 'true' : undefined}
+    >
       <div
         className={pillClasses}
         data-state={status}
+        data-bar-position={activePosition}
+        data-notch-style={activeNotchStyle}
         role="status"
         aria-hidden={status === 'idle' && !showIdle}
         aria-live={status === 'error' ? 'assertive' : 'polite'}
         aria-label={`Dictation status: ${statusText}`}
+        onMouseEnter={handlePillMouseEnter}
+        onMouseLeave={handlePillMouseLeave}
       >
-        <span className={`of-status-badge of-status-badge--${status}`}>
-          <StatusGlyph status={status} />
-        </span>
+        {status === 'idle' && <span className="of-resting-indicator" aria-hidden="true" />}
 
-        {(status === 'listening' || status === 'transcribing' || (status === 'idle' && showIdle)) && (
-          <div className={waveformClasses} aria-hidden="true">
-            {Array.from({ length: barCount }, (_, index) => {
-              const envelope = getBellEnvelope(index, barCount);
-              const delayMs =
-                status === 'transcribing'
-                  ? index * 55
-                  : Math.round(Math.abs(index - (barCount - 1) / 2) * 80);
+        {status === 'listening' && (
+          <>
+            <span className="of-status-badge of-status-badge--listening">
+              <StatusGlyph status="listening" />
+            </span>
 
-              const barStyle = {
-                '--bar-envelope': envelope.toFixed(3),
-                '--bar-delay': `${delayMs}ms`,
-                ...(barScales ? { '--bar-scale': barScales[index].toFixed(3) } : {}),
-              } as React.CSSProperties;
+            <div className={waveformClasses} aria-hidden="true">
+              {Array.from({ length: barCount }, (_, index) => {
+                const envelope = getBellEnvelope(index, barCount);
+                const delayMs = Math.round(Math.abs(index - (barCount - 1) / 2) * 75);
+                const barStyle = {
+                  '--bar-envelope': envelope.toFixed(3),
+                  '--bar-delay': `${delayMs}ms`,
+                  ...(activeBarScales ? { '--bar-scale': activeBarScales[index].toFixed(3) } : {}),
+                } as React.CSSProperties;
 
-              return <span key={index} className="of-wave-bar" style={barStyle} />;
-            })}
+                return <span key={index} className="of-wave-bar" style={barStyle} />;
+              })}
+            </div>
+
+            <div className="of-content of-content--listening">
+              {customModeLabel && (
+                <span className="of-label of-label--mode" title={customModeLabel}>
+                  {customModeLabel}
+                </span>
+              )}
+              <span className="of-timer" aria-label="Recording duration">
+                {formatDuration(shownDurationMs)}
+              </span>
+            </div>
+
+            {canCancel && (
+              <button
+                type="button"
+                className="of-action-btn of-action-btn--icon"
+                onClick={() => invokeAction('cancel')}
+                aria-label="Cancel dictation"
+                title="Cancel (Esc)"
+              >
+                <CloseIcon />
+              </button>
+            )}
+          </>
+        )}
+
+        {status === 'transcribing' && (
+          <>
+            <div className={waveformClasses} aria-hidden="true">
+              {Array.from({ length: barCount }, (_, index) => {
+                const envelope = getBellEnvelope(index, barCount);
+                const barStyle = {
+                  '--bar-envelope': envelope.toFixed(3),
+                  '--bar-scale': (activeBarScales?.[index] ?? envelope).toFixed(3),
+                } as React.CSSProperties;
+
+                return <span key={index} className="of-wave-bar" style={barStyle} />;
+              })}
+            </div>
+
+            <div className="of-checking-group">
+              <span className="of-status-badge of-status-badge--transcribing">
+                <StatusGlyph status="transcribing" />
+              </span>
+              <span className="of-label of-label--checking" title="Checking text…">
+                Checking text…
+              </span>
+            </div>
+          </>
+        )}
+
+        {status === 'done' && (
+          <div className="of-done-group">
+            <span className="of-checked-badge">Checked ✓</span>
+            {transcriptPreview && (
+              <span
+                className="of-label of-transcript-preview"
+                title={fullTranscriptTrimmed}
+              >
+                {transcriptPreview}
+              </span>
+            )}
           </div>
         )}
 
-        <div className="of-content">
-          <span
-            className={[
-              'of-label',
-              status === 'transcribing' ? 'of-label--muted' : '',
-              status === 'error' ? 'of-label--error' : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            title={statusText}
-          >
-            {statusText}
-          </span>
-
-          {status === 'listening' && (
-            <span className="of-timer" aria-label="Recording duration">
-              {formatDuration(shownDurationMs)}
+        {status === 'error' && (
+          <>
+            <span className="of-status-badge of-status-badge--error">
+              <StatusGlyph status="error" />
             </span>
-          )}
-        </div>
 
-        {status === 'listening' && canCancel && (
-          <button
-            type="button"
-            className="of-action-btn of-action-btn--icon"
-            onClick={() => invokeAction('cancel')}
-            aria-label="Cancel dictation"
-            title="Cancel (Esc)"
-          >
-            <CloseIcon />
-          </button>
-        )}
+            <div className="of-content">
+              <span className="of-label of-label--error" title={statusText}>
+                {statusText}
+              </span>
+            </div>
 
-        {status === 'error' && canRetry && (
-          <button
-            type="button"
-            className="of-action-btn"
-            onClick={() => invokeAction('retry')}
-            aria-label="Retry transcription"
-          >
-            Retry
-          </button>
-        )}
+            {canRetry && (
+              <button
+                type="button"
+                className="of-action-btn of-action-btn--retry"
+                onClick={() => invokeAction('retry')}
+                aria-label="Retry transcription"
+              >
+                Retry
+              </button>
+            )}
 
-        {status === 'error' && canDismiss && (
-          <button
-            type="button"
-            className="of-action-btn of-action-btn--icon"
-            onClick={() => invokeAction('dismiss')}
-            aria-label="Dismiss error"
-            title="Dismiss (Esc)"
-          >
-            <CloseIcon />
-          </button>
+            {canDismiss && (
+              <button
+                type="button"
+                className="of-action-btn of-action-btn--icon"
+                onClick={() => invokeAction('dismiss')}
+                aria-label="Dismiss error"
+                title="Dismiss (Esc)"
+              >
+                <CloseIcon />
+              </button>
+            )}
+          </>
         )}
       </div>
     </div>

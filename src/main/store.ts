@@ -6,9 +6,12 @@ import path from 'node:path';
 import type { App } from 'electron';
 import type {
   CreateKeywordRuleInput,
+  KeyboardPreset,
   KeywordRule,
   KeywordRuleAction,
   KeywordMatchPosition,
+  NotchStyle,
+  OverlayPosition,
   StyleCategory,
   UpdateKeywordRuleInput,
 } from '../shared/types';
@@ -37,11 +40,16 @@ export interface AppSettings {
   launchAtLogin: boolean;
   showDockIcon: boolean;
   showFloatingWidget: boolean;
+  overlayPosition?: OverlayPosition;
+  notchStyle?: NotchStyle;
   soundEffectsEnabled: boolean;
   theme: ThemeMode;
 
   pushToTalkHotkey: string;
   handsFreeHotkey: string;
+  mouseButton?: string;
+  mouseSendButton?: string;
+  keyboardPreset?: KeyboardPreset;
   activationMode: ActivationMode;
 
   microphoneId: string | null;
@@ -76,11 +84,16 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   launchAtLogin: false,
   showDockIcon: true,
   showFloatingWidget: true,
+  overlayPosition: 'top',
+  notchStyle: 'notch',
   soundEffectsEnabled: true,
   theme: 'system',
 
   pushToTalkHotkey: 'Alt+Space',
   handsFreeHotkey: 'CommandOrControl+Shift+Space',
+  mouseButton: '',
+  mouseSendButton: '',
+  keyboardPreset: 'mx-keys',
   activationMode: 'both',
 
   microphoneId: null,
@@ -1101,11 +1114,29 @@ function sanitizeSettings(raw: unknown): AppSettings {
     launchAtLogin: normalizeBoolean(input.launchAtLogin, DEFAULT_SETTINGS.launchAtLogin),
     showDockIcon: normalizeBoolean(input.showDockIcon, DEFAULT_SETTINGS.showDockIcon),
     showFloatingWidget: normalizeBoolean(input.showFloatingWidget, DEFAULT_SETTINGS.showFloatingWidget),
+    overlayPosition:
+      input.overlayPosition === 'top' ||
+      input.overlayPosition === 'bottom' ||
+      input.overlayPosition === 'cursor'
+        ? input.overlayPosition
+        : DEFAULT_SETTINGS.overlayPosition,
+    notchStyle:
+      input.notchStyle === 'notch' || input.notchStyle === 'pill'
+        ? input.notchStyle
+        : DEFAULT_SETTINGS.notchStyle,
     soundEffectsEnabled: normalizeBoolean(input.soundEffectsEnabled, DEFAULT_SETTINGS.soundEffectsEnabled),
     theme: VALID_THEMES.has(input.theme as ThemeMode) ? (input.theme as ThemeMode) : DEFAULT_SETTINGS.theme,
 
     pushToTalkHotkey: normalizeString(input.pushToTalkHotkey, DEFAULT_SETTINGS.pushToTalkHotkey).trim() || DEFAULT_SETTINGS.pushToTalkHotkey,
     handsFreeHotkey: normalizeString(input.handsFreeHotkey, DEFAULT_SETTINGS.handsFreeHotkey).trim() || DEFAULT_SETTINGS.handsFreeHotkey,
+    mouseButton: normalizeString(input.mouseButton, DEFAULT_SETTINGS.mouseButton ?? '').trim(),
+    mouseSendButton: normalizeString(input.mouseSendButton, DEFAULT_SETTINGS.mouseSendButton ?? '').trim(),
+    keyboardPreset:
+      input.keyboardPreset === 'macbook' ||
+      input.keyboardPreset === 'mx-keys' ||
+      input.keyboardPreset === 'custom'
+        ? input.keyboardPreset
+        : DEFAULT_SETTINGS.keyboardPreset,
     activationMode: VALID_ACTIVATION_MODES.has(input.activationMode as ActivationMode)
       ? (input.activationMode as ActivationMode)
       : DEFAULT_SETTINGS.activationMode,

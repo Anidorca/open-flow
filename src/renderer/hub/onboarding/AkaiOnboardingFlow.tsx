@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type {
-  LlmProvider,
-  OnboardingAccountProfile,
-  OnboardingSettings,
-  OnboardingStepId,
-  PartialSettings,
-  PermissionsState,
-  Settings,
-  SttProvider,
-  StyleCategory,
-  WritingStyle,
+import {
+  IPC_CHANNELS,
+  type AppError,
+  type KeyboardPreset,
+  type NativeInputEvent,
+  type OnboardingSettings,
+  type OnboardingStepId,
+  type OverlayPosition,
+  type PartialSettings,
+  type PermissionsState,
+  type Settings,
+  type StyleCategory,
+  type Unsubscribe,
 } from '../../../shared/types';
 import { isWebMode } from '../components/StagingFeedbackBanner';
 import './akaiOnboarding.css';
 
 export const ONBOARDING_STORAGE_KEY = 'open-flow:onboarding:v1';
+
+export type ActiveOnboardingStepId = 'permissions' | 'shortcut' | 'test' | 'ready';
 
 export interface InstallerInfo {
   available: boolean;
@@ -40,7 +44,7 @@ export interface OnboardingCompletionPayload {
 }
 
 export interface AkaiOnboardingFlowProps {
-  /** Start directly on a specific step (e.g. 'install' from /install or 'account' from /signup). */
+  /** Start directly on a specific step (legacy IDs map cleanly to the 4-step flow). */
   initialStep?: OnboardingStepId;
   /** Override web/Electron detection (useful in tests). */
   webMode?: boolean;
@@ -50,200 +54,97 @@ export interface AkaiOnboardingFlowProps {
   onSkipToWorkspace?: () => void;
 }
 
-interface StepDefinition {
-  id: OnboardingStepId;
+export interface StepDefinition {
+  id: ActiveOnboardingStepId;
   num: string;
   label: string;
-  eyebrow: string;
-  nodeTag: string;
 }
 
 export const ONBOARDING_STEPS: readonly StepDefinition[] = [
-  { id: 'account', num: '01', label: 'Account', eyebrow: 'STEP 01 / 05 · IDENTITY', nodeTag: 'NODE 01 / 05' },
-  { id: 'profile', num: '02', label: 'Profile & Style', eyebrow: 'STEP 02 / 05 · VOICE CALIBRATION', nodeTag: 'NODE 02 / 05' },
-  { id: 'engine', num: '03', label: 'AI Models', eyebrow: 'STEP 03 / 05 · BRING YOUR OWN MODEL', nodeTag: 'NODE 03 / 05' },
-  { id: 'permissions', num: '04', label: 'Permissions & Hotkey', eyebrow: 'STEP 04 / 05 · HARDWARE & ACCESS', nodeTag: 'NODE 04 / 05' },
-  { id: 'install', num: '05', label: 'Install & Verify', eyebrow: 'STEP 05 / 05 · DEPLOYMENT', nodeTag: 'NODE 05 / 05' },
+  { id: 'permissions', num: '1', label: 'Permissions' },
+  { id: 'shortcut', num: '2', label: 'Shortcut' },
+  { id: 'test', num: '3', label: 'Test Voice' },
+  { id: 'ready', num: '4', label: 'Done' },
 ] as const;
 
-export const TEAM_SIZE_OPTIONS = [
-  'Just me (1)',
-  '1-20',
-  '21-200',
-  '201-1000',
-  '1001-2000',
-  '2001+',
-] as const;
+type DeviceTabId = 'mx-keys' | 'macbook' | 'mx-mouse';
+type NotchPhase = 'ready' | 'listening' | 'checking' | 'checked';
 
-export const ROLE_OPTIONS = [
-  'Founder / Executive',
-  'Engineering & Product',
-  'Operations & Finance',
-  'Sales & Customer Success',
-  'Legal & Compliance',
-  'Design & Research',
-] as const;
+interface ExtendedOpenFlowBridge {
+  invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  on?: (channel: string, listener: (payload: unknown) => void) => Unsubscribe;
+  input?: {
+    setTestMode?: (enabled: boolean) => Promise<{ active: boolean; helperAvailable: boolean }>;
+  };
+  events?: {
+    onNativeInput?: (listener: (event: NativeInputEvent) => void) => Unsubscribe;
+    onPartialTranscript?: (listener: (payload: { text: string; isFinal: boolean }) => void) => Unsubscribe;
+    onAudioLevel?: (listener: (payload: { level: number; bands?: number[] }) => void) => Unsubscribe;
+    onError?: (listener: (error: AppError) => void) => Unsubscribe;
+  };
+  app?: {
+    checkPermissions?: () => Promise<PermissionsState>;
+    requestPermission?: (kind: 'microphone' | 'accessibility') => Promise<boolean>;
+    openPermissionSettings?: (kind: 'microphone' | 'accessibility') => Promise<boolean>;
+  };
+  settings?: {
+    get?: () => Promise<Settings>;
+    update?: (patch: PartialSettings) => Promise<Settings>;
+  };
+  dictation?: {
+    start?: (options?: { mode?: 'hold' | 'toggle' }) => Promise<void>;
+    stop?: () => Promise<{
+      formattedText?: string;
+      rawText?: string;
+      wpm?: number;
+      error?: string | null;
+    } | null>;
+    cancel?: () => Promise<void>;
+  };
+}
 
-export const USE_CASE_OPTIONS = [
-  'System-wide dictation',
-  'Meeting call notes',
-  'AI prompts & Transform',
-  'Email & Slack speed',
-  'Code & terminal notes',
-  'T3 note-bot capture',
-] as const;
+interface SpeechRecognitionAltLike {
+  transcript: string;
+}
 
-export const STYLE_PRESET_CARDS: ReadonlyArray<{
-  id: StyleCategory;
-  name: string;
-  tone: WritingStyle;
-  badge: string;
-  desc: string;
-  sampleRaw: string;
-  sampleClean: string;
-}> = [
-  {
-    id: 'work',
-    name: 'Work & Team',
-    tone: 'natural',
-    badge: 'Slack · Notion · Linear',
-    desc: 'Crisp, scannable updates with fillers removed and automatic list structure.',
-    sampleRaw: 'um hey team let us uh ship the open flow installer today and uh verify the mac signing',
-    sampleClean: 'Hey team — let’s ship the Open Flow installer today and verify the macOS signing.',
-  },
-  {
-    id: 'email',
-    name: 'Executive Email',
-    tone: 'formal',
-    badge: 'Mail · Gmail · Superhuman',
-    desc: 'Polished, structured paragraphs with clean grammar and natural greetings.',
-    sampleRaw: 'hi sarah thanks for the call earlier i will send over the updated rollout timeline by five pm',
-    sampleClean: 'Hi Sarah,\n\nThanks for the call earlier. I will send over the updated rollout timeline by 5:00 PM.',
-  },
-  {
-    id: 'ai',
-    name: 'AI Prompts',
-    tone: 'concise',
-    badge: 'Cursor · Claude · T3',
-    desc: 'Preserves code symbols, file paths, and converts spoken specs into structured prompts.',
-    sampleRaw: 'build a dark mode onboarding stepper using geist mono and mint accent tokens in hub css',
-    sampleClean: 'Goal: Build a dark-mode onboarding stepper using Geist Mono and mint accent tokens in hub.css.',
-  },
-  {
-    id: 'personal',
-    name: 'Personal',
-    tone: 'casual',
-    badge: 'Messages · WhatsApp',
-    desc: 'Warm, conversational rhythm without sounding stiff or robotic.',
-    sampleRaw: 'hey are we still grabbing coffee around three thirty near the office',
-    sampleClean: 'Hey! Are we still grabbing coffee around 3:30 near the office?',
-  },
-  {
-    id: 'orders',
-    name: 'Orders & Directives',
-    tone: 'concise',
-    badge: 'Ops · Tasks · Checklists',
-    desc: 'Direct, unambiguous instructions preserving quantities, dates, and constraints.',
-    sampleRaw: 'approve batch forty two above ten thousand euros and route to finance for sign off',
-    sampleClean: '• Approve batch #42 (> €10,000)\n• Route to Finance for final sign-off',
-  },
-];
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAltLike;
+}
 
-export const STT_ENGINE_OPTIONS: ReadonlyArray<{
-  id: SttProvider;
-  name: string;
-  model: string;
-  badge: string;
-  desc: string;
-  requiresKey: boolean;
-}> = [
-  {
-    id: 'groq',
-    name: 'Groq Whisper Turbo',
-    model: 'whisper-large-v3-turbo',
-    badge: 'Fastest · <250ms',
-    desc: 'Sub-second speech-to-text powered by Groq LPU inference.',
-    requiresKey: true,
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI Whisper',
-    model: 'whisper-1',
-    badge: 'Multilingual',
-    desc: 'High-accuracy multilingual dictation on your own OpenAI key.',
-    requiresKey: true,
-  },
-  {
-    id: 'deepgram',
-    name: 'Deepgram Nova-2',
-    model: 'nova-2',
-    badge: 'Enterprise Audio',
-    desc: 'Ultra-clean punctuation & speaker separation for calls and meetings.',
-    requiresKey: true,
-  },
-  {
-    id: 'whisper-local',
-    name: 'Local Whisper (Apple Silicon)',
-    model: 'base.en',
-    badge: '100% Offline · $0',
-    desc: 'Runs locally on your Mac with zero cloud audio transfer or API key.',
-    requiresKey: false,
-  },
-];
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
 
-export const LLM_ENGINE_OPTIONS: ReadonlyArray<{
-  id: LlmProvider;
-  name: string;
-  model: string;
-  badge: string;
-  desc: string;
-}> = [
-  {
-    id: 'none',
-    name: 'Built-in Local Heuristic',
-    model: 'rule-based-v1',
-    badge: 'Instant · Zero Key',
-    desc: 'Filler removal, punctuation, dictionary & snippet cleanup with zero latency.',
-  },
-  {
-    id: 'groq',
-    name: 'Groq Llama 3.3 70B',
-    model: 'llama-3.3-70b-versatile',
-    badge: 'Ultra-fast',
-    desc: 'Instant tone rewrites, call summaries, and prompt transforms.',
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI GPT-4o mini',
-    model: 'gpt-4o-mini',
-    badge: 'Balanced',
-    desc: 'Reliable formatting and structured T3 prompt transformation.',
-  },
-  {
-    id: 'anthropic',
-    name: 'Anthropic Claude',
-    model: 'claude-3-5-haiku-latest',
-    badge: 'Nuanced Prose',
-    desc: 'Natural tone matching for executive emails and technical writing.',
-  },
-];
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
 
-const HOTKEY_PRESETS: ReadonlyArray<{ value: string; label: string; hint: string }> = [
-  { value: 'Alt+Space', label: 'Option + Space', hint: 'Recommended on macOS' },
-  { value: 'CommandOrControl+Shift+Space', label: '⌘ + Shift + Space', hint: 'Hands-free friendly' },
-  { value: 'Control+Space', label: 'Ctrl + Space', hint: 'Left-hand trigger' },
-  { value: 'Fn', label: 'Fn (Globe)', hint: 'Wispr-style hold key' },
-];
+type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
-const HERO_ROTATING_DOMAINS = ['engineering', 'executive', 'meeting', 'voice'] as const;
-
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const VOICE_TEST_PROMPT = "Umm hey, let's meet Friday at 3, no actually 4";
+const HOLD_SPEAK_THRESHOLD_MS = 260;
+const BELL_CURVE_WEIGHTS = [0.34, 0.56, 0.78, 0.94, 1.0, 1.0, 0.94, 0.78, 0.56, 0.34] as const;
+const IDLE_BARS = [0.22, 0.28, 0.36, 0.42, 0.48, 0.48, 0.42, 0.36, 0.28, 0.22] as const;
 
 const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   available: true,
-  filename: 'Open Flow-0.1.0-arm64.dmg',
-  downloadFilename: 'Open-Flow-0.1.0-arm64.dmg',
-  version: '0.1.0',
+  filename: 'Open Flow-0.2.0-arm64.dmg',
+  downloadFilename: 'Open-Flow-0.2.0-arm64.dmg',
+  version: '0.2.0',
   arch: 'arm64',
   platform: 'darwin',
   sizeBytes: 0,
@@ -253,18 +154,37 @@ const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   downloadUrl: '/download/mac',
 };
 
+const MX_KEYS_PRESETS: ReadonlyArray<{ value: string; label: string; badge?: string }> = [
+  { value: 'Control+Alt', label: 'Ctrl + Option', badge: 'Recommended' },
+  { value: 'RightAlt', label: 'Right Option' },
+];
+
+const MACBOOK_PRESETS: ReadonlyArray<{ value: string; label: string; badge?: string }> = [
+  { value: 'Fn', label: 'Fn (Globe)', badge: 'Wispr default' },
+  { value: 'Alt+Space', label: 'Option + Space' },
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isValidStep(value: unknown): value is OnboardingStepId {
-  return (
-    value === 'account' ||
-    value === 'profile' ||
-    value === 'engine' ||
-    value === 'permissions' ||
-    value === 'install'
-  );
+export function normalizeOnboardingStep(value: unknown): ActiveOnboardingStepId {
+  switch (value) {
+    case 'permissions':
+    case 'account':
+    case 'profile':
+    case 'engine':
+      return 'permissions';
+    case 'shortcut':
+      return 'shortcut';
+    case 'test':
+      return 'test';
+    case 'ready':
+    case 'install':
+      return 'ready';
+    default:
+      return 'permissions';
+  }
 }
 
 export function loadOnboardingState(): OnboardingSettings | null {
@@ -277,38 +197,44 @@ export function loadOnboardingState(): OnboardingSettings | null {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return null;
 
-    const rawAccount = isRecord(parsed.account) ? parsed.account : null;
-    const account: OnboardingAccountProfile | null = rawAccount
-      ? {
-          fullName: typeof rawAccount.fullName === 'string' ? rawAccount.fullName : '',
-          email: typeof rawAccount.email === 'string' ? rawAccount.email : '',
-          workspaceName: typeof rawAccount.workspaceName === 'string' ? rawAccount.workspaceName : '',
-          teamSize: typeof rawAccount.teamSize === 'string' ? rawAccount.teamSize : '1-20',
-          role: typeof rawAccount.role === 'string' ? rawAccount.role : ROLE_OPTIONS[1],
-          useCases: Array.isArray(rawAccount.useCases)
-            ? rawAccount.useCases.filter((item): item is string => typeof item === 'string')
-            : [],
-          authMode: rawAccount.authMode === 'login' ? 'login' : 'signup',
-          createdAt:
-            typeof rawAccount.createdAt === 'number' && Number.isFinite(rawAccount.createdAt)
-              ? rawAccount.createdAt
-              : Date.now(),
-        }
-      : null;
-
     return {
       completed: parsed.completed === true,
       completedAt:
         typeof parsed.completedAt === 'number' && Number.isFinite(parsed.completedAt)
           ? parsed.completedAt
           : null,
-      lastStep: isValidStep(parsed.lastStep) ? parsed.lastStep : 'account',
+      lastStep: normalizeOnboardingStep(parsed.lastStep),
       skipped: parsed.skipped === true,
-      account,
+      account: isRecord(parsed.account)
+        ? {
+            fullName: typeof parsed.account.fullName === 'string' ? parsed.account.fullName : '',
+            email: typeof parsed.account.email === 'string' ? parsed.account.email : '',
+            workspaceName:
+              typeof parsed.account.workspaceName === 'string' ? parsed.account.workspaceName : '',
+            teamSize: typeof parsed.account.teamSize === 'string' ? parsed.account.teamSize : '',
+            role: typeof parsed.account.role === 'string' ? parsed.account.role : '',
+            useCases: Array.isArray(parsed.account.useCases)
+              ? parsed.account.useCases.filter((item): item is string => typeof item === 'string')
+              : [],
+            authMode: parsed.account.authMode === 'login' ? 'login' : 'signup',
+            createdAt:
+              typeof parsed.account.createdAt === 'number' &&
+              Number.isFinite(parsed.account.createdAt)
+                ? parsed.account.createdAt
+                : Date.now(),
+          }
+        : null,
       macAppInstalled: parsed.macAppInstalled === true,
       micVerified: parsed.micVerified === true,
       hotkeyVerified: parsed.hotkeyVerified === true,
+      mouseVerified: parsed.mouseVerified === true,
       installerDownloaded: parsed.installerDownloaded === true,
+      testWpm:
+        typeof parsed.testWpm === 'number' && Number.isFinite(parsed.testWpm)
+          ? parsed.testWpm
+          : undefined,
+      testedTranscript:
+        typeof parsed.testedTranscript === 'string' ? parsed.testedTranscript : undefined,
     };
   } catch {
     return null;
@@ -350,53 +276,473 @@ export function resolveRouteOnboardingIntent(pathname: string, hash: string): {
   const isHtmlBundlePath = cleanPath.endsWith('.html');
   const routePath = isHtmlBundlePath ? '' : cleanPath;
 
-  if (routePath === '/app' || routePath === '/workspace' || cleanHash === 'app' || cleanHash === 'workspace') {
+  if (
+    routePath === '/app' ||
+    routePath === '/workspace' ||
+    cleanHash === 'app' ||
+    cleanHash === 'workspace'
+  ) {
     return { forceShow: false, forceHub: true };
   }
   if (
     routePath === '/install' ||
     routePath === '/download' ||
+    routePath === '/ready' ||
     cleanHash === 'install' ||
-    cleanHash === 'download'
+    cleanHash === 'download' ||
+    cleanHash === 'ready'
   ) {
-    return { forceShow: true, forceHub: false, step: 'install' };
+    return { forceShow: true, forceHub: false, step: 'ready' };
   }
-  if (routePath === '/permissions' || cleanHash === 'permissions') {
-    return { forceShow: true, forceHub: false, step: 'permissions' };
+  if (routePath === '/shortcut' || cleanHash === 'shortcut') {
+    return { forceShow: true, forceHub: false, step: 'shortcut' };
+  }
+  if (routePath === '/test' || cleanHash === 'test') {
+    return { forceShow: true, forceHub: false, step: 'test' };
   }
   if (
+    routePath === '/permissions' ||
     routePath === '/signup' ||
     routePath === '/login' ||
     routePath === '/onboarding' ||
     routePath === '/setup' ||
+    cleanHash === 'permissions' ||
     cleanHash === 'signup' ||
     cleanHash === 'login' ||
     cleanHash === 'onboarding' ||
     cleanHash === 'setup'
   ) {
-    return { forceShow: true, forceHub: false, step: 'account' };
+    return { forceShow: true, forceHub: false, step: 'permissions' };
   }
   return { forceShow: false, forceHub: false };
 }
 
-function formatHotkeyDisplay(raw: string): string {
-  if (!raw.trim()) return 'Option + Space';
-  return raw
+function normalizeTriggerToken(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase().replace(/\s+/g, '');
+  if (
+    lower === 'ctrl+alt' ||
+    lower === 'control+alt' ||
+    lower === 'ctrl+option' ||
+    lower === 'control+option' ||
+    lower === 'ctrl+rightalt' ||
+    lower === 'control+rightalt' ||
+    lower === 'rightctrl+alt' ||
+    lower === 'rightctrl+rightalt'
+  ) {
+    return 'Control+Alt';
+  }
+  if (lower === 'rightalt' || lower === 'altright' || lower === 'rightoption' || lower === 'optionright') {
+    return 'RightAlt';
+  }
+  if (lower === 'rightctrl' || lower === 'rightcontrol' || lower === 'controlright') {
+    return 'RightControl';
+  }
+  if (lower === 'rightshift' || lower === 'shiftright') {
+    return 'RightShift';
+  }
+  if (lower === 'rightcmd' || lower === 'rightcommand' || lower === 'metaright') {
+    return 'RightCommand';
+  }
+  if (lower === 'fn' || lower === 'globe') {
+    return 'Fn';
+  }
+  if (lower === 'esc' || lower === 'escape') {
+    return 'Escape';
+  }
+  if (lower === 'alt+space' || lower === 'option+space') {
+    return 'Alt+Space';
+  }
+  if (lower === 'mouse4' || lower === 'mouseback' || lower === 'back' || lower === 'button4') {
+    return 'Mouse4';
+  }
+  if (lower === 'mouse5' || lower === 'mouseforward' || lower === 'forward' || lower === 'button5') {
+    return 'Mouse5';
+  }
+  if (lower === 'mousemiddle' || lower === 'middle' || lower === 'mouse3' || lower === 'button3') {
+    return 'MouseMiddle';
+  }
+  if (lower === 'mouse6' || lower === 'button6') {
+    return 'Mouse6';
+  }
+  return cleaned
+    .split('+')
+    .map((part) => {
+      const p = part.trim();
+      const pl = p.toLowerCase();
+      if (pl === 'ctrl' || pl === 'control') return 'Control';
+      if (pl === 'rightctrl' || pl === 'rightcontrol' || pl === 'controlright') return 'RightControl';
+      if (pl === 'opt' || pl === 'option' || pl === 'alt') return 'Alt';
+      if (pl === 'rightalt' || pl === 'altright' || pl === 'rightoption') return 'RightAlt';
+      if (pl === 'cmd' || pl === 'command' || pl === 'meta' || pl === 'commandorcontrol') {
+        return 'CommandOrControl';
+      }
+      if (pl === 'rightcmd' || pl === 'rightcommand' || pl === 'metaright') return 'RightCommand';
+      if (pl === 'shift') return 'Shift';
+      if (pl === 'rightshift' || pl === 'shiftright') return 'RightShift';
+      if (pl === 'fn' || pl === 'globe') return 'Fn';
+      if (pl === 'esc' || pl === 'escape') return 'Escape';
+      if (pl === 'space' || p === ' ') return 'Space';
+      return p.length === 1 ? p.toUpperCase() : p;
+    })
+    .join('+');
+}
+
+const MODIFIER_TOKENS = new Set<string>([
+  'CommandOrControl',
+  'RightCommand',
+  'Control',
+  'RightControl',
+  'Alt',
+  'RightAlt',
+  'Shift',
+  'RightShift',
+  'Fn',
+]);
+
+const MODIFIER_ORDER = [
+  'CommandOrControl',
+  'Control',
+  'Alt',
+  'RightAlt',
+  'Shift',
+  'Fn',
+] as const;
+
+function canonicalizeModifierCombo(tokens: Iterable<string>): string {
+  const normalized = new Set<string>();
+  for (const raw of tokens) {
+    const tok = normalizeTriggerToken(raw);
+    if (tok) normalized.add(tok);
+  }
+  if (normalized.size === 0) return '';
+  if (normalized.size === 1 && normalized.has('RightAlt')) return 'RightAlt';
+  if (normalized.size === 1 && normalized.has('Fn')) return 'Fn';
+
+  const collapsed = new Set<string>();
+  for (const tok of normalized) {
+    if (tok === 'RightControl') collapsed.add('Control');
+    else if (tok === 'RightAlt') collapsed.add('Alt');
+    else if (tok === 'RightShift') collapsed.add('Shift');
+    else if (tok === 'RightCommand') collapsed.add('CommandOrControl');
+    else collapsed.add(tok);
+  }
+
+  const ordered: string[] = [];
+  for (const mod of MODIFIER_ORDER) {
+    if (collapsed.has(mod)) {
+      ordered.push(mod);
+      collapsed.delete(mod);
+    }
+  }
+  for (const extra of collapsed) {
+    ordered.push(extra);
+  }
+  return normalizeTriggerToken(ordered.join('+'));
+}
+
+function doesTokenSatisfyTargetPart(token: string, targetPart: string): boolean {
+  if (token === targetPart) return true;
+  if (targetPart === 'Control') return token === 'Control' || token === 'RightControl';
+  if (targetPart === 'Alt') return token === 'Alt' || token === 'RightAlt';
+  if (targetPart === 'Shift') return token === 'Shift' || token === 'RightShift';
+  if (targetPart === 'CommandOrControl') {
+    return token === 'CommandOrControl' || token === 'RightCommand';
+  }
+  return false;
+}
+
+function doesNativeDownMatchTarget(evt: NativeInputEvent, targetRaw: string): boolean {
+  const targetNorm = normalizeTriggerToken(targetRaw);
+  if (!targetNorm) return false;
+  const trig = normalizeTriggerToken(evt.trigger || '');
+  if (trig === targetNorm) return true;
+
+  const heldNorm = Array.isArray(evt.held)
+    ? evt.held.map(normalizeTriggerToken).filter(Boolean)
+    : [];
+  const activeTokens =
+    heldNorm.length > 0
+      ? heldNorm
+      : trig
+        ? trig.split('+').map(normalizeTriggerToken).filter(Boolean)
+        : [];
+
+  if (activeTokens.length === 0) return false;
+  const targetParts = targetNorm.split('+').filter(Boolean);
+  return targetParts.every((part) =>
+    activeTokens.some((tok) => doesTokenSatisfyTargetPart(tok, part)),
+  );
+}
+
+function doesNativeUpReleaseTarget(evt: NativeInputEvent, targetRaw: string): boolean {
+  const targetNorm = normalizeTriggerToken(targetRaw);
+  if (!targetNorm) return false;
+  const trig = normalizeTriggerToken(evt.trigger || '');
+  if (!trig) return false;
+  if (trig === targetNorm) return true;
+
+  const releasedTokens = trig.split('+').map(normalizeTriggerToken).filter(Boolean);
+  const targetParts = targetNorm.split('+').filter(Boolean);
+  return targetParts.some((part) =>
+    releasedTokens.some((tok) => doesTokenSatisfyTargetPart(tok, part)),
+  );
+}
+
+function buildApiKeySettingsPatch(rawKey: string): PartialSettings | null {
+  const trimmedKey = rawKey.trim();
+  if (trimmedKey.startsWith('gsk_')) {
+    return {
+      transcription: {
+        sttProvider: 'groq',
+        sttModel: 'whisper-large-v3-turbo',
+        groqApiKey: trimmedKey,
+      },
+      formatting: {
+        enablePostProcessing: true,
+        llmProvider: 'groq',
+        removeFillerWords: true,
+      },
+    } as unknown as PartialSettings;
+  }
+  if (trimmedKey.startsWith('sk-')) {
+    return {
+      transcription: {
+        sttProvider: 'openai',
+        sttModel: 'whisper-1',
+        openaiApiKey: trimmedKey,
+      },
+      formatting: {
+        enablePostProcessing: true,
+        llmProvider: 'openai',
+        removeFillerWords: true,
+      },
+    } as unknown as PartialSettings;
+  }
+  return null;
+}
+
+function formatTriggerLabel(raw: string): string {
+  const normalized = normalizeTriggerToken(raw);
+  if (!normalized) return 'Ctrl + Opt';
+  if (normalized === 'Control+Alt') return 'Ctrl + Option';
+  if (normalized === 'RightAlt') return 'Right Option';
+  if (normalized === 'Fn') return 'Fn (Globe)';
+  if (normalized === 'Alt+Space') return 'Option + Space';
+  if (normalized === 'Mouse4') return 'Mouse 4 (Back)';
+  if (normalized === 'Mouse5') return 'Mouse 5 (Forward)';
+  if (normalized === 'MouseMiddle') return 'Middle Click';
+  if (normalized === 'Mouse6') return 'Mouse 6';
+  return normalized
     .replace(/CommandOrControl/g, '⌘')
-    .replace(/Command/g, '⌘')
     .replace(/Control/g, 'Ctrl')
     .replace(/Alt/g, 'Option')
     .replace(/\+/g, ' + ');
 }
 
-function formatUtcStamp(date: Date): string {
-  const hh = String(date.getUTCHours()).padStart(2, '0');
-  const mm = String(date.getUTCMinutes()).padStart(2, '0');
-  const ss = String(date.getUTCSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss} UTC`;
+interface KeycapVisual {
+  id: string;
+  symbol?: string;
+  label: string;
+  matchCode?: string;
 }
 
-function AkaiMarkIcon() {
+function getKeycapsForShortcut(shortcut: string): KeycapVisual[] {
+  const normalized = normalizeTriggerToken(shortcut);
+  if (normalized === 'Control+Alt') {
+    return [
+      { id: 'Control', symbol: '⌃', label: 'Ctrl' },
+      { id: 'Alt', symbol: '⌥', label: 'Opt' },
+    ];
+  }
+  if (normalized === 'RightAlt') {
+    return [{ id: 'RightAlt', symbol: '⌥', label: 'Right Opt' }];
+  }
+  if (normalized === 'Fn') {
+    return [{ id: 'Fn', symbol: '🌐', label: 'Fn' }];
+  }
+  if (normalized === 'Alt+Space') {
+    return [
+      { id: 'Alt', symbol: '⌥', label: 'Opt' },
+      { id: 'Space', label: 'Space' },
+    ];
+  }
+  return normalized.split('+').map((token) => {
+    if (token === 'CommandOrControl') return { id: 'CommandOrControl', symbol: '⌘', label: 'Cmd' };
+    if (token === 'Control') return { id: 'Control', symbol: '⌃', label: 'Ctrl' };
+    if (token === 'Alt') return { id: 'Alt', symbol: '⌥', label: 'Opt' };
+    if (token === 'Shift') return { id: 'Shift', symbol: '⇧', label: 'Shift' };
+    return { id: token, label: token };
+  });
+}
+
+function doesKeyboardEventMatchShortcut(event: KeyboardEvent, shortcut: string): boolean {
+  const normalized = normalizeTriggerToken(shortcut);
+  if (!normalized) return false;
+  if (normalized === 'Control+Alt') {
+    return event.ctrlKey && event.altKey;
+  }
+  if (normalized === 'RightAlt') {
+    return event.code === 'AltRight';
+  }
+  if (normalized === 'Fn') {
+    return event.key === 'Fn' || event.code === 'Fn';
+  }
+  const tokens = normalized.split('+');
+  const needsMeta = tokens.includes('CommandOrControl');
+  const needsCtrl = tokens.includes('Control');
+  const needsAlt = tokens.includes('Alt');
+  const needsShift = tokens.includes('Shift');
+  const primary = tokens.find(
+    (t) => t !== 'CommandOrControl' && t !== 'Control' && t !== 'Alt' && t !== 'Shift',
+  );
+
+  if (needsMeta !== event.metaKey) return false;
+  if (needsCtrl !== event.ctrlKey) return false;
+  if (needsAlt !== event.altKey) return false;
+  if (needsShift !== event.shiftKey) return false;
+
+  if (!primary) {
+    return needsMeta || needsCtrl || needsAlt || needsShift;
+  }
+  if (primary === 'Space') {
+    return event.code === 'Space' || event.key === ' ';
+  }
+  return event.key.toUpperCase() === primary.toUpperCase() || event.code === primary;
+}
+
+function mapDomMouseButton(button: number): string | null {
+  if (button === 3) return 'Mouse4';
+  if (button === 4) return 'Mouse5';
+  if (button === 1) return 'MouseMiddle';
+  return null;
+}
+
+function isMouseTrigger(trigger: string): boolean {
+  return normalizeTriggerToken(trigger).startsWith('Mouse');
+}
+
+export interface CheckedTranscriptResult {
+  rawText: string;
+  cleanedText: string;
+  fixes: string[];
+  changed: boolean;
+}
+
+function cleanAndCheckTranscript(raw: string): CheckedTranscriptResult {
+  const rawTrimmed = raw.trim();
+  if (!rawTrimmed) {
+    return { rawText: '', cleanedText: '', fixes: [], changed: false };
+  }
+
+  let text = rawTrimmed;
+  const fixes: string[] = [];
+
+  // 1. Strip spoken filler words (umm, um, uh, erm, hmm, leading "like,")
+  const withoutFillers = text
+    .replace(/(^|[\s,(])\b(?:u+m+|u+h+|e+r+m+|h+m+m+)\b[,]?/gi, '$1')
+    .replace(/(^|\s)like,\s+/gi, '$1')
+    .replace(/,\s*you know,?\s+/gi, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s,]+/, '')
+    .trim();
+
+  if (withoutFillers !== text) {
+    fixes.push('Fillers removed');
+    text = withoutFillers;
+  }
+
+  // 2. Resolve spoken self-corrections (e.g., "at 3, no actually 4" -> "at 4")
+  const afterPrepCorrection = text.replace(
+    /\b(at|on|in|by|for|to)\s+([a-z0-9:.-]+(?:\s*(?:a\.?m\.?|p\.?m\.?))?)\s*,?\s*(?:no[,]?\s+)?(?:actually|wait(?:\s+no)?|i mean|sorry|make that)\s*,?\s*(?:(at|on|in|by|for|to)\s+)?([a-z0-9:.-]+(?:\s*(?:a\.?m\.?|p\.?m\.?))?)\b/gi,
+    (_match, prep1: string, _oldVal: string, prep2: string | undefined, newVal: string) =>
+      `${prep2 || prep1} ${newVal}`,
+  );
+
+  const afterGeneralCorrection = afterPrepCorrection.replace(
+    /\b([a-z0-9:.-]+)\s*,?\s*(?:no[,]?\s+actually|wait[,]?\s+no|i mean|scratch that)\s*,?\s*([a-z0-9:.-]+)\b/gi,
+    '$2',
+  );
+
+  if (afterGeneralCorrection !== text) {
+    fixes.push('Self-correction fixed');
+    text = afterGeneralCorrection;
+  }
+
+  // 3. Remove accidental repeated-word stutters
+  const afterStutters = text.replace(
+    /\b(the|to|a|an|i|we|it|is|in|on|at|for|and|let's)\s+\1\b/gi,
+    '$1',
+  );
+  if (afterStutters !== text) {
+    fixes.push('Stutter cleaned');
+    text = afterStutters;
+  }
+
+  // 4. Clean spacing, standalone "I", capitalization, and terminal punctuation
+  const normalizedPunct = text
+    .replace(/\s+([,.;!?])/g, '$1')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\bi\b/g, 'I')
+    .trim();
+
+  let polished = normalizedPunct;
+  if (!polished) {
+    polished = rawTrimmed;
+  } else {
+    polished = polished[0].toUpperCase() + polished.slice(1);
+    if (!/[.!?]$/.test(polished)) {
+      polished = `${polished}.`;
+    }
+  }
+
+  if (polished !== text && fixes.length === 0) {
+    fixes.push('Punctuation polished');
+  }
+
+  return {
+    rawText: rawTrimmed,
+    cleanedText: polished,
+    fixes,
+    changed: polished !== rawTrimmed,
+  };
+}
+
+function getBridge(): ExtendedOpenFlowBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { openflow?: ExtendedOpenFlowBridge }).openflow;
+}
+
+function setNativeTestMode(enabled: boolean): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    if (typeof bridge.input?.setTestMode === 'function') {
+      void Promise.resolve(bridge.input.setTestMode(enabled)).catch(() => undefined);
+      return;
+    }
+    if (typeof bridge.invoke === 'function') {
+      void Promise.resolve(bridge.invoke(IPC_CHANNELS.INPUT_SET_TEST_MODE, enabled)).catch(
+        () => undefined,
+      );
+    }
+  } catch {
+    // Ignore when running in standalone web preview without native helper.
+  }
+}
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function BrandWaveIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path
@@ -409,13 +755,13 @@ function AkaiMarkIcon() {
   );
 }
 
-function ArrowRightIcon() {
+function CheckIcon({ size = 14 }: { size?: number }) {
   return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path
-        d="M3.5 8h9M9 4.5L12.5 8 9 11.5"
+        d="M3.25 8.5l3 3 6.5-6.75"
         stroke="currentColor"
-        strokeWidth="1.5"
+        strokeWidth="1.9"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -423,13 +769,42 @@ function ArrowRightIcon() {
   );
 }
 
-function CheckIcon() {
+function ArrowRightIcon() {
   return (
-    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path
-        d="M3.5 8.5l3 3 6-6.5"
+        d="M3.5 8h9M9 4.5L12.5 8 9 11.5"
         stroke="currentColor"
-        strokeWidth="1.8"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function MicIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5.75" y="2" width="4.5" height="7" rx="2.25" stroke="currentColor" strokeWidth="1.5" />
+      <path
+        d="M3.5 7.75a4.5 4.5 0 009 0M8 12.25v2"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function AccessibilityIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="3.5" r="1.4" stroke="currentColor" strokeWidth="1.4" />
+      <path
+        d="M3.25 6.5h9.5M8 6.5v3.25M8 9.75l-2.25 3.75M8 9.75l2.25 3.75"
+        stroke="currentColor"
+        strokeWidth="1.4"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -443,11 +818,258 @@ function DownloadIcon() {
       <path
         d="M8 2.5v7.25M5 7l3 3 3-3M3 12.75h10"
         stroke="currentColor"
-        strokeWidth="1.55"
+        strokeWidth="1.6"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
     </svg>
+  );
+}
+
+function EightSpokeSpinner() {
+  const spokes = [0, 45, 90, 135, 180, 225, 270, 315];
+  return (
+    <svg
+      className="akai-notch-spinner"
+      width="15"
+      height="15"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      {spokes.map((angle, idx) => (
+        <line
+          key={angle}
+          x1="8"
+          y1="2.2"
+          x2="8"
+          y2="4.9"
+          stroke="currentColor"
+          strokeWidth="1.55"
+          strokeLinecap="round"
+          opacity={0.28 + ((idx + 1) / spokes.length) * 0.72}
+          transform={`rotate(${angle} 8 8)`}
+        />
+      ))}
+    </svg>
+  );
+}
+
+interface MxMasterMouseSvgProps {
+  activeButton: string | null;
+  mouse4Enabled: boolean;
+  mouse4Detected: boolean;
+  mouse5Enabled: boolean;
+  mouse5Detected: boolean;
+  onSimulateButton: (button: 'Mouse4' | 'Mouse5') => void;
+}
+
+function MxMasterMouseSvg({
+  activeButton,
+  mouse4Enabled,
+  mouse4Detected,
+  mouse5Enabled,
+  mouse5Detected,
+  onSimulateButton,
+}: MxMasterMouseSvgProps) {
+  const m4Active = activeButton === 'Mouse4';
+  const m5Active = activeButton === 'Mouse5';
+
+  return (
+    <div className="akai-mx-mouse-stage">
+      <svg
+        className="akai-mx-mouse-svg"
+        viewBox="0 0 320 176"
+        fill="none"
+        role="img"
+        aria-label="Logitech MX Master mouse showing Side Button 4 (Back) and Side Button 5 (Forward)"
+      >
+        <defs>
+          <linearGradient id="mxBodyGrad" x1="110" y1="14" x2="210" y2="164" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#242423" />
+            <stop offset="100%" stopColor="#121211" />
+          </linearGradient>
+          <filter id="mintGlow" x="-40%" y="-40%" width="180%" height="180%">
+            <feGaussianBlur stdDeviation="4" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        {/* Sculpted MX Master Body */}
+        <path
+          d="M158 14 C194 14, 215 38, 216 78 C217 122, 200 160, 162 162 C125 164, 108 136, 104 106 C100 78, 105 46, 118 28 C128 16, 142 14, 158 14 Z"
+          fill="url(#mxBodyGrad)"
+          stroke="rgba(255,255,255,0.16)"
+          strokeWidth="1.5"
+        />
+
+        {/* Ergonomic Thumb Wing */}
+        <path
+          d="M107 78 C95 86, 92 108, 100 124 C105 134, 113 139, 118 138"
+          fill="#181817"
+          stroke="rgba(255,255,255,0.12)"
+          strokeWidth="1.3"
+        />
+
+        {/* Top Left/Right Click Split */}
+        <path d="M160 15 V66" stroke="rgba(255,255,255,0.12)" strokeWidth="1.2" />
+        <path d="M114 66 Q160 72 214 66" stroke="rgba(255,255,255,0.08)" strokeWidth="1.1" />
+
+        {/* MagSpeed Scroll Wheel */}
+        <rect
+          x="154"
+          y="28"
+          width="12"
+          height="28"
+          rx="6"
+          fill="#0b0b0a"
+          stroke="rgba(255,255,255,0.22)"
+          strokeWidth="1.2"
+        />
+        <line x1="160" y1="34" x2="160" y2="50" stroke="rgba(255,255,255,0.2)" strokeWidth="1.2" strokeLinecap="round" />
+
+        {/* Side Thumb Wheel (decorative detail) */}
+        <rect
+          x="105"
+          y="60"
+          width="6"
+          height="16"
+          rx="3"
+          fill="#2d2d2b"
+          stroke="rgba(255,255,255,0.2)"
+          strokeWidth="1"
+        />
+
+        {/* Side Button 5 (Forward — upper thumb button) */}
+        <g
+          className={`akai-mx-btn-group${m5Active ? ' is-pressed' : ''}${mouse5Enabled ? ' is-enabled' : ''}`}
+          onClick={() => onSimulateButton('Mouse5')}
+          style={{ cursor: 'pointer' }}
+        >
+          <rect
+            x="99"
+            y="81"
+            width="10"
+            height="19"
+            rx="4.5"
+            fill={m5Active || mouse5Detected ? '#c2eae0' : mouse5Enabled ? 'rgba(194,234,224,0.38)' : '#2b2b29'}
+            stroke={m5Active || mouse5Enabled || mouse5Detected ? '#c2eae0' : 'rgba(255,255,255,0.28)'}
+            strokeWidth="1.4"
+            filter={m5Active ? 'url(#mintGlow)' : undefined}
+          />
+          <line
+            x1="97"
+            y1="90"
+            x2="78"
+            y2="62"
+            stroke={m5Active || mouse5Enabled ? 'rgba(194,234,224,0.65)' : 'rgba(255,255,255,0.22)'}
+            strokeWidth="1.1"
+            strokeDasharray="2.5 2.5"
+          />
+          <circle
+            cx="78"
+            cy="62"
+            r="2.5"
+            fill={m5Active || mouse5Enabled ? '#c2eae0' : 'rgba(255,255,255,0.3)'}
+          />
+        </g>
+
+        {/* Side Button 4 (Back — lower thumb button, primary Talk) */}
+        <g
+          className={`akai-mx-btn-group${m4Active ? ' is-pressed' : ''}${mouse4Enabled ? ' is-primary' : ''}`}
+          onClick={() => onSimulateButton('Mouse4')}
+          style={{ cursor: 'pointer' }}
+        >
+          <rect
+            x="100"
+            y="104"
+            width="10"
+            height="21"
+            rx="4.5"
+            fill={
+              m4Active || mouse4Detected
+                ? '#c2eae0'
+                : mouse4Enabled
+                  ? 'rgba(194,234,224,0.65)'
+                  : '#2b2b29'
+            }
+            stroke={m4Active || mouse4Enabled || mouse4Detected ? '#c2eae0' : 'rgba(255,255,255,0.28)'}
+            strokeWidth="1.6"
+            filter={m4Active || mouse4Detected ? 'url(#mintGlow)' : undefined}
+          />
+          <line
+            x1="98"
+            y1="115"
+            x2="78"
+            y2="132"
+            stroke={m4Active || mouse4Enabled ? '#c2eae0' : 'rgba(255,255,255,0.24)'}
+            strokeWidth="1.25"
+          />
+          <circle
+            cx="78"
+            cy="132"
+            r="3"
+            fill={m4Active || mouse4Enabled ? '#c2eae0' : 'rgba(255,255,255,0.32)'}
+          />
+        </g>
+
+        {/* Callout Text Labels */}
+        <text
+          x="12"
+          y="55"
+          fill={mouse5Enabled || m5Active ? '#c2eae0' : 'rgba(245,245,245,0.52)'}
+          fontSize="11"
+          fontWeight="500"
+          fontFamily="var(--akai-font-display)"
+        >
+          Mouse 5
+        </text>
+        <text
+          x="12"
+          y="69"
+          fill="rgba(245,245,245,0.45)"
+          fontSize="10"
+          fontFamily="var(--akai-font-mono)"
+        >
+          {mouse5Enabled ? 'SEND / ENTER' : 'FORWARD (OFF)'}
+        </text>
+
+        <text
+          x="12"
+          y="128"
+          fill={mouse4Enabled || m4Active ? '#c2eae0' : 'rgba(245,245,245,0.52)'}
+          fontSize="11.5"
+          fontWeight="600"
+          fontFamily="var(--akai-font-display)"
+        >
+          Mouse 4
+        </text>
+        <text
+          x="12"
+          y="142"
+          fill={mouse4Enabled || m4Active ? 'rgba(245,245,245,0.62)' : 'rgba(245,245,245,0.42)'}
+          fontSize="10"
+          fontFamily="var(--akai-font-mono)"
+        >
+          {mouse4Enabled ? 'HOLD TO TALK' : 'BACK (OFF)'}
+        </text>
+
+        {/* Right-side subtle MX badge */}
+        <text
+          x="234"
+          y="92"
+          fill="rgba(245,245,245,0.32)"
+          fontSize="10"
+          fontFamily="var(--akai-font-mono)"
+          letterSpacing="0.06em"
+        >
+          MX MASTER
+        </text>
+      </svg>
+    </div>
   );
 }
 
@@ -460,185 +1082,239 @@ export function AkaiOnboardingFlow({
   const effectiveWebMode = useMemo(() => webMode ?? isWebMode(), [webMode]);
   const stored = useMemo(() => loadOnboardingState(), []);
 
-  const [step, setStep] = useState<OnboardingStepId>(
-    initialStep ?? stored?.lastStep ?? 'account',
+  const [step, setStep] = useState<ActiveOnboardingStepId>(() =>
+    normalizeOnboardingStep(initialStep ?? stored?.lastStep ?? 'permissions'),
   );
-  const [domainIndex, setDomainIndex] = useState(0);
-  const [utcStamp, setUtcStamp] = useState(() => formatUtcStamp(new Date()));
 
-  // Stage 1: Account / Signup
-  const [authMode, setAuthMode] = useState<'signup' | 'login'>(
-    stored?.account?.authMode ?? 'signup',
-  );
-  const [fullName, setFullName] = useState(stored?.account?.fullName ?? '');
-  const [email, setEmail] = useState(stored?.account?.email ?? '');
-  const [workspaceName, setWorkspaceName] = useState(stored?.account?.workspaceName ?? '');
-  const [teamSize, setTeamSize] = useState(stored?.account?.teamSize ?? '1-20');
-  const [role, setRole] = useState<string>(stored?.account?.role ?? ROLE_OPTIONS[1]);
-  const [useCases, setUseCases] = useState<string[]>(
-    stored?.account?.useCases && stored.account.useCases.length > 0
-      ? stored.account.useCases
-      : ['System-wide dictation', 'Meeting call notes', 'AI prompts & Transform'],
-  );
-  const [accountError, setAccountError] = useState<string | null>(null);
-
-  // Stage 2: Profile, Style & Dictionary Calibration
-  const [styleCategory, setStyleCategory] = useState<StyleCategory>('work');
-  const [autoSwitchStyleByApp, setAutoSwitchStyleByApp] = useState(true);
-  const [removeFillerWords, setRemoveFillerWords] = useState(true);
-  const [language, setLanguage] = useState('auto');
-  const [seedVocabulary, setSeedVocabulary] = useState('Open Flow, Orca, Wispr, T3');
-  const [t3DefaultProject, setT3DefaultProject] = useState('');
-
-  // Stage 3: AI & Speech Engine (BYOM)
-  const [sttProvider, setSttProvider] = useState<SttProvider>('whisper-local');
-  const [llmProvider, setLlmProvider] = useState<LlmProvider>('none');
-  const [openaiApiKey, setOpenaiApiKey] = useState('');
-  const [groqApiKey, setGroqApiKey] = useState('');
-  const [deepgramApiKey, setDeepgramApiKey] = useState('');
-  const [anthropicApiKey, setAnthropicApiKey] = useState('');
-  const [showKey, setShowKey] = useState(false);
-  const [testStatus, setTestStatus] = useState<{
-    state: 'idle' | 'testing' | 'ok' | 'error';
-    message: string;
-  }>({ state: 'idle', message: '' });
-  const testSeqRef = useRef(0);
-
-  // Stage 4: Permissions, Mic & Hotkey
+  // Step 1: Permissions
   const [permissions, setPermissions] = useState<PermissionsState>({
-    microphone: 'not-determined',
+    microphone: stored?.micVerified ? 'granted' : 'not-determined',
     accessibility: 'not-determined',
   });
-  const [audioDevices, setAudioDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState('');
-  const [hotkey, setHotkey] = useState('Alt+Space');
-  const [recordingHotkey, setRecordingHotkey] = useState(false);
-  const [launchAtLogin, setLaunchAtLogin] = useState(true);
-  const [overlayAlwaysVisible, setOverlayAlwaysVisible] = useState(false);
-  const [micTesting, setMicTesting] = useState(false);
-  const [micVerified, setMicVerified] = useState(Boolean(stored?.micVerified));
-  const [hotkeyVerified, setHotkeyVerified] = useState(Boolean(stored?.hotkeyVerified));
-  const [waveformBars, setWaveformBars] = useState<number[]>([
-    10, 14, 18, 12, 22, 16, 26, 18, 14, 20, 15, 11,
-  ]);
-  const [micTestNote, setMicTestNote] = useState<string>('');
-  const micTimerRef = useRef<number | null>(null);
+  const [permissionNote, setPermissionNote] = useState<string>('');
+  const [micVerified, setMicVerified] = useState<boolean>(Boolean(stored?.micVerified));
 
-  // Stage 5: Installation & Finalize
+  // Step 2: Shortcut (MX Keys / MacBook / MX Mouse)
+  const [deviceTab, setDeviceTab] = useState<DeviceTabId>('mx-keys');
+  const [keyboardPreset, setKeyboardPreset] = useState<KeyboardPreset>('mx-keys');
+  const [hotkey, setHotkey] = useState<string>('Control+Alt');
+  const [mouseButton, setMouseButton] = useState<string>('');
+  const [mouseSendButton, setMouseSendButton] = useState<string>('');
+  const [hotkeyVerified, setHotkeyVerified] = useState<boolean>(Boolean(stored?.hotkeyVerified));
+  const [mouseVerified, setMouseVerified] = useState<boolean>(Boolean(stored?.mouseVerified));
+  const [mouse5Verified, setMouse5Verified] = useState<boolean>(false);
+  const [heldTokens, setHeldTokens] = useState<string[]>([]);
+  const [activeMouseBtn, setActiveMouseBtn] = useState<string | null>(null);
+  const [isHoldingTarget, setIsHoldingTarget] = useState<boolean>(false);
+  const [recordingCustom, setRecordingCustom] = useState<boolean>(false);
+  const peakModifiersRef = useRef<Set<string>>(new Set());
+  const mouseClearedByUserRef = useRef<boolean>(false);
+
+  // Step 3: Voice Test & Live Transcription Notch
+  const [overlayPosition, setOverlayPosition] = useState<OverlayPosition>('top');
+  const [notchPhase, setNotchPhase] = useState<NotchPhase>('ready');
+  const [notchBars, setNotchBars] = useState<number[]>([...IDLE_BARS]);
+  const [listenSeconds, setListenSeconds] = useState<number>(0);
+  const [liveTranscript, setLiveTranscript] = useState<string>('');
+  const [checkedResult, setCheckedResult] = useState<CheckedTranscriptResult | null>(() =>
+    stored?.testedTranscript
+      ? {
+          rawText: stored.testedTranscript,
+          cleanedText: stored.testedTranscript,
+          fixes: ['Checked'],
+          changed: false,
+        }
+      : null,
+  );
+  const [testWpm, setTestWpm] = useState<number>(stored?.testWpm ?? 0);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [showApiKeyField, setShowApiKeyField] = useState<boolean>(false);
+  const [optionalApiKey, setOptionalApiKey] = useState<string>('');
+  const [apiKeySavedNotice, setApiKeySavedNotice] = useState<string>('');
+
+  // Step 4: Ready / Download
   const [installerInfo, setInstallerInfo] = useState<InstallerInfo>(DEFAULT_INSTALLER_INFO);
-  const [installerDownloaded, setInstallerDownloaded] = useState(
+  const [installerDownloaded, setInstallerDownloaded] = useState<boolean>(
     Boolean(stored?.installerDownloaded),
   );
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [isCompleting, setIsCompleting] = useState(false);
+  const [copiedTerminal, setCopiedTerminal] = useState<boolean>(false);
+  const [isCompleting, setIsCompleting] = useState<boolean>(false);
   const [completionError, setCompletionError] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-  const settingsHydratedRef = useRef(false);
+
+  const apiKeyId = useId();
   const dirtyFieldsRef = useRef(new Set<string>());
   const markDirty = useCallback((field: string) => {
     dirtyFieldsRef.current.add(field);
   }, []);
 
-  const nameId = useId();
-  const emailId = useId();
-  const workspaceId = useId();
-  const teamSizeId = useId();
-  const roleId = useId();
-  const langId = useId();
-  const vocabId = useId();
-  const t3ProjectId = useId();
-  const apiKeyId = useId();
-  const micSelectId = useId();
+  // Audio / speech capture refs for Step 3
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const listenStartRef = useRef<number>(0);
+  const listenTimerRef = useRef<number | null>(null);
+  const capturedSpeechRef = useRef<string>('');
+  const simTimersRef = useRef<number[]>([]);
+  const copyTimerRef = useRef<number | null>(null);
+  const mouseFlashTimerRef = useRef<number | null>(null);
+  const notchPhaseRef = useRef<NotchPhase>('ready');
+  const startedByHoldRef = useRef<boolean>(false);
+  const usingNativeDictationRef = useRef<boolean>(false);
+  const hasElectronSttConfigRef = useRef<boolean>(false);
+  const savedApiKeyRef = useRef<string>('');
+  const nativeDictationErrorRef = useRef<string | null>(null);
+  const nativeDictationUnsubsRef = useRef<Unsubscribe[]>([]);
+  const receivedNativeAudioLevelRef = useRef<boolean>(false);
+  const speakPointerDownAtRef = useRef<number | null>(null);
+  const speakStartedOnDownRef = useRef<boolean>(false);
+  const suppressSpeakClickAtRef = useRef<number | null>(null);
 
-  // Subtle Akai rotating hero keyword + live UTC telemetry clock
-  useEffect(() => {
-    const clockId = window.setInterval(() => {
-      setUtcStamp(formatUtcStamp(new Date()));
-    }, 1000);
-    const domainId = window.setInterval(() => {
-      setDomainIndex((prev) => (prev + 1) % HERO_ROTATING_DOMAINS.length);
-    }, 2800);
-    return () => {
-      window.clearInterval(clockId);
-      window.clearInterval(domainId);
-    };
+  const getNotchPhase = useCallback((): NotchPhase => notchPhaseRef.current, []);
+
+  const updateNotchPhase = useCallback((next: NotchPhase) => {
+    notchPhaseRef.current = next;
+    setNotchPhase(next);
   }, []);
 
-  // Load existing Settings, permissions, audio devices, and installer metadata
+  const cleanupNativeDictationListeners = useCallback(() => {
+    for (const unsub of nativeDictationUnsubsRef.current) {
+      try {
+        unsub();
+      } catch {
+        // Ignore listener cleanup errors.
+      }
+    }
+    nativeDictationUnsubsRef.current = [];
+  }, []);
+
+  const clearSimulationTimers = useCallback(() => {
+    for (const id of simTimersRef.current) {
+      window.clearTimeout(id);
+      window.clearInterval(id);
+    }
+    simTimersRef.current = [];
+  }, []);
+
+  const stopAudioHardware = useCallback(
+    (options?: { keepNativeListeners?: boolean }) => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (listenTimerRef.current !== null) {
+        window.clearInterval(listenTimerRef.current);
+        listenTimerRef.current = null;
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.onresult = null;
+          recognitionRef.current.onerror = null;
+          recognitionRef.current.onend = null;
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop errors.
+        }
+        recognitionRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore stop errors.
+        }
+      }
+      mediaRecorderRef.current = null;
+      if (mediaStreamRef.current) {
+        for (const track of mediaStreamRef.current.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        mediaStreamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        const ctx = audioContextRef.current;
+        audioContextRef.current = null;
+        analyserRef.current = null;
+        if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => undefined);
+        }
+      }
+      if (!options?.keepNativeListeners) {
+        cleanupNativeDictationListeners();
+      }
+      if (usingNativeDictationRef.current) {
+        usingNativeDictationRef.current = false;
+        void Promise.resolve(getBridge()?.dictation?.cancel?.()).catch(() => undefined);
+      }
+    },
+    [cleanupNativeDictationListeners],
+  );
+
+  // Load initial persisted settings, OS permissions, and Mac installer metadata
   useEffect(() => {
     let cancelled = false;
 
-    const loadInitial = async () => {
-      const api = typeof window !== 'undefined' ? window.openflow : undefined;
+    const hydrate = async () => {
+      const bridge = getBridge();
       try {
-        const currentSettings = (await api?.settings?.get?.()) as Settings | undefined;
+        const currentSettings = await bridge?.settings?.get?.();
         if (!cancelled && currentSettings) {
           const dirty = dirtyFieldsRef.current;
-          if (!dirty.has('sttProvider') && currentSettings.transcription?.sttProvider) {
-            setSttProvider(currentSettings.transcription.sttProvider);
-          }
-          if (!dirty.has('language') && currentSettings.transcription?.language) {
-            setLanguage(currentSettings.transcription.language);
-          }
-          if (!dirty.has('apiKey') && currentSettings.transcription?.openaiApiKey) {
-            setOpenaiApiKey(currentSettings.transcription.openaiApiKey);
-          }
-          if (!dirty.has('apiKey') && currentSettings.transcription?.groqApiKey) {
-            setGroqApiKey(currentSettings.transcription.groqApiKey);
-          }
-          if (!dirty.has('apiKey') && currentSettings.transcription?.deepgramApiKey) {
-            setDeepgramApiKey(currentSettings.transcription.deepgramApiKey);
-          }
-          if (!dirty.has('llmProvider') && currentSettings.formatting?.llmProvider) {
-            setLlmProvider(currentSettings.formatting.llmProvider);
-          }
-          if (!dirty.has('apiKey') && currentSettings.formatting?.anthropicApiKey) {
-            setAnthropicApiKey(currentSettings.formatting.anthropicApiKey);
-          }
-          if (!dirty.has('styleCategory') && currentSettings.formatting?.activeStyleCategory) {
-            setStyleCategory(currentSettings.formatting.activeStyleCategory);
-          }
-          if (!dirty.has('autoSwitchStyleByApp') && typeof currentSettings.formatting?.autoSwitchStyleByApp === 'boolean') {
-            setAutoSwitchStyleByApp(currentSettings.formatting.autoSwitchStyleByApp);
-          }
-          if (!dirty.has('removeFillerWords') && typeof currentSettings.formatting?.removeFillerWords === 'boolean') {
-            setRemoveFillerWords(currentSettings.formatting.removeFillerWords);
-          }
           if (!dirty.has('hotkey') && currentSettings.hotkeys?.pushToTalk) {
-            setHotkey(currentSettings.hotkeys.pushToTalk);
+            const loadedKey = normalizeTriggerToken(currentSettings.hotkeys.pushToTalk);
+            setHotkey(loadedKey);
+            if (!dirty.has('deviceTab')) {
+              if (currentSettings.hotkeys.keyboardPreset === 'macbook' || loadedKey === 'Fn' || loadedKey === 'Alt+Space') {
+                setDeviceTab('macbook');
+                setKeyboardPreset('macbook');
+              } else if (currentSettings.hotkeys.keyboardPreset === 'mx-keys' || loadedKey === 'Control+Alt' || loadedKey === 'RightAlt') {
+                setDeviceTab('mx-keys');
+                setKeyboardPreset('mx-keys');
+              }
+            }
           }
-          if (!dirty.has('selectedDeviceId') && currentSettings.audio?.inputDeviceId) {
-            setSelectedDeviceId(currentSettings.audio.inputDeviceId);
+          if (!dirty.has('mouseButton') && typeof currentSettings.hotkeys?.mouseButton === 'string') {
+            setMouseButton(currentSettings.hotkeys.mouseButton);
           }
-          if (!dirty.has('launchAtLogin') && typeof currentSettings.general?.launchAtLogin === 'boolean') {
-            setLaunchAtLogin(currentSettings.general.launchAtLogin);
+          if (!dirty.has('mouseSendButton') && typeof currentSettings.hotkeys?.mouseSendButton === 'string') {
+            setMouseSendButton(currentSettings.hotkeys.mouseSendButton);
           }
-          if (!dirty.has('overlayAlwaysVisible') && typeof currentSettings.general?.overlayAlwaysVisible === 'boolean') {
-            setOverlayAlwaysVisible(currentSettings.general.overlayAlwaysVisible);
+          if (
+            !dirty.has('overlayPosition') &&
+            (currentSettings.general?.overlayPosition === 'top' ||
+              currentSettings.general?.overlayPosition === 'bottom')
+          ) {
+            setOverlayPosition(currentSettings.general.overlayPosition);
           }
-          if (!dirty.has('t3DefaultProject') && currentSettings.t3?.defaultProject) {
-            setT3DefaultProject(currentSettings.t3.defaultProject);
-          }
-          if (!dirty.has('account') && currentSettings.onboarding?.account && !stored?.account) {
-            const acc = currentSettings.onboarding.account;
-            if (acc.fullName) setFullName(acc.fullName);
-            if (acc.email) setEmail(acc.email);
-            if (acc.workspaceName) setWorkspaceName(acc.workspaceName);
-            if (acc.teamSize) setTeamSize(acc.teamSize);
-            if (acc.role) setRole(acc.role);
-            if (Array.isArray(acc.useCases) && acc.useCases.length > 0) {
-              setUseCases(acc.useCases);
+          const tx = currentSettings.transcription;
+          hasElectronSttConfigRef.current = Boolean(
+            tx?.groqApiKey ||
+              tx?.openaiApiKey ||
+              tx?.deepgramApiKey ||
+              tx?.localWhisperModelPath ||
+              tx?.customEndpointUrl,
+          );
+          if (!dirty.has('apiKey')) {
+            const existingKey = tx?.groqApiKey || tx?.openaiApiKey || '';
+            if (existingKey) {
+              setOptionalApiKey(existingKey);
+              savedApiKeyRef.current = existingKey;
             }
           }
         }
       } catch {
-        // Ignore bridge errors in standalone environments.
-      } finally {
-        settingsHydratedRef.current = true;
+        // Non-fatal in standalone web preview.
       }
 
       try {
-        const perm = await api?.app?.checkPermissions?.();
+        const perm = await bridge?.app?.checkPermissions?.();
         if (!cancelled && perm) {
           setPermissions(perm);
           if (perm.microphone === 'granted') {
@@ -646,21 +1322,7 @@ export function AkaiOnboardingFlow({
           }
         }
       } catch {
-        // Ignore permission query errors.
-      }
-
-      try {
-        const devices = await api?.audio?.listDevices?.();
-        if (!cancelled && Array.isArray(devices) && devices.length > 0) {
-          setAudioDevices(
-            devices.map((d, idx) => ({
-              deviceId: d.deviceId,
-              label: d.label || `Microphone ${idx + 1}`,
-            })),
-          );
-        }
-      } catch {
-        // Ignore audio device errors.
+        // Non-fatal.
       }
 
       if (effectiveWebMode && typeof fetch === 'function') {
@@ -676,301 +1338,138 @@ export function AkaiOnboardingFlow({
             }
           }
         } catch {
-          // Keep default metadata if offline or running in unit tests.
+          // Keep default metadata if offline or in unit tests.
         }
       }
     };
 
-    void loadInitial();
+    void hydrate();
     return () => {
       cancelled = true;
     };
-  }, [effectiveWebMode, stored]);
+  }, [effectiveWebMode]);
 
-  // Clean up active timers on unmount
+  // Poll macOS permissions while on Step 1 in Electron mode so toggling System Settings updates live
+  useEffect(() => {
+    if (step !== 'permissions' || effectiveWebMode) return;
+    const bridge = getBridge();
+    if (!bridge?.app?.checkPermissions) return;
+
+    let cancelled = false;
+    const poll = window.setInterval(async () => {
+      try {
+        const perm = await bridge.app?.checkPermissions?.();
+        if (!cancelled && perm) {
+          setPermissions(perm);
+          if (perm.microphone === 'granted') setMicVerified(true);
+        }
+      } catch {
+        // Ignore poll errors.
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+    };
+  }, [effectiveWebMode, step]);
+
+  // Enable native CGEvent test mode on Steps 2 & 3 so testing shortcuts/voice never triggers background injection
+  useEffect(() => {
+    if (step === 'shortcut' || step === 'test') {
+      setNativeTestMode(true);
+      return () => {
+        setNativeTestMode(false);
+      };
+    }
+    setRecordingCustom(false);
+    setHeldTokens([]);
+    setActiveMouseBtn(null);
+    setIsHoldingTarget(false);
+    return undefined;
+  }, [step]);
+
+  // Stop any running audio/simulation when leaving Step 3 or unmounting
+  useEffect(() => {
+    if (step !== 'test') {
+      clearSimulationTimers();
+      stopAudioHardware();
+      if (notchPhaseRef.current === 'listening' || notchPhaseRef.current === 'checking') {
+        updateNotchPhase('ready');
+        setNotchBars([...IDLE_BARS]);
+      }
+    }
+  }, [clearSimulationTimers, step, stopAudioHardware, updateNotchPhase]);
+
   useEffect(() => {
     return () => {
-      if (micTimerRef.current !== null) {
-        window.clearInterval(micTimerRef.current);
-      }
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      clearSimulationTimers();
+      stopAudioHardware();
+      setNativeTestMode(false);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (mouseFlashTimerRef.current !== null) window.clearTimeout(mouseFlashTimerRef.current);
     };
-  }, []);
-
-  // Hotkey capture listener when recording a custom shortcut
-  useEffect(() => {
-    if (!recordingHotkey) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === 'Escape') {
-        setRecordingHotkey(false);
-        return;
-      }
-      if (['Meta', 'Control', 'Alt', 'Shift'].includes(event.key)) {
-        return;
-      }
-      const parts: string[] = [];
-      if (event.metaKey) parts.push('CommandOrControl');
-      if (event.ctrlKey) parts.push('Control');
-      if (event.altKey) parts.push('Alt');
-      if (event.shiftKey) parts.push('Shift');
-
-      const keyName =
-        event.code === 'Space' || event.key === ' '
-          ? 'Space'
-          : event.key.length === 1
-            ? event.key.toUpperCase()
-            : event.key;
-      parts.push(keyName);
-      markDirty('hotkey');
-      setHotkey(parts.join('+'));
-      setHotkeyVerified(true);
-      setRecordingHotkey(false);
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [markDirty, recordingHotkey]);
-
-  const stepIndex = useMemo(
-    () => ONBOARDING_STEPS.findIndex((s) => s.id === step),
-    [step],
-  );
-  const currentStepMeta = ONBOARDING_STEPS[stepIndex] ?? ONBOARDING_STEPS[0];
-
-  const selectedStyleMeta = useMemo(
-    () => STYLE_PRESET_CARDS.find((item) => item.id === styleCategory) ?? STYLE_PRESET_CARDS[0],
-    [styleCategory],
-  );
-
-  const selectedSttMeta = useMemo(
-    () => STT_ENGINE_OPTIONS.find((item) => item.id === sttProvider) ?? STT_ENGINE_OPTIONS[0],
-    [sttProvider],
-  );
-
-  const parsedVocabularyList = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const raw of seedVocabulary.split(/[\n,;]+/)) {
-      const cleaned = raw.trim().slice(0, 80);
-      if (!cleaned) continue;
-      const key = cleaned.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(cleaned);
-      if (out.length >= 24) break;
-    }
-    return out;
-  }, [seedVocabulary]);
+  }, [clearSimulationTimers, stopAudioHardware]);
 
   const buildOnboardingRecord = useCallback(
-    (overrides: Partial<OnboardingSettings> = {}): OnboardingSettings => {
-      const cleanName = fullName.trim() || (email.trim() ? email.trim().split('@')[0] : 'Operator');
-      const account: OnboardingAccountProfile = {
-        fullName: cleanName.slice(0, 120),
-        email: email.trim().slice(0, 200),
-        workspaceName: (workspaceName.trim() || `${cleanName}'s Workspace`).slice(0, 120),
-        teamSize,
-        role,
-        useCases,
-        authMode,
-        createdAt: stored?.account?.createdAt ?? Date.now(),
-      };
-      return {
-        completed: overrides.completed ?? false,
-        completedAt: overrides.completedAt ?? null,
-        lastStep: overrides.lastStep ?? step,
-        skipped: overrides.skipped ?? false,
-        account,
-        macAppInstalled: overrides.macAppInstalled ?? !effectiveWebMode,
-        micVerified: overrides.micVerified ?? micVerified,
-        hotkeyVerified: overrides.hotkeyVerified ?? hotkeyVerified,
-        installerDownloaded: overrides.installerDownloaded ?? installerDownloaded,
-      };
-    },
+    (overrides: Partial<OnboardingSettings> = {}): OnboardingSettings => ({
+      completed: overrides.completed ?? false,
+      completedAt: overrides.completedAt ?? null,
+      lastStep: overrides.lastStep ?? step,
+      skipped: overrides.skipped ?? false,
+      account: stored?.account ?? null,
+      macAppInstalled: overrides.macAppInstalled ?? !effectiveWebMode,
+      micVerified: overrides.micVerified ?? micVerified,
+      hotkeyVerified: overrides.hotkeyVerified ?? hotkeyVerified,
+      mouseVerified: overrides.mouseVerified ?? mouseVerified,
+      installerDownloaded: overrides.installerDownloaded ?? installerDownloaded,
+      testWpm: overrides.testWpm ?? (testWpm > 0 ? testWpm : undefined),
+      testedTranscript: overrides.testedTranscript ?? checkedResult?.cleanedText,
+    }),
     [
-      authMode,
+      checkedResult?.cleanedText,
       effectiveWebMode,
-      email,
-      fullName,
       hotkeyVerified,
       installerDownloaded,
       micVerified,
-      role,
+      mouseVerified,
       step,
-      stored?.account?.createdAt,
-      teamSize,
-      useCases,
-      workspaceName,
+      stored?.account,
+      testWpm,
     ],
   );
 
-  const persistDraftToServer = useCallback(
-    async (record: OnboardingSettings) => {
+  const persistProgress = useCallback(
+    (nextStep: ActiveOnboardingStepId, overrides: Partial<OnboardingSettings> = {}) => {
+      const record = buildOnboardingRecord({ lastStep: nextStep, ...overrides });
       saveOnboardingState(record);
-      if (effectiveWebMode && typeof fetch === 'function') {
-        try {
-          await fetch('/api/onboarding', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(record),
-          });
-        } catch {
-          // Server sync is best-effort; localStorage + webShim already hold state.
-        }
-      }
-    },
-    [effectiveWebMode],
-  );
-
-  const toggleUseCase = useCallback((label: string) => {
-    setUseCases((prev) =>
-      prev.includes(label) ? prev.filter((item) => item !== label) : [...prev, label],
-    );
-  }, []);
-
-  const handleAccountSubmit = useCallback(
-    (event: React.FormEvent<HTMLFormElement>) => {
-      event.preventDefault();
-      const trimmedEmail = email.trim();
-      const trimmedName = fullName.trim();
-
-      if (authMode === 'signup' && !trimmedName) {
-        setAccountError('Please enter your name to create your Open Flow workspace.');
-        return;
-      }
-      if (!trimmedEmail || !EMAIL_REGEX.test(trimmedEmail)) {
-        setAccountError('Please enter a valid work or personal email address.');
-        return;
-      }
-
-      setAccountError(null);
-      const record = buildOnboardingRecord({ lastStep: 'profile' });
-      void persistDraftToServer(record);
-      setStep('profile');
-    },
-    [authMode, buildOnboardingRecord, email, fullName, persistDraftToServer],
-  );
-
-  const goToStep = useCallback(
-    (target: OnboardingStepId) => {
-      setAccountError(null);
-      setCompletionError(null);
-      const record = buildOnboardingRecord({ lastStep: target });
-      saveOnboardingState(record);
-      setStep(target);
     },
     [buildOnboardingRecord],
   );
 
-  const activeProviderKey = useMemo(() => {
-    if (sttProvider === 'openai') return openaiApiKey;
-    if (sttProvider === 'groq') return groqApiKey;
-    if (sttProvider === 'deepgram') return deepgramApiKey;
-    if (llmProvider === 'anthropic') return anthropicApiKey;
-    return '';
-  }, [anthropicApiKey, deepgramApiKey, groqApiKey, llmProvider, openaiApiKey, sttProvider]);
-
-  const setActiveProviderKey = useCallback(
-    (nextVal: string) => {
-      markDirty('apiKey');
-      if (sttProvider === 'openai') {
-        setOpenaiApiKey(nextVal);
-      } else if (sttProvider === 'groq') {
-        setGroqApiKey(nextVal);
-      } else if (sttProvider === 'deepgram') {
-        setDeepgramApiKey(nextVal);
-      } else if (llmProvider === 'anthropic') {
-        setAnthropicApiKey(nextVal);
-      }
-      if (testStatus.state !== 'idle') {
-        setTestStatus({ state: 'idle', message: '' });
-      }
+  const goToStep = useCallback(
+    (target: ActiveOnboardingStepId) => {
+      setCompletionError(null);
+      setVoiceError(null);
+      persistProgress(target);
+      setStep(target);
     },
-    [llmProvider, markDirty, sttProvider, testStatus.state],
+    [persistProgress],
   );
 
-  const handleVerifyProvider = useCallback(async () => {
-    const seq = ++testSeqRef.current;
-
-    if (sttProvider === 'whisper-local' && llmProvider === 'none') {
-      setTestStatus({
-        state: 'ok',
-        message: 'Local offline pipeline verified · Zero API key required',
-      });
-      return;
-    }
-
-    const providerToTest = selectedSttMeta.requiresKey ? sttProvider : llmProvider;
-    const keyToTest = activeProviderKey.trim();
-
-    if (selectedSttMeta.requiresKey && !keyToTest) {
-      setTestStatus({
-        state: 'error',
-        message: `Enter your ${selectedSttMeta.name} API key first, or select Local Whisper for $0 offline mode.`,
-      });
-      return;
-    }
-
-    setTestStatus({ state: 'testing', message: 'Verifying model handshake…' });
+  // Step 1 handlers
+  const handleAllowMicrophone = useCallback(async () => {
+    setPermissionNote('');
+    const bridge = getBridge();
     try {
-      const api = typeof window !== 'undefined' ? window.openflow : undefined;
-      if (api?.provider?.test) {
-        const res = await api.provider.test({
-          kind: selectedSttMeta.requiresKey ? 'stt' : 'llm',
-          provider: providerToTest,
-          apiKey: keyToTest,
-          model: selectedSttMeta.model,
-        });
-        if (seq !== testSeqRef.current) return;
-        if (res.ok) {
-          setTestStatus({
-            state: 'ok',
-            message: res.latencyMs
-              ? `Verified · ${res.latencyMs}ms latency`
-              : 'Provider connection verified',
-          });
-        } else {
-          setTestStatus({
-            state: 'error',
-            message: res.error || 'Could not reach provider endpoint. You can still continue and configure later.',
-          });
-        }
-      } else {
-        if (seq !== testSeqRef.current) return;
-        setTestStatus({
-          state: 'ok',
-          message: 'API key stored locally for your workspace.',
-        });
-      }
-    } catch (err) {
-      if (seq !== testSeqRef.current) return;
-      setTestStatus({
-        state: 'error',
-        message:
-          err instanceof Error && err.message
-            ? err.message
-            : 'Verification failed. Check your key or continue with Local mode.',
-      });
-    }
-  }, [activeProviderKey, llmProvider, selectedSttMeta, sttProvider]);
-
-  const handleRequestMicPermission = useCallback(async () => {
-    const api = typeof window !== 'undefined' ? window.openflow : undefined;
-    try {
-      if (api?.app?.requestPermission) {
-        const granted = await api.app.requestPermission('microphone');
-        setPermissions((prev) => ({
-          ...prev,
-          microphone: granted ? 'granted' : 'denied',
-        }));
+      if (!effectiveWebMode && bridge?.app?.requestPermission) {
+        const granted = await bridge.app.requestPermission('microphone');
+        setPermissions((prev) => ({ ...prev, microphone: granted ? 'granted' : 'denied' }));
         if (granted) {
           setMicVerified(true);
-          setMicTestNote('Microphone access granted.');
         } else {
-          setMicTestNote('Microphone denied — open macOS Privacy & Security → Microphone to allow.');
+          // Main's requestPermission already opens System Settings via openSettingsIfDenied: true.
+          setPermissionNote('Enable Open Flow in macOS Privacy & Security → Microphone.');
         }
         return;
       }
@@ -982,100 +1481,1244 @@ export function AkaiOnboardingFlow({
         }
         setPermissions((prev) => ({ ...prev, microphone: 'granted' }));
         setMicVerified(true);
-        setMicTestNote('Browser microphone permission granted.');
         return;
       }
 
       setPermissions((prev) => ({ ...prev, microphone: 'granted' }));
       setMicVerified(true);
-      setMicTestNote('Simulated microphone permission ready for staging preview.');
     } catch {
       setPermissions((prev) => ({ ...prev, microphone: 'denied' }));
-      setMicTestNote('Could not access browser microphone. You can still test with Simulate Voice Check.');
+      setPermissionNote('Browser blocked mic access. You can allow it in your browser bar or continue.');
     }
-  }, []);
+  }, [effectiveWebMode]);
 
-  const handleRequestAccessibility = useCallback(async () => {
-    const api = typeof window !== 'undefined' ? window.openflow : undefined;
+  const handleAllowAccessibility = useCallback(async () => {
+    if (effectiveWebMode) return;
+    setPermissionNote('');
+    const bridge = getBridge();
     try {
-      if (api?.app?.requestPermission) {
-        const granted = await api.app.requestPermission('accessibility');
+      if (bridge?.app?.requestPermission) {
+        const granted = await bridge.app.requestPermission('accessibility');
         setPermissions((prev) => ({
           ...prev,
           accessibility: granted ? 'granted' : prev.accessibility,
         }));
-        if (!granted && api.app.openPermissionSettings) {
-          await api.app.openPermissionSettings('accessibility');
+        if (!granted) {
+          // Do NOT also call openPermissionSettings('accessibility') here —
+          // main's requestPermission('accessibility') already opens System Settings.
+          setPermissionNote('Toggle Open Flow on in System Settings → Accessibility.');
+        }
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }, [effectiveWebMode]);
+
+  // Step 2: Device tab selection
+  const handleSelectDeviceTab = useCallback(
+    (tab: DeviceTabId) => {
+      markDirty('deviceTab');
+      setDeviceTab(tab);
+      peakModifiersRef.current.clear();
+      setRecordingCustom(false);
+      setHeldTokens([]);
+      setIsHoldingTarget(false);
+
+      if (tab === 'mx-keys') {
+        markDirty('hotkey');
+        setKeyboardPreset('mx-keys');
+        if (hotkey !== 'Control+Alt' && hotkey !== 'RightAlt') {
+          setHotkey('Control+Alt');
+          setHotkeyVerified(false);
+        }
+      } else if (tab === 'macbook') {
+        markDirty('hotkey');
+        setKeyboardPreset('macbook');
+        if (hotkey !== 'Fn' && hotkey !== 'Alt+Space') {
+          setHotkey('Fn');
+          setHotkeyVerified(false);
+        }
+      } else if (tab === 'mx-mouse') {
+        if (!mouseButton && !mouseClearedByUserRef.current) {
+          markDirty('mouseButton');
+          setMouseButton('Mouse4');
+        }
+      }
+    },
+    [hotkey, markDirty, mouseButton],
+  );
+
+  const handleSelectHotkeyPreset = useCallback(
+    (presetValue: string, presetKind: KeyboardPreset) => {
+      markDirty('hotkey');
+      peakModifiersRef.current.clear();
+      setKeyboardPreset(presetKind);
+      setHotkey(presetValue);
+      setHotkeyVerified(false);
+      setRecordingCustom(false);
+      setIsHoldingTarget(false);
+    },
+    [markDirty],
+  );
+
+  const handleToggleMouseTalk = useCallback(() => {
+    markDirty('mouseButton');
+    setMouseButton((prev) => {
+      if (prev) {
+        mouseClearedByUserRef.current = true;
+        setMouseVerified(false);
+        setActiveMouseBtn(null);
+        return '';
+      }
+      mouseClearedByUserRef.current = false;
+      return 'Mouse4';
+    });
+  }, [markDirty]);
+
+  const handleClearMouseBindings = useCallback(() => {
+    markDirty('mouseButton');
+    markDirty('mouseSendButton');
+    mouseClearedByUserRef.current = true;
+    setMouseButton('');
+    setMouseSendButton('');
+    setMouseVerified(false);
+    setMouse5Verified(false);
+    setActiveMouseBtn(null);
+  }, [markDirty]);
+
+  const handleToggleMouseSend = useCallback(() => {
+    markDirty('mouseSendButton');
+    setMouseSendButton((prev) => (prev ? '' : 'Mouse5'));
+  }, [markDirty]);
+
+  const flashMouseButton = useCallback((btn: 'Mouse4' | 'Mouse5') => {
+    setActiveMouseBtn(btn);
+    if (btn === 'Mouse4') {
+      markDirty('mouseButton');
+      mouseClearedByUserRef.current = false;
+      if (!mouseButton) setMouseButton('Mouse4');
+      setMouseVerified(true);
+    } else if (btn === 'Mouse5') {
+      setMouse5Verified(true);
+    }
+    if (mouseFlashTimerRef.current !== null) {
+      window.clearTimeout(mouseFlashTimerRef.current);
+    }
+    mouseFlashTimerRef.current = window.setTimeout(() => {
+      setActiveMouseBtn(null);
+    }, 360);
+  }, [markDirty, mouseButton]);
+
+  // Step 2: Live DOM keyboard + mouse listeners AND Native CGEvent input stream
+  useEffect(() => {
+    if (step !== 'shortcut') return;
+
+    const cancelCustomRecording = () => {
+      peakModifiersRef.current.clear();
+      setHeldTokens([]);
+      setRecordingCustom(false);
+    };
+
+    const commitRecordedShortcut = (rawCombo: string) => {
+      const normalized = normalizeTriggerToken(rawCombo);
+      if (!normalized || normalized === 'Escape') {
+        cancelCustomRecording();
+        return;
+      }
+      peakModifiersRef.current.clear();
+      setHeldTokens([]);
+      markDirty('hotkey');
+      if (normalized === 'Control+Alt' || normalized === 'RightAlt') {
+        setKeyboardPreset('mx-keys');
+        setDeviceTab('mx-keys');
+      } else if (normalized === 'Fn' || normalized === 'Alt+Space') {
+        setKeyboardPreset('macbook');
+        setDeviceTab('macbook');
+      } else {
+        setKeyboardPreset('custom');
+        setDeviceTab((prev) => (prev === 'mx-mouse' ? 'mx-keys' : prev));
+      }
+      setHotkey(normalized);
+      setHotkeyVerified(true);
+      setRecordingCustom(false);
+    };
+
+    const applyDetectedNativeTrigger = (evt: NativeInputEvent) => {
+      const trigger = normalizeTriggerToken(evt.trigger || '');
+      const heldNorm = Array.isArray(evt.held)
+        ? evt.held.map(normalizeTriggerToken).filter(Boolean)
+        : [];
+
+      if (recordingCustom) {
+        if (trigger === 'Escape' || heldNorm.includes('Escape') || evt.keyCode === 53) {
+          cancelCustomRecording();
+          return;
+        }
+        if (evt.kind === 'mouse' || isMouseTrigger(trigger)) {
+          if (evt.action === 'down' && trigger) {
+            peakModifiersRef.current.clear();
+            mouseClearedByUserRef.current = false;
+            markDirty('mouseButton');
+            setMouseButton(trigger);
+            setDeviceTab('mx-mouse');
+            setMouseVerified(true);
+            setActiveMouseBtn(trigger);
+            setRecordingCustom(false);
+          }
+          return;
+        }
+
+        if (evt.action === 'down') {
+          const rawTokens =
+            heldNorm.length > 0
+              ? heldNorm
+              : trigger
+                ? trigger.split('+').map(normalizeTriggerToken).filter(Boolean)
+                : [];
+          if (rawTokens.includes('Escape')) {
+            cancelCustomRecording();
+            return;
+          }
+
+          const nonModifiers: string[] = [];
+          for (const tok of rawTokens) {
+            if (MODIFIER_TOKENS.has(tok)) {
+              peakModifiersRef.current.add(tok);
+            } else if (tok) {
+              nonModifiers.push(tok);
+            }
+          }
+
+          if (nonModifiers.length > 0) {
+            const modPrefix =
+              peakModifiersRef.current.size > 0
+                ? canonicalizeModifierCombo(peakModifiersRef.current)
+                : '';
+            const combo = modPrefix ? `${modPrefix}+${nonModifiers[0]}` : nonModifiers[0];
+            commitRecordedShortcut(combo);
+          } else {
+            setHeldTokens(Array.from(peakModifiersRef.current));
+          }
+          return;
+        }
+
+        // action === 'up': commit accumulated modifier chord/single modifier on release
+        if (peakModifiersRef.current.size > 0) {
+          const combo = canonicalizeModifierCombo(peakModifiersRef.current);
+          commitRecordedShortcut(combo);
+        } else {
+          setHeldTokens(heldNorm);
         }
         return;
       }
-      setPermissions((prev) => ({ ...prev, accessibility: 'granted' }));
-    } catch {
-      // Non-fatal in web staging.
-    }
-  }, []);
 
-  const handleToggleVoiceCheck = useCallback(() => {
-    if (micTesting) {
-      if (micTimerRef.current !== null) {
-        window.clearInterval(micTimerRef.current);
-        micTimerRef.current = null;
+      if (evt.kind === 'mouse' || isMouseTrigger(trigger)) {
+        if (evt.action === 'down') {
+          setActiveMouseBtn(trigger);
+          const targetMouse = normalizeTriggerToken(mouseButton || 'Mouse4');
+          if (trigger === targetMouse || (trigger === 'Mouse4' && (mouseButton || deviceTab === 'mx-mouse'))) {
+            mouseClearedByUserRef.current = false;
+            setMouseVerified(true);
+            if (!mouseButton) {
+              markDirty('mouseButton');
+              setMouseButton(trigger);
+            }
+          }
+          if (trigger === 'Mouse5') {
+            setMouse5Verified(true);
+          }
+        } else {
+          setActiveMouseBtn(null);
+        }
+        return;
       }
-      setMicTesting(false);
+
+      // Keyboard native event
+      if (evt.action === 'down') {
+        setHeldTokens(heldNorm.length > 0 ? heldNorm : trigger ? [trigger] : []);
+        if (doesNativeDownMatchTarget(evt, hotkey)) {
+          setIsHoldingTarget(true);
+          setHotkeyVerified(true);
+        }
+      } else {
+        setHeldTokens(heldNorm);
+        setIsHoldingTarget(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (recordingCustom) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Escape' || event.code === 'Escape') {
+          cancelCustomRecording();
+          return;
+        }
+        if (event.ctrlKey || event.key === 'Control') {
+          peakModifiersRef.current.add(event.code === 'ControlRight' ? 'RightControl' : 'Control');
+        }
+        if (event.altKey || event.key === 'Alt') {
+          peakModifiersRef.current.add(event.code === 'AltRight' ? 'RightAlt' : 'Alt');
+        }
+        if (event.metaKey || event.key === 'Meta') {
+          peakModifiersRef.current.add(event.code === 'MetaRight' ? 'RightCommand' : 'CommandOrControl');
+        }
+        if (event.shiftKey || event.key === 'Shift') {
+          peakModifiersRef.current.add(event.code === 'ShiftRight' ? 'RightShift' : 'Shift');
+        }
+        if (event.key === 'Fn' || event.code === 'Fn') {
+          peakModifiersRef.current.add('Fn');
+        }
+
+        // Do NOT commit on modifier down; wait for non-modifier key down OR modifier release
+        if (
+          ['Meta', 'Control', 'Alt', 'Shift', 'Fn'].includes(event.key) ||
+          event.code === 'Fn'
+        ) {
+          setHeldTokens(Array.from(peakModifiersRef.current));
+          return;
+        }
+
+        const keyName =
+          event.code === 'Space' || event.key === ' '
+            ? 'Space'
+            : event.key.length === 1
+              ? event.key.toUpperCase()
+              : event.key;
+        const modPrefix =
+          peakModifiersRef.current.size > 0
+            ? canonicalizeModifierCombo(peakModifiersRef.current)
+            : '';
+        commitRecordedShortcut(modPrefix ? `${modPrefix}+${keyName}` : keyName);
+        return;
+      }
+
+      // Live testing mode (DOM keyboard)
+      const active: string[] = [];
+      if (event.ctrlKey) active.push('Control');
+      if (event.altKey) active.push(event.code === 'AltRight' ? 'RightAlt' : 'Alt');
+      if (event.metaKey) active.push('CommandOrControl');
+      if (event.shiftKey) active.push('Shift');
+      if (event.code === 'Space' || event.key === ' ') active.push('Space');
+      else if (event.key === 'Fn' || event.code === 'Fn') active.push('Fn');
+      else if (!['Meta', 'Control', 'Alt', 'Shift'].includes(event.key)) {
+        active.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
+      }
+      setHeldTokens(active);
+
+      if (doesKeyboardEventMatchShortcut(event, hotkey)) {
+        event.preventDefault();
+        setIsHoldingTarget(true);
+        setHotkeyVerified(true);
+      }
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (recordingCustom) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Escape' || event.code === 'Escape') {
+          cancelCustomRecording();
+          return;
+        }
+        if (peakModifiersRef.current.size > 0) {
+          commitRecordedShortcut(canonicalizeModifierCombo(peakModifiersRef.current));
+        }
+        return;
+      }
+      setHeldTokens([]);
+      setIsHoldingTarget(false);
+    };
+
+    const handleMouseDown = (event: MouseEvent) => {
+      const mapped = mapDomMouseButton(event.button);
+      if (!mapped) return;
+      // Prevent Electron / Browser Back-Forward history navigation on Mouse 4 / Mouse 5!
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (recordingCustom) {
+        peakModifiersRef.current.clear();
+        mouseClearedByUserRef.current = false;
+        markDirty('mouseButton');
+        setMouseButton(mapped);
+        setDeviceTab('mx-mouse');
+        setMouseVerified(true);
+        setActiveMouseBtn(mapped);
+        setRecordingCustom(false);
+        return;
+      }
+
+      setActiveMouseBtn(mapped);
+      if (
+        (mapped === 'Mouse4' && (mouseButton || deviceTab === 'mx-mouse')) ||
+        (mouseButton && mapped === normalizeTriggerToken(mouseButton))
+      ) {
+        mouseClearedByUserRef.current = false;
+        setMouseVerified(true);
+        if (!mouseButton) {
+          markDirty('mouseButton');
+          setMouseButton(mapped);
+        }
+      } else if (mapped === 'Mouse5') {
+        setMouse5Verified(true);
+      }
+    };
+
+    const handleMouseUp = (event: MouseEvent) => {
+      const mapped = mapDomMouseButton(event.button);
+      if (!mapped) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setActiveMouseBtn(null);
+    };
+
+    const handleAuxClick = (event: MouseEvent) => {
+      if (mapDomMouseButton(event.button)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('mouseup', handleMouseUp, true);
+    window.addEventListener('auxclick', handleAuxClick, true);
+
+    // Subscribe to native Swift CGEvent stream in Electron
+    let unsubNative: Unsubscribe | undefined;
+    const bridge = getBridge();
+    try {
+      if (typeof bridge?.events?.onNativeInput === 'function') {
+        unsubNative = bridge.events.onNativeInput(applyDetectedNativeTrigger);
+      } else if (typeof bridge?.on === 'function') {
+        unsubNative = bridge.on(IPC_CHANNELS.EVENT_NATIVE_INPUT, (payload) => {
+          if (isRecord(payload)) {
+            applyDetectedNativeTrigger(payload as unknown as NativeInputEvent);
+          }
+        });
+      }
+    } catch {
+      // Ignore if native input IPC channel is unavailable in web mode.
+    }
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('mouseup', handleMouseUp, true);
+      window.removeEventListener('auxclick', handleAuxClick, true);
+      if (typeof unsubNative === 'function') unsubNative();
+    };
+  }, [deviceTab, hotkey, markDirty, mouseButton, recordingCustom, step]);
+
+  // Step 3: Notch Position Toggle (persists immediately to settings.general.overlayPosition)
+  const handleSelectOverlayPosition = useCallback(
+    (pos: OverlayPosition) => {
+      markDirty('overlayPosition');
+      setOverlayPosition(pos);
+      const bridge = getBridge();
+      if (bridge?.settings?.update) {
+        const patch = {
+          general: {
+            overlayPosition: pos,
+            notchStyle: pos === 'top' ? 'notch' : 'pill',
+          },
+        } as unknown as PartialSettings;
+        void Promise.resolve(bridge.settings.update(patch)).catch(() => undefined);
+      }
+    },
+    [markDirty],
+  );
+
+  // Step 3: Persist optional OpenAI / Groq key immediately in Electron before transcribing
+  const persistOptionalApiKeyIfNeeded = useCallback(async (): Promise<boolean> => {
+    const trimmedKey = optionalApiKey.trim();
+    const patch = buildApiKeySettingsPatch(trimmedKey);
+    if (!patch) return false;
+    if (savedApiKeyRef.current === trimmedKey) return true;
+
+    if (!effectiveWebMode) {
+      const bridge = getBridge();
+      if (bridge?.settings?.update) {
+        try {
+          await bridge.settings.update(patch);
+          savedApiKeyRef.current = trimmedKey;
+          hasElectronSttConfigRef.current = true;
+          setApiKeySavedNotice(trimmedKey.startsWith('gsk_') ? 'Groq key saved ✓' : 'OpenAI key saved ✓');
+          setVoiceError(null);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, [effectiveWebMode, optionalApiKey]);
+
+  // Step 3: Finalize captured speech through checking animation & text checker
+  const finalizeVoiceTest = useCallback(
+    async (
+      rawSpoken: string,
+      elapsedMs: number,
+      audioBlob: Blob | null,
+      extra?: {
+        preformattedText?: string;
+        reportedWpm?: number;
+        nativeError?: string | null;
+      },
+    ) => {
+      updateNotchPhase('checking');
+      const startCheck = Date.now();
+
+      let transcript = rawSpoken.trim();
+      let transcribeErrorCode: string | null = null;
+      let transcribeErrorMessage: string | null = extra?.nativeError ?? null;
+
+      // Web mode ONLY: if no browser speech text yet and we have an audio recording, try /api/transcribe.
+      // NEVER call fetch('/api/transcribe') in Electron (file:// protocol!).
+      if (
+        effectiveWebMode &&
+        !transcript &&
+        audioBlob &&
+        audioBlob.size > 0 &&
+        typeof fetch === 'function'
+      ) {
+        try {
+          const trimmedKey = optionalApiKey.trim();
+          const provider = trimmedKey.startsWith('gsk_')
+            ? 'groq'
+            : trimmedKey.startsWith('sk-')
+              ? 'openai'
+              : 'groq';
+          const form = new FormData();
+          form.append('file', audioBlob, 'voice-test.webm');
+          form.append('provider', provider);
+          const headers: Record<string, string> = {};
+          if (trimmedKey) {
+            headers[provider === 'groq' ? 'X-Groq-API-Key' : 'X-OpenAI-API-Key'] = trimmedKey;
+          }
+          const res = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers,
+            body: form,
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as { text?: string };
+            if (typeof payload.text === 'string' && payload.text.trim()) {
+              transcript = payload.text.trim();
+            }
+          } else {
+            try {
+              const errPayload = (await res.json()) as {
+                error?: { code?: string; message?: string };
+              };
+              transcribeErrorCode =
+                errPayload?.error?.code ?? (res.status === 401 ? 'MISSING_API_KEY' : null);
+              transcribeErrorMessage = errPayload?.error?.message ?? null;
+            } catch {
+              if (res.status === 401) {
+                transcribeErrorCode = 'MISSING_API_KEY';
+              }
+            }
+          }
+        } catch {
+          // Fall back gracefully below.
+        }
+      }
+
+      // Ensure the checking spinner is visible for at least 600ms so the user clearly sees text checking
+      const remaining = Math.max(0, 620 - (Date.now() - startCheck));
+      if (remaining > 0) {
+        await new Promise<void>((resolve) => {
+          const id = window.setTimeout(resolve, remaining);
+          simTimersRef.current.push(id);
+        });
+      }
+
+      if (!transcript) {
+        updateNotchPhase('ready');
+        setNotchBars([...IDLE_BARS]);
+
+        const hasKey = Boolean(optionalApiKey.trim()) || hasElectronSttConfigRef.current;
+        const looksLikeMissingKey =
+          transcribeErrorCode === 'MISSING_API_KEY' ||
+          (typeof transcribeErrorMessage === 'string' &&
+            /api key|missing.*key|not configured|invalid_config|unauthorized/i.test(
+              transcribeErrorMessage,
+            )) ||
+          (!effectiveWebMode && !hasKey);
+
+        if (looksLikeMissingKey) {
+          setShowApiKeyField(true);
+          setVoiceError(
+            effectiveWebMode
+              ? 'Server transcription requires an OpenAI or Groq API key — paste one below, speak in Chrome Web Speech, or click "Simulate Voice Test".'
+              : 'Add an OpenAI or Groq API key below to test live transcription on Mac (it saves right away), or click "Simulate Voice Test".',
+          );
+          return;
+        }
+
+        if (transcribeErrorMessage) {
+          setVoiceError(
+            `${transcribeErrorMessage} — try again or click "Simulate Voice Test" below.`,
+          );
+          return;
+        }
+
+        setVoiceError(
+          'No words were heard — try speaking again or click "Simulate Voice Test" below.',
+        );
+        return;
+      }
+
+      const checked = cleanAndCheckTranscript(transcript);
+      const result: CheckedTranscriptResult =
+        extra?.preformattedText && extra.preformattedText.trim()
+          ? {
+              rawText: transcript,
+              cleanedText: extra.preformattedText.trim(),
+              fixes: checked.fixes.length > 0 ? checked.fixes : ['Cleaned & formatted'],
+              changed: extra.preformattedText.trim() !== transcript,
+            }
+          : checked;
+
+      const wordCount = Math.max(1, result.cleanedText.split(/\s+/).filter(Boolean).length);
+      const durationMinutes = Math.max(elapsedMs, 1800) / 60_000;
+      const computedWpm =
+        extra?.reportedWpm && extra.reportedWpm > 0
+          ? extra.reportedWpm
+          : Math.min(240, Math.max(92, Math.round(wordCount / durationMinutes)));
+
+      setCheckedResult(result);
+      setLiveTranscript(result.cleanedText);
+      setTestWpm(computedWpm);
       setMicVerified(true);
-      setMicTestNote('Audio capture verified · Ready to dictate across macOS.');
+      updateNotchPhase('checked');
+      setNotchBars([...IDLE_BARS]);
+      persistProgress('test', {
+        micVerified: true,
+        testWpm: computedWpm,
+        testedTranscript: result.cleanedText,
+      });
+    },
+    [effectiveWebMode, optionalApiKey, persistProgress, updateNotchPhase],
+  );
+
+  const stopLiveVoiceTest = useCallback(() => {
+    if (notchPhaseRef.current !== 'listening') return;
+    startedByHoldRef.current = false;
+    const elapsedMs = Math.max(1200, Date.now() - listenStartRef.current);
+    const spokenSoFar = capturedSpeechRef.current;
+
+    if (!effectiveWebMode || usingNativeDictationRef.current) {
+      usingNativeDictationRef.current = false;
+      const bridge = getBridge();
+      // Keep native error listener alive until dictation.stop() settles so STT errors aren't missed.
+      stopAudioHardware({ keepNativeListeners: true });
+      updateNotchPhase('checking');
+      if (bridge?.dictation?.stop) {
+        void Promise.resolve(bridge.dictation.stop())
+          .then((item) => {
+            const nativeRaw =
+              item && typeof item.rawText === 'string' ? item.rawText.trim() : '';
+            const nativeFormatted =
+              item && typeof item.formattedText === 'string' ? item.formattedText.trim() : '';
+            const nativeErr =
+              (item && typeof item.error === 'string' && item.error.trim()) ||
+              nativeDictationErrorRef.current ||
+              null;
+            cleanupNativeDictationListeners();
+            void finalizeVoiceTest(nativeRaw || nativeFormatted || spokenSoFar, elapsedMs, null, {
+              preformattedText:
+                nativeFormatted && nativeFormatted !== nativeRaw ? nativeFormatted : undefined,
+              reportedWpm:
+                item && typeof item.wpm === 'number' && item.wpm > 0 ? item.wpm : undefined,
+              nativeError: nativeErr,
+            });
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : nativeDictationErrorRef.current;
+            cleanupNativeDictationListeners();
+            void finalizeVoiceTest(spokenSoFar, elapsedMs, null, {
+              nativeError: msg || null,
+            });
+          });
+        return;
+      }
+      cleanupNativeDictationListeners();
+      void finalizeVoiceTest(spokenSoFar, elapsedMs, null, {
+        nativeError: nativeDictationErrorRef.current,
+      });
       return;
     }
 
-    setMicTesting(true);
-    setMicTestNote('Listening… speak a short phrase or stop to confirm waveform capture.');
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      const finalizeFromRecorder = () => {
+        const blob =
+          recordedChunksRef.current.length > 0
+            ? new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+            : null;
+        recordedChunksRef.current = [];
+        stopAudioHardware();
+        void finalizeVoiceTest(capturedSpeechRef.current || spokenSoFar, elapsedMs, blob);
+      };
+      recorder.onstop = finalizeFromRecorder;
+      try {
+        recorder.stop();
+        return;
+      } catch {
+        // Fall through to direct stop.
+      }
+    }
+
+    stopAudioHardware();
+    void finalizeVoiceTest(spokenSoFar, elapsedMs, null);
+  }, [
+    cleanupNativeDictationListeners,
+    effectiveWebMode,
+    finalizeVoiceTest,
+    stopAudioHardware,
+    updateNotchPhase,
+  ]);
+
+  const startLiveVoiceTest = useCallback(async () => {
+    if (notchPhaseRef.current === 'listening') {
+      stopLiveVoiceTest();
+      return;
+    }
+    if (notchPhaseRef.current === 'checking') return;
+
+    clearSimulationTimers();
+    stopAudioHardware();
+    setVoiceError(null);
+    setCheckedResult(null);
+    setLiveTranscript('');
+    capturedSpeechRef.current = '';
+    recordedChunksRef.current = [];
+    nativeDictationErrorRef.current = null;
+    receivedNativeAudioLevelRef.current = false;
+    listenStartRef.current = Date.now();
+    setListenSeconds(0);
+    updateNotchPhase('listening');
+
+    listenTimerRef.current = window.setInterval(() => {
+      setListenSeconds(Math.max(0, Math.floor((Date.now() - listenStartRef.current) / 1000)));
+    }, 250);
+
+    // Electron Desktop Mode: ALWAYS use real Electron IPC dictation bridge (never webkitSpeechRecognition or /api/transcribe!)
+    if (!effectiveWebMode) {
+      // Save optional OpenAI/Groq API key immediately via settings.update before transcribing
+      if (optionalApiKey.trim()) {
+        await persistOptionalApiKeyIfNeeded();
+        if (getNotchPhase() !== 'listening') {
+          return;
+        }
+      }
+
+      const bridge = getBridge();
+      try {
+        if (typeof bridge?.events?.onPartialTranscript === 'function') {
+          nativeDictationUnsubsRef.current.push(
+            bridge.events.onPartialTranscript((payload) => {
+              const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+              if (text) {
+                capturedSpeechRef.current = text;
+                setLiveTranscript(text);
+              }
+            }),
+          );
+        }
+        if (typeof bridge?.events?.onAudioLevel === 'function') {
+          nativeDictationUnsubsRef.current.push(
+            bridge.events.onAudioLevel((payload) => {
+              if (notchPhaseRef.current !== 'listening') return;
+              receivedNativeAudioLevelRef.current = true;
+              if (Array.isArray(payload?.bands) && payload.bands.length >= BELL_CURVE_WEIGHTS.length) {
+                setNotchBars(
+                  BELL_CURVE_WEIGHTS.map((weight, idx) =>
+                    Math.max(0.16, Math.min(1, 0.16 + (payload.bands?.[idx] ?? 0) * 0.84 * weight)),
+                  ),
+                );
+              } else if (typeof payload?.level === 'number') {
+                const lvl = Math.max(0, Math.min(1, payload.level * 1.4));
+                setNotchBars(
+                  BELL_CURVE_WEIGHTS.map((weight) =>
+                    Math.max(0.16, Math.min(1, 0.16 + lvl * 0.84 * weight)),
+                  ),
+                );
+              }
+            }),
+          );
+        }
+        if (typeof bridge?.events?.onError === 'function') {
+          nativeDictationUnsubsRef.current.push(
+            bridge.events.onError((err) => {
+              if (err && typeof err.message === 'string' && err.message.trim()) {
+                nativeDictationErrorRef.current = err.message.trim();
+              } else if (err && typeof err.code === 'string') {
+                nativeDictationErrorRef.current = err.code;
+              }
+            }),
+          );
+        } else if (typeof bridge?.on === 'function') {
+          nativeDictationUnsubsRef.current.push(
+            bridge.on(IPC_CHANNELS.EVENT_ERROR, (payload) => {
+              if (isRecord(payload) && typeof payload.message === 'string' && payload.message.trim()) {
+                nativeDictationErrorRef.current = payload.message.trim();
+              }
+            }),
+          );
+        }
+      } catch {
+        // Non-fatal if optional event channels aren't mocked.
+      }
+
+      // Smooth wave animation until real native audio-level events arrive
+      let stepTick = 0;
+      const animId = window.setInterval(() => {
+        if (notchPhaseRef.current !== 'listening' || receivedNativeAudioLevelRef.current) return;
+        stepTick += 1;
+        setNotchBars(
+          BELL_CURVE_WEIGHTS.map((weight, idx) => {
+            const wave = 0.45 + 0.55 * Math.abs(Math.sin(stepTick * 0.42 + idx * 0.55));
+            return Math.max(0.18, Math.min(1, wave * weight));
+          }),
+        );
+      }, 95);
+      simTimersRef.current.push(animId);
+
+      if (bridge?.dictation?.start) {
+        usingNativeDictationRef.current = true;
+        void Promise.resolve(bridge.dictation.start({ mode: 'hold' })).catch((err: unknown) => {
+          usingNativeDictationRef.current = false;
+          if (err instanceof Error && err.message) {
+            nativeDictationErrorRef.current = err.message;
+          }
+        });
+      }
+      return;
+    }
+
+    // Web Mode: Real microphone + WebAudio analyser driving the 10-bar bell-curve notch
+    let micStarted = false;
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (getNotchPhase() !== 'listening') {
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        mediaStreamRef.current = stream;
+        micStarted = true;
+        setPermissions((prev) => ({ ...prev, microphone: 'granted' }));
+        setMicVerified(true);
+
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          analyser.smoothingTimeConstant = 0.72;
+          source.connect(analyser);
+          audioContextRef.current = ctx;
+          analyserRef.current = analyser;
+
+          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const tick = () => {
+            if (!analyserRef.current || notchPhaseRef.current !== 'listening') return;
+            analyserRef.current.getByteFrequencyData(bins);
+            const nextBars = BELL_CURVE_WEIGHTS.map((weight, idx) => {
+              const binIdx = Math.min(bins.length - 1, idx + 1);
+              const rawNorm = (bins[binIdx] ?? 0) / 255;
+              const boosted = Math.min(1, rawNorm * 1.45);
+              return Math.max(0.16, Math.min(1, 0.16 + boosted * 0.84 * weight));
+            });
+            setNotchBars(nextBars);
+            rafRef.current = window.requestAnimationFrame(tick);
+          };
+          rafRef.current = window.requestAnimationFrame(tick);
+        }
+
+        if (typeof MediaRecorder !== 'undefined') {
+          try {
+            const recorder = new MediaRecorder(stream);
+            recorder.ondataavailable = (evt) => {
+              if (evt.data && evt.data.size > 0) {
+                recordedChunksRef.current.push(evt.data);
+              }
+            };
+            recorder.start(250);
+            mediaRecorderRef.current = recorder;
+          } catch {
+            // MediaRecorder optional.
+          }
+        }
+      } catch {
+        setVoiceError(
+          'Microphone unavailable in this browser — click "Simulate Voice Test" to preview the notch.',
+        );
+      }
+    }
+
+    // Fallback smooth wave animation if AnalyserNode wasn't created
+    if (!analyserRef.current) {
+      let stepTick = 0;
+      const animId = window.setInterval(() => {
+        if (notchPhaseRef.current !== 'listening') return;
+        stepTick += 1;
+        setNotchBars(
+          BELL_CURVE_WEIGHTS.map((weight, idx) => {
+            const wave = 0.45 + 0.55 * Math.abs(Math.sin(stepTick * 0.42 + idx * 0.55));
+            return Math.max(0.18, Math.min(1, wave * weight));
+          }),
+        );
+      }, 95);
+      simTimersRef.current.push(animId);
+    }
+
+    // Web Mode: Real-time browser SpeechRecognition with proper space-joining
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (SpeechCtor && micStarted) {
+      try {
+        const recognition = new SpeechCtor();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = 'en-US';
+        recognition.onresult = (event: SpeechRecognitionEventLike) => {
+          const segments: string[] = [];
+          for (let i = 0; i < event.results.length; i += 1) {
+            const seg = (event.results[i]?.[0]?.transcript ?? '').trim();
+            if (seg) segments.push(seg);
+          }
+          const trimmed = segments.join(' ').replace(/\s{2,}/g, ' ').trim();
+          if (trimmed) {
+            capturedSpeechRef.current = trimmed;
+            setLiveTranscript(trimmed);
+          }
+        };
+        recognition.onerror = () => {
+          // Keep audio recorder running even if SpeechRecognition errors.
+        };
+        recognition.start();
+        recognitionRef.current = recognition;
+      } catch {
+        // Ignore SpeechRecognition start failures.
+      }
+    }
+  }, [
+    clearSimulationTimers,
+    effectiveWebMode,
+    getNotchPhase,
+    optionalApiKey,
+    persistOptionalApiKeyIfNeeded,
+    stopAudioHardware,
+    stopLiveVoiceTest,
+    updateNotchPhase,
+  ]);
+
+  // Step 3: "Hold or Click to Speak" dual press-and-hold (>= 260ms) + tap-toggle handlers
+  const handleSpeakPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (notchPhaseRef.current === 'checking') return;
+
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore where pointer capture is unavailable (e.g. jsdom).
+      }
+
+      if (notchPhaseRef.current !== 'listening') {
+        speakPointerDownAtRef.current = Date.now();
+        speakStartedOnDownRef.current = true;
+        void startLiveVoiceTest();
+      } else {
+        speakPointerDownAtRef.current = Date.now();
+        speakStartedOnDownRef.current = false;
+      }
+    },
+    [startLiveVoiceTest],
+  );
+
+  const handleSpeakPointerUp = useCallback(
+    (event: React.PointerEvent<HTMLButtonElement>) => {
+      try {
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore.
+      }
+
+      const downAt = speakPointerDownAtRef.current;
+      if (downAt === null) return;
+      const startedOnDown = speakStartedOnDownRef.current;
+      speakPointerDownAtRef.current = null;
+      speakStartedOnDownRef.current = false;
+      suppressSpeakClickAtRef.current = Date.now();
+
+      const heldMs = Date.now() - downAt;
+      if (startedOnDown) {
+        if (heldMs >= HOLD_SPEAK_THRESHOLD_MS && notchPhaseRef.current === 'listening') {
+          stopLiveVoiceTest();
+        }
+      } else if (notchPhaseRef.current === 'listening') {
+        stopLiveVoiceTest();
+      }
+    },
+    [stopLiveVoiceTest],
+  );
+
+  const handleSpeakPointerCancel = useCallback(() => {
+    const downAt = speakPointerDownAtRef.current;
+    const startedOnDown = speakStartedOnDownRef.current;
+    speakPointerDownAtRef.current = null;
+    speakStartedOnDownRef.current = false;
+    suppressSpeakClickAtRef.current = null;
+    if (
+      startedOnDown &&
+      downAt !== null &&
+      Date.now() - downAt >= HOLD_SPEAK_THRESHOLD_MS &&
+      notchPhaseRef.current === 'listening'
+    ) {
+      stopLiveVoiceTest();
+    }
+  }, [stopLiveVoiceTest]);
+
+  const handleSpeakClick = useCallback(() => {
+    if (suppressSpeakClickAtRef.current !== null) {
+      const delta = Date.now() - suppressSpeakClickAtRef.current;
+      suppressSpeakClickAtRef.current = null;
+      if (delta >= 0 && delta < 80) {
+        return;
+      }
+    }
+    if (notchPhaseRef.current === 'checking') return;
+    if (notchPhaseRef.current === 'listening') {
+      stopLiveVoiceTest();
+    } else {
+      void startLiveVoiceTest();
+    }
+  }, [startLiveVoiceTest, stopLiveVoiceTest]);
+
+  // Step 3: 1-click Simulate Voice Test (works without a mic or in headless staging tests)
+  const handleSimulateVoiceTest = useCallback(() => {
+    clearSimulationTimers();
+    stopAudioHardware();
+    setVoiceError(null);
+    setCheckedResult(null);
+    setLiveTranscript('');
+    setListenSeconds(0);
+    updateNotchPhase('listening');
+
+    const words = VOICE_TEST_PROMPT.split(' ');
     let tick = 0;
-    micTimerRef.current = window.setInterval(() => {
+
+    const waveId = window.setInterval(() => {
       tick += 1;
-      setWaveformBars((prev) =>
-        prev.map((_, idx) => {
-          const wave = Math.abs(Math.sin((tick + idx) * 0.65));
-          return Math.round(8 + wave * 28);
+      setNotchBars(
+        BELL_CURVE_WEIGHTS.map((weight, idx) => {
+          const wave = 0.35 + 0.65 * Math.abs(Math.sin(tick * 0.55 + idx * 0.62));
+          return Math.max(0.18, Math.min(1, wave * weight));
         }),
       );
-      if (tick >= 12) {
-        if (micTimerRef.current !== null) {
-          window.clearInterval(micTimerRef.current);
-          micTimerRef.current = null;
-        }
-        setMicTesting(false);
-        setMicVerified(true);
-        setMicTestNote('Voice pipeline check passed · Signal level nominal.');
-      }
-    }, 180);
-  }, [micTesting]);
+      const revealedCount = Math.min(words.length, Math.ceil((tick / 12) * words.length));
+      setLiveTranscript(words.slice(0, revealedCount).join(' '));
+      setListenSeconds(Math.floor((tick * 110) / 1000));
+    }, 110);
+    simTimersRef.current.push(waveId);
 
-  const handleCopyCommand = useCallback(async (id: string, text: string) => {
+    const checkId = window.setTimeout(() => {
+      window.clearInterval(waveId);
+      updateNotchPhase('checking');
+      setLiveTranscript(VOICE_TEST_PROMPT);
+
+      const doneId = window.setTimeout(() => {
+        const result = cleanAndCheckTranscript(VOICE_TEST_PROMPT);
+        const wpm = 152;
+        setCheckedResult(result);
+        setLiveTranscript(result.cleanedText);
+        setTestWpm(wpm);
+        setMicVerified(true);
+        updateNotchPhase('checked');
+        setNotchBars([...IDLE_BARS]);
+        persistProgress('test', {
+          micVerified: true,
+          testWpm: wpm,
+          testedTranscript: result.cleanedText,
+        });
+      }, 720);
+      simTimersRef.current.push(doneId);
+    }, 1400);
+    simTimersRef.current.push(checkId);
+  }, [clearSimulationTimers, persistProgress, stopAudioHardware, updateNotchPhase]);
+
+  // Step 3: Allow holding/pressing chosen shortcut or Mouse 4 right on the Test step!
+  useEffect(() => {
+    if (step !== 'test') return;
+
+    const isTextInputFocused = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable
+      );
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isTextInputFocused(event.target)) return;
+      if (event.repeat) return;
+      if (doesKeyboardEventMatchShortcut(event, hotkey)) {
+        event.preventDefault();
+        if (notchPhaseRef.current !== 'listening') {
+          startedByHoldRef.current = true;
+          void startLiveVoiceTest();
+        }
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (isTextInputFocused(event.target)) return;
+      if (notchPhaseRef.current === 'listening' && startedByHoldRef.current) {
+        const keyNorm = normalizeTriggerToken(hotkey);
+        const releasedTarget =
+          (keyNorm === 'Control+Alt' && (!event.ctrlKey || !event.altKey)) ||
+          (keyNorm === 'RightAlt' && event.code === 'AltRight') ||
+          (keyNorm === 'Alt+Space' && (event.code === 'Space' || !event.altKey)) ||
+          (keyNorm === 'Fn' && (event.key === 'Fn' || event.code === 'Fn')) ||
+          !doesKeyboardEventMatchShortcut(event, hotkey);
+        if (releasedTarget) {
+          stopLiveVoiceTest();
+        }
+      }
+    };
+
+    const onMouseDown = (event: MouseEvent) => {
+      const mapped = mapDomMouseButton(event.button);
+      if (!mapped || !mouseButton) return;
+      if (mapped === normalizeTriggerToken(mouseButton)) {
+        event.preventDefault();
+        if (notchPhaseRef.current !== 'listening') {
+          startedByHoldRef.current = true;
+          void startLiveVoiceTest();
+        }
+      }
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      const mapped = mapDomMouseButton(event.button);
+      if (!mapped || !mouseButton) return;
+      if (mapped === normalizeTriggerToken(mouseButton)) {
+        event.preventDefault();
+        if (notchPhaseRef.current === 'listening') {
+          stopLiveVoiceTest();
+        }
+      }
+    };
+
+    const onAuxClick = (event: MouseEvent) => {
+      if (mapDomMouseButton(event.button)) {
+        event.preventDefault();
+      }
+    };
+
+    const onNative = (evt: NativeInputEvent) => {
+      const targetKey = normalizeTriggerToken(hotkey);
+      const targetMouse = normalizeTriggerToken(mouseButton);
+
+      if (evt.action === 'down') {
+        const downMatched =
+          (targetKey && doesNativeDownMatchTarget(evt, targetKey)) ||
+          (targetMouse && doesNativeDownMatchTarget(evt, targetMouse));
+        if (
+          downMatched &&
+          notchPhaseRef.current !== 'listening' &&
+          notchPhaseRef.current !== 'checking'
+        ) {
+          startedByHoldRef.current = true;
+          void startLiveVoiceTest();
+        }
+        return;
+      }
+
+      // action === 'up': release ANY constituent key of the chosen shortcut (or target mouse button) stops & checks!
+      if (notchPhaseRef.current === 'listening') {
+        const upReleased =
+          (targetKey && doesNativeUpReleaseTarget(evt, targetKey)) ||
+          (targetMouse && doesNativeUpReleaseTarget(evt, targetMouse));
+        if (upReleased) {
+          stopLiveVoiceTest();
+        }
+      }
+    };
+
+    let unsubNative: Unsubscribe | undefined;
+    const bridge = getBridge();
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
+      if (typeof bridge?.events?.onNativeInput === 'function') {
+        unsubNative = bridge.events.onNativeInput(onNative);
+      } else if (typeof bridge?.on === 'function') {
+        unsubNative = bridge.on(IPC_CHANNELS.EVENT_NATIVE_INPUT, (payload) => {
+          if (isRecord(payload)) onNative(payload as unknown as NativeInputEvent);
+        });
       }
     } catch {
-      // Clipboard may be unavailable in insecure contexts.
+      // Ignore in web mode.
     }
-    setCopiedId(id);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedId(null);
-    }, 2000);
-  }, []);
 
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
+    window.addEventListener('auxclick', onAuxClick, true);
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('mouseup', onMouseUp, true);
+      window.removeEventListener('auxclick', onAuxClick, true);
+      if (typeof unsubNative === 'function') unsubNative();
+    };
+  }, [hotkey, mouseButton, startLiveVoiceTest, step, stopLiveVoiceTest]);
+
+  // Step 4: Download & Complete Setup
+  const primaryDownloadHref = installerInfo.remoteUrl || installerInfo.downloadUrl || '/download/mac';
   const originUrl = useMemo(() => {
-    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    if (
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+    ) {
       return window.location.origin;
     }
     return 'http://localhost:4173';
   }, []);
 
-  const gatekeeperCommand = 'xattr -cr "/Applications/Open Flow.app" && open "/Applications/Open Flow.app"';
-  const terminalInstallCommand = `curl -fL "${originUrl}${installerInfo.downloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.1.0-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.1.0-arm64.dmg'}`;
+  const terminalDownloadUrl = installerInfo.remoteUrl
+    ? installerInfo.remoteUrl
+    : `${originUrl}${installerInfo.downloadUrl}`;
+  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.2.0-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.2.0-arm64.dmg'}`;
+
+  const handleCopyTerminal = useCallback(async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(terminalInstallCommand);
+      }
+    } catch {
+      // Ignore clipboard failures.
+    }
+    setCopiedTerminal(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedTerminal(false), 2000);
+  }, [terminalInstallCommand]);
 
   const handleCompleteSetup = useCallback(async () => {
     if (isCompleting) return;
@@ -1083,1608 +2726,947 @@ export function AkaiOnboardingFlow({
     setCompletionError(null);
 
     const now = Date.now();
+    const trimmedKey = optionalApiKey.trim();
+    const detectedProvider = trimmedKey.startsWith('gsk_')
+      ? 'groq'
+      : trimmedKey.startsWith('sk-')
+        ? 'openai'
+        : null;
+
     const completedRecord = buildOnboardingRecord({
       completed: true,
       completedAt: now,
-      lastStep: 'install',
+      lastStep: 'ready',
       skipped: false,
       macAppInstalled: !effectiveWebMode || installerDownloaded,
       micVerified,
       hotkeyVerified: hotkeyVerified || Boolean(hotkey.trim()),
+      mouseVerified: mouseVerified || Boolean(mouseButton),
       installerDownloaded,
+      testWpm: testWpm || 148,
+      testedTranscript: checkedResult?.cleanedText,
     });
 
     try {
-      const api = typeof window !== 'undefined' ? window.openflow : undefined;
-
-      if (api?.settings?.update) {
-        const shouldPersistFullConfig = !stored?.completed || settingsHydratedRef.current;
-        const settingsPatch = (
-          shouldPersistFullConfig
+      const bridge = getBridge();
+      if (bridge?.settings?.update) {
+        const patch = {
+          general: {
+            overlayPosition,
+            notchStyle: overlayPosition === 'top' ? 'notch' : 'pill',
+          },
+          hotkeys: {
+            pushToTalk: hotkey,
+            mouseButton,
+            mouseSendButton,
+            keyboardPreset,
+          },
+          ...(detectedProvider === 'groq'
             ? {
-                general: {
-                  launchAtLogin,
-                  overlayAlwaysVisible,
-                },
-                hotkeys: {
-                  pushToTalk: hotkey,
-                },
-                audio: {
-                  inputDeviceId: selectedDeviceId,
-                },
                 transcription: {
-                  sttProvider,
-                  sttModel: selectedSttMeta.model,
-                  language,
-                  ...(openaiApiKey.trim() ? { openaiApiKey: openaiApiKey.trim() } : {}),
-                  ...(groqApiKey.trim() ? { groqApiKey: groqApiKey.trim() } : {}),
-                  ...(deepgramApiKey.trim() ? { deepgramApiKey: deepgramApiKey.trim() } : {}),
+                  sttProvider: 'groq',
+                  sttModel: 'whisper-large-v3-turbo',
+                  groqApiKey: trimmedKey,
                 },
                 formatting: {
                   enablePostProcessing: true,
-                  llmProvider,
-                  defaultStyle: selectedStyleMeta.tone,
-                  activeStyleCategory: styleCategory,
-                  autoSwitchStyleByApp,
-                  removeFillerWords,
-                  ...(anthropicApiKey.trim() ? { anthropicApiKey: anthropicApiKey.trim() } : {}),
+                  llmProvider: 'groq',
+                  removeFillerWords: true,
                 },
-                ...(t3DefaultProject.trim()
-                  ? {
-                      t3: {
-                        enabled: true,
-                        endpointUrl: `${originUrl}/api/t3-notes`,
-                        defaultProject: t3DefaultProject.trim(),
-                        defaultKind: 'note' as const,
-                        defaultTags: ['voice'],
-                        autoAttachContext: true,
-                      },
-                    }
-                  : {}),
-                onboarding: completedRecord,
               }
-            : { onboarding: completedRecord }
-        ) as unknown as PartialSettings;
-        await api.settings.update(settingsPatch);
+            : detectedProvider === 'openai'
+              ? {
+                  transcription: {
+                    sttProvider: 'openai',
+                    sttModel: 'whisper-1',
+                    openaiApiKey: trimmedKey,
+                  },
+                  formatting: {
+                    enablePostProcessing: true,
+                    llmProvider: 'openai',
+                    removeFillerWords: true,
+                  },
+                }
+              : {}),
+          onboarding: completedRecord,
+        } as unknown as PartialSettings;
+        await bridge.settings.update(patch);
       }
 
-      if (api?.styles?.setActive) {
+      saveOnboardingState(completedRecord);
+
+      if (effectiveWebMode && typeof fetch === 'function') {
         try {
-          await api.styles.setActive(styleCategory);
+          await fetch('/api/onboarding', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(completedRecord),
+          });
         } catch {
-          // Non-fatal if style IPC is unavailable.
+          // Best-effort sync.
         }
       }
-
-      if (api?.dictionary?.add && parsedVocabularyList.length > 0) {
-        let existingPhrases = new Set<string>();
-        try {
-          const existing = (await api.dictionary.list?.()) ?? [];
-          existingPhrases = new Set(existing.map((entry) => entry.phrase.toLowerCase()));
-        } catch {
-          // Ignore list error.
-        }
-        for (const phrase of parsedVocabularyList) {
-          if (existingPhrases.has(phrase.toLowerCase())) continue;
-          try {
-            await api.dictionary.add({
-              phrase,
-              category: 'technical',
-              enabled: true,
-            });
-          } catch {
-            // Skip duplicates or validation issues without blocking completion.
-          }
-        }
-      }
-
-      await persistDraftToServer(completedRecord);
 
       onComplete({
         onboarding: completedRecord,
-        userName: completedRecord.account?.fullName || 'Operator',
+        userName: completedRecord.account?.fullName || '',
         hotkey,
-        styleCategory,
+        styleCategory: 'work',
       });
     } catch (err) {
       setCompletionError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not save setup configuration. Please try again.',
+        err instanceof Error && err.message ? err.message : 'Could not save settings. Try again.',
       );
     } finally {
       setIsCompleting(false);
     }
   }, [
-    anthropicApiKey,
-    autoSwitchStyleByApp,
     buildOnboardingRecord,
-    deepgramApiKey,
+    checkedResult?.cleanedText,
     effectiveWebMode,
-    groqApiKey,
     hotkey,
     hotkeyVerified,
     installerDownloaded,
     isCompleting,
-    language,
-    launchAtLogin,
-    llmProvider,
+    keyboardPreset,
     micVerified,
+    mouseButton,
+    mouseSendButton,
+    mouseVerified,
     onComplete,
-    openaiApiKey,
-    originUrl,
-    overlayAlwaysVisible,
-    parsedVocabularyList,
-    persistDraftToServer,
-    removeFillerWords,
-    selectedDeviceId,
-    selectedSttMeta.model,
-    selectedStyleMeta.tone,
-    sttProvider,
-    styleCategory,
-    t3DefaultProject,
+    optionalApiKey,
+    overlayPosition,
+    testWpm,
   ]);
 
-  const checklistItems = [
-    {
-      label: 'Workspace Account',
-      detail: email.trim() ? `${fullName.trim() || 'Operator'} · ${email.trim()}` : 'Create account or sign in',
-      ready: Boolean(email.trim() && EMAIL_REGEX.test(email.trim())),
-    },
-    {
-      label: 'Style & Vocabulary',
-      detail: `${selectedStyleMeta.name} · ${parsedVocabularyList.length} custom terms`,
-      ready: true,
-    },
-    {
-      label: 'Speech & AI Models',
-      detail: `${selectedSttMeta.name} + ${LLM_ENGINE_OPTIONS.find((l) => l.id === llmProvider)?.name ?? 'Heuristic'}`,
-      ready: !selectedSttMeta.requiresKey || Boolean(activeProviderKey.trim()),
-    },
-    {
-      label: 'Permissions & Hotkey',
-      detail: `${formatHotkeyDisplay(hotkey)} · Mic ${permissions.microphone === 'granted' || micVerified ? 'ready' : 'pending'}`,
-      ready: micVerified || permissions.microphone === 'granted' || hotkeyVerified,
-    },
-    {
-      label: effectiveWebMode ? 'macOS Installer (.dmg)' : 'macOS Desktop Bundle',
-      detail: effectiveWebMode
-        ? installerDownloaded
-          ? `${installerInfo.filename} downloaded`
-          : `${installerInfo.filename} (${installerInfo.sizeFormatted || 'arm64'})`
-        : 'Open Flow.app running natively',
-      ready: !effectiveWebMode || installerDownloaded,
-    },
-  ];
+  const stepIndex = ONBOARDING_STEPS.findIndex((item) => item.id === step);
+  const keycaps = useMemo(() => getKeycapsForShortcut(hotkey), [hotkey]);
+  const hotkeyLabel = formatTriggerLabel(hotkey);
+  const mouseLabel = mouseButton ? formatTriggerLabel(mouseButton) : '';
+  const apiKeyHint = optionalApiKey.trim().startsWith('gsk_')
+    ? 'Groq key detected'
+    : optionalApiKey.trim().startsWith('sk-')
+      ? 'OpenAI key detected'
+      : 'Starts with sk- or gsk_';
 
-  const completedChecks = checklistItems.filter((item) => item.ready).length;
+  const formatTimer = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
 
   return (
-    <div className="akai-flow" data-testid="akai-onboarding-flow">
-      {/* Top Announcement Strip (Akai #1c1b16, 40px) */}
-      <aside className="akai-top-banner" aria-label="Release announcement">
-        <span className="akai-top-banner-dot" aria-hidden="true" />
-        <button
-          type="button"
-          className="akai-top-banner-btn"
-          onClick={() => goToStep('install')}
-        >
-          <span>
-            Open Flow v{installerInfo.version} for macOS ({installerInfo.arch}) · Signed desktop
-            installer &amp; Web Staging live
-          </span>
-          <ArrowRightIcon />
-        </button>
-      </aside>
+    <div
+      className={`akai-flow${!effectiveWebMode ? ' is-desktop' : ''}`}
+      data-testid="akai-onboarding-flow"
+    >
+      {/* Subtle Akai orbital radiance */}
+      <div className="akai-backdrop" aria-hidden="true">
+        <div className="akai-backdrop-glow" />
+      </div>
 
-      {/* Akai Sticky 3-Column Header */}
-      <header className="akai-header">
-        <nav className="akai-header-nav" aria-label="Onboarding sections">
-          {ONBOARDING_STEPS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`akai-nav-link${step === item.id ? ' is-active' : ''}`}
-              onClick={() => goToStep(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="akai-wordmark">
-          <span className="akai-wordmark-badge">
-            <AkaiMarkIcon />
+      {/* Minimal Top Bar: Wordmark · 4-Step Progress · Discreet Skip */}
+      <header className="akai-topbar">
+        <div className="akai-brand">
+          <span className="akai-brand-mark">
+            <BrandWaveIcon />
           </span>
-          <span>open flow</span>
-          <span className="akai-wordmark-sub">OS</span>
+          <span className="akai-brand-name">open flow</span>
         </div>
 
-        <div className="akai-header-actions">
-          {step !== 'account' ? (
-            <button
-              type="button"
-              className="akai-header-ghost-link"
-              onClick={() => {
-                setAuthMode('login');
-                goToStep('account');
-              }}
-            >
-              Account
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="akai-header-ghost-link"
-              onClick={() => setAuthMode((prev) => (prev === 'signup' ? 'login' : 'signup'))}
-            >
-              {authMode === 'signup' ? 'Log in' : 'Create account'}
-            </button>
-          )}
+        <nav aria-label="Setup steps">
+          <ol className="akai-stepper">
+            {ONBOARDING_STEPS.map((item, idx) => {
+              const isCurrent = item.id === step;
+              const isPast = idx < stepIndex;
+              return (
+                <li key={item.id} className="akai-step-item">
+                  <button
+                    type="button"
+                    className={`akai-step-pill${isCurrent ? ' is-current' : ''}${isPast ? ' is-done' : ''}`}
+                    aria-current={isCurrent ? 'step' : undefined}
+                    onClick={() => goToStep(item.id)}
+                  >
+                    <span className="akai-step-dot" aria-hidden="true">
+                      {isPast ? <CheckIcon size={10} /> : item.num}
+                    </span>
+                    <span className="akai-step-label">{item.label}</span>
+                  </button>
+                  {idx < ONBOARDING_STEPS.length - 1 ? (
+                    <span className={`akai-step-sep${isPast ? ' is-done' : ''}`} aria-hidden="true" />
+                  ) : null}
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+
+        <div className="akai-topbar-right">
           {onSkipToWorkspace ? (
-            <button
-              type="button"
-              className="akai-header-pill"
-              onClick={onSkipToWorkspace}
-            >
-              <span>Launch Workspace</span>
+            <button type="button" className="akai-skip-link" onClick={onSkipToWorkspace}>
+              Skip
             </button>
           ) : null}
         </div>
       </header>
 
-      {/* Main Stage with Akai Luminous Orbital Ring & Technical Corner Telemetry */}
-      <main className="akai-stage" aria-label="Open Flow Setup">
-        <div className="akai-orbital-backdrop" aria-hidden="true">
-          <div className="akai-orbital-grid" />
-          <div className="akai-orbital-ring" />
-        </div>
+      {/* Main Centered Single-Focus Card */}
+      <main className="akai-center" aria-label="Open Flow Setup">
+        {/* Live Transcription Notch anchored cleanly at the top on Step 3 */}
+        {step === 'test' ? (
+          <div
+            className={`akai-notch-anchor${overlayPosition === 'top' ? ' is-top-notch' : ' is-bottom-bar'}`}
+            aria-live="polite"
+          >
+            <div
+              className={`akai-live-notch is-${notchPhase}${overlayPosition === 'top' ? ' is-notch-shape' : ' is-pill-shape'}`}
+              data-testid="live-transcription-notch"
+              data-notch-state={notchPhase}
+            >
+              {notchPhase === 'ready' ? (
+                <>
+                  <span className="akai-notch-dot" aria-hidden="true" />
+                  <span className="akai-notch-label">Ready</span>
+                </>
+              ) : null}
 
-        <p className="akai-mono-mark is-tl" aria-hidden="true">
-          {`OPENFLOW SETUP   5 STAGES / MACOS + WEB\nWORKFLOW NO: 0.105   MAPPED BY: OPENFLOW OS\n${currentStepMeta.nodeTag}   CHK: RUN`}
-        </p>
-        <p className="akai-mono-mark is-tr" aria-hidden="true">
-          {`REV. 01   FIG. XIV\n${utcStamp}\nREADY: ${completedChecks} / 5`}
-        </p>
-
-        <div className="akai-container">
-          {/* Akai Horizontal Step Indicator (bookSteps) */}
-          <div className="akai-stepper-wrap">
-            <p className="akai-eyebrow">{currentStepMeta.eyebrow}</p>
-            <ol className="akai-book-steps" aria-label="Setup steps">
-              {ONBOARDING_STEPS.map((item, idx) => {
-                const isNow = item.id === step;
-                const isPast = idx < stepIndex;
-                return (
-                  <li key={item.id} className="akai-book-step-item">
-                    <button
-                      type="button"
-                      className={`akai-book-step-btn${isNow ? ' is-now' : ''}${isPast ? ' is-past' : ''}`}
-                      aria-current={isNow ? 'step' : undefined}
-                      onClick={() => goToStep(item.id)}
-                    >
-                      <span className="akai-book-step-num">{item.num}</span>
-                      <span>{item.label}</span>
-                    </button>
-                    {idx < ONBOARDING_STEPS.length - 1 ? (
+              {notchPhase === 'listening' ? (
+                <>
+                  <span className="akai-notch-dot is-live" aria-hidden="true" />
+                  <div className="akai-notch-bars" aria-label="Live microphone waveform">
+                    {notchBars.map((level, idx) => (
                       <span
-                        className={`akai-book-step-rule${isPast ? ' is-lit' : ''}`}
-                        aria-hidden="true"
+                        key={idx}
+                        className="akai-notch-bar"
+                        style={{ transform: `scaleY(${level.toFixed(3)})` }}
                       />
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
+                    ))}
+                  </div>
+                  <span className="akai-notch-time">{formatTimer(listenSeconds)}</span>
+                </>
+              ) : null}
 
-          {/* ==============================================================
-              STAGE 1: SIGNUP / SIGN IN (Akai Hero + book-a-demo card)
-             ============================================================== */}
-          {step === 'account' ? (
-            <>
-              <div className="akai-hero-head">
-                <h1 className="akai-h1">
-                  Voice intelligence for{' '}
-                  <span className="akai-h1-mint">
-                    {HERO_ROTATING_DOMAINS[domainIndex]}
-                  </span>{' '}
-                  operations
-                </h1>
-                <p className="akai-lead">
-                  Create your Open Flow workspace, calibrate your writing styles and AI models, and
-                  install the signed macOS app in under two minutes.
-                </p>
-                <div className="akai-proof-pill">
-                  <span className="akai-proof-brand">
-                    <AkaiMarkIcon />
-                    <span>open flow</span>
+              {notchPhase === 'checking' ? (
+                <>
+                  <div className="akai-notch-bars is-frozen" aria-hidden="true">
+                    {IDLE_BARS.map((level, idx) => (
+                      <span
+                        key={idx}
+                        className="akai-notch-bar"
+                        style={{ transform: `scaleY(${(level * 0.72).toFixed(3)})` }}
+                      />
+                    ))}
+                  </div>
+                  <EightSpokeSpinner />
+                  <span className="akai-notch-label is-mint">Checking &amp; cleaning text…</span>
+                </>
+              ) : null}
+
+              {notchPhase === 'checked' ? (
+                <>
+                  <span className="akai-notch-check" aria-hidden="true">
+                    <CheckIcon size={12} />
                   </span>
-                  <span>3.4× faster than typing · 8 native modules · Local-first</span>
-                </div>
-              </div>
+                  <span className="akai-notch-label is-mint">Mistakes fixed ✓</span>
+                  {testWpm > 0 ? <span className="akai-notch-wpm">{testWpm} WPM</span> : null}
+                </>
+              ) : null}
+            </div>
 
-              <div className="akai-split">
-                <section className="akai-panel akai-panel-glass" aria-label="Account signup">
-                  <div className="akai-panel-head">
-                    <div>
-                      <h2 className="akai-section-title">
-                        {authMode === 'signup' ? 'Create your workspace' : 'Sign in to Open Flow'}
-                      </h2>
-                      <p className="akai-section-subtitle">
-                        {authMode === 'signup'
-                          ? 'Your profile syncs settings, dictionary terms, and styles across Web & Mac.'
-                          : 'Reconnect your existing workspace email to resume setup or open the Hub.'}
-                      </p>
-                    </div>
-                    <div className="akai-auth-switch" role="tablist" aria-label="Authentication mode">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authMode === 'signup'}
-                        className={`akai-auth-tab${authMode === 'signup' ? ' is-active' : ''}`}
-                        onClick={() => {
-                          setAuthMode('signup');
-                          setAccountError(null);
-                        }}
-                      >
-                        Sign up
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authMode === 'login'}
-                        className={`akai-auth-tab${authMode === 'login' ? ' is-active' : ''}`}
-                        onClick={() => {
-                          setAuthMode('login');
-                          setAccountError(null);
-                        }}
-                      >
-                        Log in
-                      </button>
-                    </div>
-                  </div>
+            <div className="akai-notch-pos-toggle" role="radiogroup" aria-label="Notch position">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={overlayPosition === 'top'}
+                className={`akai-pos-chip${overlayPosition === 'top' ? ' is-active' : ''}`}
+                onClick={() => handleSelectOverlayPosition('top')}
+              >
+                Top Notch
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={overlayPosition === 'bottom'}
+                className={`akai-pos-chip${overlayPosition === 'bottom' ? ' is-active' : ''}`}
+                onClick={() => handleSelectOverlayPosition('bottom')}
+              >
+                Bottom Bar
+              </button>
+            </div>
+          </div>
+        ) : null}
 
-                  <form className="akai-form" onSubmit={handleAccountSubmit} noValidate>
-                    {authMode === 'signup' ? (
-                      <div className="akai-field-row">
-                        <div className="akai-field">
-                          <label htmlFor={nameId} className="akai-label">
-                            Full Name
-                            <span className="akai-label-hint">Required</span>
-                          </label>
-                          <input
-                            id={nameId}
-                            type="text"
-                            className={`akai-input${accountError && !fullName.trim() ? ' has-error' : ''}`}
-                            placeholder="Anid Aliji"
-                            maxLength={120}
-                            value={fullName}
-                            onChange={(e) => {
-                              markDirty('account');
-                              setFullName(e.target.value);
-                              if (accountError) setAccountError(null);
-                            }}
-                          />
-                        </div>
-
-                        <div className="akai-field">
-                          <label htmlFor={workspaceId} className="akai-label">
-                            Workspace Name
-                            <span className="akai-label-hint">Optional</span>
-                          </label>
-                          <input
-                            id={workspaceId}
-                            type="text"
-                            className="akai-input"
-                            placeholder="Orca International"
-                            maxLength={120}
-                            value={workspaceName}
-                            onChange={(e) => setWorkspaceName(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    ) : null}
-
-                    <div className="akai-field">
-                      <label htmlFor={emailId} className="akai-label">
-                        Work Email
-                        <span className="akai-label-hint">Required</span>
-                      </label>
-                      <input
-                        id={emailId}
-                        type="email"
-                        className={`akai-input${accountError && !EMAIL_REGEX.test(email.trim()) ? ' has-error' : ''}`}
-                        placeholder="you@company.com"
-                        maxLength={200}
-                        value={email}
-                        onChange={(e) => {
-                          markDirty('account');
-                          setEmail(e.target.value);
-                          if (accountError) setAccountError(null);
-                        }}
-                      />
-                    </div>
-
-                    {authMode === 'signup' ? (
-                      <>
-                        <div className="akai-field-row">
-                          <div className="akai-field">
-                            <label htmlFor={teamSizeId} className="akai-label">
-                              Company Size
-                            </label>
-                            <select
-                              id={teamSizeId}
-                              className="akai-select"
-                              value={teamSize}
-                              onChange={(e) => setTeamSize(e.target.value)}
-                            >
-                              {TEAM_SIZE_OPTIONS.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="akai-field">
-                            <label htmlFor={roleId} className="akai-label">
-                              Primary Role
-                            </label>
-                            <select
-                              id={roleId}
-                              className="akai-select"
-                              value={role}
-                              onChange={(e) => setRole(e.target.value)}
-                            >
-                              {ROLE_OPTIONS.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-
-                        <div className="akai-field">
-                          <span className="akai-label">
-                            Primary Voice Workflows
-                            <span className="akai-label-hint">{useCases.length} selected</span>
-                          </span>
-                          <div className="akai-chip-grid" role="group" aria-label="Voice workflows">
-                            {USE_CASE_OPTIONS.map((item) => {
-                              const selected = useCases.includes(item);
-                              return (
-                                <button
-                                  key={item}
-                                  type="button"
-                                  aria-pressed={selected}
-                                  className={`akai-chip-btn${selected ? ' is-selected' : ''}`}
-                                  onClick={() => toggleUseCase(item)}
-                                >
-                                  {selected ? <CheckIcon /> : null}
-                                  <span>{item}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </>
-                    ) : null}
-
-                    {accountError ? (
-                      <p className="akai-error-text" role="alert">
-                        {accountError}
-                      </p>
-                    ) : null}
-
-                    <div className="akai-actions-bar">
-                      <span className="akai-counter-pill">
-                        <span>Setup progress</span>
-                        <strong>{completedChecks} / 5</strong>
-                      </span>
-                      <button type="submit" className="akai-btn akai-btn-primary">
-                        <span>{authMode === 'signup' ? 'Create Account & Continue' : 'Continue to Setup'}</span>
-                        <ArrowRightIcon />
-                      </button>
-                    </div>
-                  </form>
-                </section>
-
-                {/* Right Column: Akai How-It-Works Vertical Mint Step Rail */}
-                <aside className="akai-panel" aria-label="Setup overview">
-                  <div className="akai-panel-head">
-                    <div>
-                      <p className="akai-eyebrow">HOW SETUP WORKS</p>
-                      <h2 className="akai-section-title" style={{ marginTop: 6 }}>
-                        Ready to dictate in 5 steps
-                      </h2>
-                    </div>
-                    <span className="akai-pill is-mint">
-                      <span className="akai-pill-dot" />
-                      <span>AKAI OS</span>
-                    </span>
-                  </div>
-
-                  <ol className="akai-how-rail-list">
-                    <li className="akai-how-step is-lit">
-                      <span className="akai-how-chip">1</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Workspace identity</span>
-                        <span className="akai-how-step-copy">
-                          Save your name, email, and team profile so history, calls, and notes belong
-                          to your workspace.
-                        </span>
-                      </div>
-                    </li>
-                    <li className="akai-how-step">
-                      <span className="akai-how-chip">2</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Style &amp; vocabulary calibration</span>
-                        <span className="akai-how-step-copy">
-                          Configure automatic tone profiles (Personal, Work, Email, Orders, AI) and
-                          seed custom jargon into your Dictionary.
-                        </span>
-                      </div>
-                    </li>
-                    <li className="akai-how-step">
-                      <span className="akai-how-chip">3</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Bring your own model (or offline $0)</span>
-                        <span className="akai-how-step-copy">
-                          Use Groq, OpenAI, Deepgram, Anthropic, or zero-key local Whisper &amp;
-                          heuristic cleanup.
-                        </span>
-                      </div>
-                    </li>
-                    <li className="akai-how-step">
-                      <span className="akai-how-chip">4</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Permissions, mic &amp; signed Mac installer</span>
-                        <span className="akai-how-step-copy">
-                          Verify microphone input, pick your global push-to-talk hotkey, and download
-                          the signed Apple Silicon DMG.
-                        </span>
-                      </div>
-                    </li>
-                  </ol>
-
-                  <div className="akai-preview-window">
-                    <div className="akai-preview-chrome">
-                      <div className="akai-preview-chrome-left">
-                        <span className="akai-hs-badge">
-                          <span />
-                        </span>
-                        <div>
-                          <div className="akai-hs-row-title">Open Flow Voice OS</div>
-                          <div className="akai-hs-row-meta">
-                            {effectiveWebMode ? 'Web Staging + Mac DMG Ready' : 'macOS Native Desktop'}
-                          </div>
-                        </div>
-                      </div>
-                      <span className="akai-pill is-good">GOOD</span>
-                    </div>
-                    <div className="akai-hs-row">
-                      <span className="akai-hs-row-title">Modules included</span>
-                      <span className="akai-hs-row-meta">Home · Calls · Transform · Style · Dictionary</span>
-                    </div>
-                  </div>
-                </aside>
-              </div>
-            </>
-          ) : null}
-
+        <section className="akai-card" data-step={step}>
           {/* ==============================================================
-              STAGE 2: PROFILE, STYLE & VOCABULARY CALIBRATION
-             ============================================================== */}
-          {step === 'profile' ? (
-            <>
-              <div className="akai-hero-head">
-                <h1 className="akai-h1">
-                  Calibrate your <span className="akai-h1-mint">writing voice</span>
-                </h1>
-                <p className="akai-lead">
-                  Choose how Open Flow formats dictation by default and teach it your team’s proper
-                  nouns, acronyms, and T3 workspace.
-                </p>
-              </div>
-
-              <div className="akai-split">
-                <section className="akai-panel akai-panel-glass" aria-label="Style calibration">
-                  <div className="akai-panel-head">
-                    <div>
-                      <h2 className="akai-section-title">Default Style Profile</h2>
-                      <p className="akai-section-subtitle">
-                        Open Flow adapts automatically when you switch between Slack, Mail, Cursor,
-                        and Messages.
-                      </p>
-                    </div>
-                    <span className="akai-pill is-mint">{selectedStyleMeta.name}</span>
-                  </div>
-
-                  <div className="akai-option-grid" role="radiogroup" aria-label="Default writing style">
-                    {STYLE_PRESET_CARDS.map((card) => {
-                      const selected = styleCategory === card.id;
-                      return (
-                        <button
-                          key={card.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          className={`akai-option-card${selected ? ' is-selected' : ''}`}
-                          onClick={() => {
-                            markDirty('styleCategory');
-                            setStyleCategory(card.id);
-                          }}
-                        >
-                          <div className="akai-option-card-top">
-                            <span className="akai-option-title">{card.name}</span>
-                            <span className={`akai-pill ${selected ? 'is-mint' : 'is-idle'}`}>
-                              {selected ? 'ACTIVE' : card.tone}
-                            </span>
-                          </div>
-                          <span className="akai-option-desc">{card.desc}</span>
-                          <span className="akai-hs-row-meta">{card.badge}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="akai-field-row">
-                    <div className="akai-field">
-                      <label htmlFor={langId} className="akai-label">
-                        Primary Dictation Language
-                      </label>
-                      <select
-                        id={langId}
-                        className="akai-select"
-                        value={language}
-                        onChange={(e) => {
-                          markDirty('language');
-                          setLanguage(e.target.value);
-                        }}
-                      >
-                        <option value="auto">Auto-detect (Multilingual)</option>
-                        <option value="en">English (EN)</option>
-                        <option value="de">German (DE)</option>
-                        <option value="fr">French (FR)</option>
-                        <option value="es">Spanish (ES)</option>
-                        <option value="it">Italian (IT)</option>
-                        <option value="pt">Portuguese (PT)</option>
-                      </select>
-                    </div>
-
-                    <div className="akai-field">
-                      <label htmlFor={t3ProjectId} className="akai-label">
-                        T3 Note-Bot Project
-                        <span className="akai-label-hint">Optional</span>
-                      </label>
-                      <input
-                        id={t3ProjectId}
-                        type="text"
-                        className="akai-input"
-                        placeholder="e.g. open-flow-roadmap"
-                        maxLength={80}
-                        value={t3DefaultProject}
-                        onChange={(e) => {
-                          markDirty('t3DefaultProject');
-                          setT3DefaultProject(e.target.value);
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="akai-field">
-                    <label htmlFor={vocabId} className="akai-label">
-                      Custom Dictionary Seed Words
-                      <span className="akai-label-hint">{parsedVocabularyList.length} terms</span>
-                    </label>
-                    <input
-                      id={vocabId}
-                      type="text"
-                      className="akai-input"
-                      placeholder="Comma-separated names, acronyms, product spellings…"
-                      value={seedVocabulary}
-                      onChange={(e) => setSeedVocabulary(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="akai-toggle-row">
-                    <div className="akai-toggle-info">
-                      <span className="akai-toggle-title">Auto-switch style by active macOS app</span>
-                      <span className="akai-toggle-desc">
-                        Automatically applies Email style in Mail, AI style in Cursor, and Work style
-                        in Slack.
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={autoSwitchStyleByApp}
-                      aria-label="Auto-switch style by active macOS app"
-                      className={`akai-switch${autoSwitchStyleByApp ? ' is-on' : ''}`}
-                      onClick={() => {
-                        markDirty('autoSwitchStyleByApp');
-                        setAutoSwitchStyleByApp((prev) => !prev);
-                      }}
-                    >
-                      <span className="akai-switch-thumb" />
-                    </button>
-                  </div>
-
-                  <div className="akai-toggle-row">
-                    <div className="akai-toggle-info">
-                      <span className="akai-toggle-title">Remove filler words &amp; self-corrections</span>
-                      <span className="akai-toggle-desc">
-                        Strips “um”, “uh”, repeated false starts, and repairs punctuation live.
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={removeFillerWords}
-                      aria-label="Remove filler words and self-corrections"
-                      className={`akai-switch${removeFillerWords ? ' is-on' : ''}`}
-                      onClick={() => {
-                        markDirty('removeFillerWords');
-                        setRemoveFillerWords((prev) => !prev);
-                      }}
-                    >
-                      <span className="akai-switch-thumb" />
-                    </button>
-                  </div>
-
-                  <div className="akai-actions-bar">
-                    <button type="button" className="akai-btn" onClick={() => goToStep('account')}>
-                      Back
-                    </button>
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-primary"
-                      onClick={() => goToStep('engine')}
-                    >
-                      <span>Continue to AI Models</span>
-                      <ArrowRightIcon />
-                    </button>
-                  </div>
-                </section>
-
-                {/* Right Column: Live Akai Product Window showing style transform */}
-                <aside className="akai-panel" aria-label="Live style preview">
-                  <div className="akai-preview-window">
-                    <div className="akai-preview-chrome">
-                      <div className="akai-preview-chrome-left">
-                        <span className="akai-hs-badge">
-                          <span />
-                        </span>
-                        <div>
-                          <div className="akai-hs-row-title">{selectedStyleMeta.name} Pipeline</div>
-                          <div className="akai-hs-row-meta">
-                            {autoSwitchStyleByApp ? 'Context-aware · Active' : 'Manual profile lock'}
-                          </div>
-                        </div>
-                      </div>
-                      <span className="akai-pill is-good">GOOD</span>
-                    </div>
-
-                    <div className="akai-hs-card">
-                      <span className="akai-eyebrow">SPOKEN CAPTURE (RAW)</span>
-                      <div className="akai-quote-box is-raw">“{selectedStyleMeta.sampleRaw}”</div>
-
-                      <span className="akai-eyebrow" style={{ marginTop: 4 }}>
-                        CLEANED OUTPUT ({selectedStyleMeta.tone.toUpperCase()})
-                      </span>
-                      <div className="akai-quote-box" style={{ whiteSpace: 'pre-line' }}>
-                        {selectedStyleMeta.sampleClean}
-                      </div>
-                    </div>
-
-                    <div className="akai-hs-card">
-                      <span className="akai-eyebrow">GUARDRAILS &amp; DICTIONARY</span>
-                      <div className="akai-hs-row">
-                        <div className="akai-hs-row-left">
-                          <span className="akai-hs-index">1</span>
-                          <span className="akai-hs-row-title">Filler cleanup</span>
-                        </div>
-                        <span className={`akai-pill ${removeFillerWords ? 'is-good' : 'is-idle'}`}>
-                          {removeFillerWords ? 'ENABLED' : 'OFF'}
-                        </span>
-                      </div>
-                      <div className="akai-hs-row">
-                        <div className="akai-hs-row-left">
-                          <span className="akai-hs-index">2</span>
-                          <span className="akai-hs-row-title">Custom terms loaded</span>
-                        </div>
-                        <span className="akai-pill is-mint">{parsedVocabularyList.length} TERMS</span>
-                      </div>
-                      {parsedVocabularyList.length > 0 ? (
-                        <div className="akai-chip-grid" style={{ marginTop: 4 }}>
-                          {parsedVocabularyList.slice(0, 8).map((word, idx) => (
-                            <span key={`${word}-${idx}`} className="akai-pill is-idle">
-                              {word}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-                </aside>
-              </div>
-            </>
-          ) : null}
-
-          {/* ==============================================================
-              STAGE 3: AI & SPEECH ENGINE (Akai BYOM — Bring Your Own Model)
-             ============================================================== */}
-          {step === 'engine' ? (
-            <>
-              <div className="akai-hero-head">
-                <h1 className="akai-h1">
-                  Open Flow’s engine, on the{' '}
-                  <span className="akai-h1-mint">models you trust</span>
-                </h1>
-                <p className="akai-lead">
-                  Your keys, your bill — or run 100% offline with Local Whisper and built-in
-                  heuristic cleanup for zero cost.
-                </p>
-              </div>
-
-              <div className="akai-split">
-                <section className="akai-panel akai-panel-glass" aria-label="AI model selection">
-                  <div className="akai-field">
-                    <span className="akai-label">
-                      Speech-to-Text Engine
-                      <span className="akai-label-hint">{selectedSttMeta.model}</span>
-                    </span>
-                    <div className="akai-option-grid" role="radiogroup" aria-label="Speech-to-Text provider">
-                      {STT_ENGINE_OPTIONS.map((opt) => {
-                        const selected = sttProvider === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            className={`akai-option-card${selected ? ' is-selected' : ''}`}
-                            onClick={() => {
-                              markDirty('sttProvider');
-                              setSttProvider(opt.id);
-                              setTestStatus({ state: 'idle', message: '' });
-                            }}
-                          >
-                            <div className="akai-option-card-top">
-                              <span className="akai-option-title">{opt.name}</span>
-                              <span className={`akai-pill ${selected ? 'is-mint' : 'is-idle'}`}>
-                                {opt.badge}
-                              </span>
-                            </div>
-                            <span className="akai-option-desc">{opt.desc}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="akai-field">
-                    <span className="akai-label">
-                      Cleanup &amp; Prompt Transform Model
-                      <span className="akai-label-hint">BYOM</span>
-                    </span>
-                    <div className="akai-option-grid" role="radiogroup" aria-label="Cleanup LLM provider">
-                      {LLM_ENGINE_OPTIONS.map((opt) => {
-                        const selected = llmProvider === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            className={`akai-option-card${selected ? ' is-selected' : ''}`}
-                            onClick={() => {
-                              markDirty('llmProvider');
-                              setLlmProvider(opt.id);
-                              setTestStatus({ state: 'idle', message: '' });
-                            }}
-                          >
-                            <div className="akai-option-card-top">
-                              <span className="akai-option-title">{opt.name}</span>
-                              <span className={`akai-pill ${selected ? 'is-mint' : 'is-idle'}`}>
-                                {opt.badge}
-                              </span>
-                            </div>
-                            <span className="akai-option-desc">{opt.desc}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {selectedSttMeta.requiresKey || llmProvider === 'anthropic' ? (
-                    <div className="akai-field">
-                      <label htmlFor={apiKeyId} className="akai-label">
-                        {selectedSttMeta.requiresKey
-                          ? `${selectedSttMeta.name} API Key`
-                          : 'Anthropic API Key'}
-                        <span className="akai-label-hint">Stored locally only</span>
-                      </label>
-                      <div className="akai-actions-group">
-                        <input
-                          id={apiKeyId}
-                          type={showKey ? 'text' : 'password'}
-                          className="akai-input"
-                          style={{ flex: 1 }}
-                          placeholder={
-                            sttProvider === 'groq'
-                              ? 'gsk_...'
-                              : sttProvider === 'openai'
-                                ? 'sk-...'
-                                : 'Enter provider API key…'
-                          }
-                          value={activeProviderKey}
-                          onChange={(e) => setActiveProviderKey(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="akai-btn"
-                          onClick={() => setShowKey((prev) => !prev)}
-                        >
-                          {showKey ? 'Hide' : 'Show'}
-                        </button>
-                        <button
-                          type="button"
-                          className="akai-btn akai-btn-white"
-                          disabled={testStatus.state === 'testing'}
-                          onClick={() => void handleVerifyProvider()}
-                        >
-                          {testStatus.state === 'testing' ? 'Testing…' : 'Verify Key'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="akai-toggle-row">
-                      <div className="akai-toggle-info">
-                        <span className="akai-toggle-title">Zero-Key Offline Mode Active</span>
-                        <span className="akai-toggle-desc">
-                          Local Whisper + built-in heuristic transforms run without sending audio or
-                          keys to any third-party API.
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="akai-btn akai-btn-sm akai-btn-white"
-                        onClick={() => void handleVerifyProvider()}
-                      >
-                        Run Check
-                      </button>
-                    </div>
-                  )}
-
-                  {testStatus.message ? (
-                    <div
-                      role={testStatus.state === 'error' ? 'alert' : 'status'}
-                      className={`akai-pill ${
-                        testStatus.state === 'ok'
-                          ? 'is-good'
-                          : testStatus.state === 'error'
-                            ? 'is-stop'
-                            : 'is-blue'
-                      }`}
-                      style={{ height: 'auto', padding: '7px 12px', borderRadius: 6 }}
-                    >
-                      {testStatus.message}
-                    </div>
-                  ) : null}
-
-                  <div className="akai-actions-bar">
-                    <button type="button" className="akai-btn" onClick={() => goToStep('profile')}>
-                      Back
-                    </button>
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-primary"
-                      onClick={() => goToStep('permissions')}
-                    >
-                      <span>Continue to Permissions</span>
-                      <ArrowRightIcon />
-                    </button>
-                  </div>
-                </section>
-
-                {/* Right Column: Akai BYOM Governance Pillars */}
-                <aside className="akai-panel" aria-label="Model governance">
-                  <p className="akai-eyebrow">GOVERNANCE &amp; PRIVACY</p>
-                  <h2 className="akai-section-title">Built for predictable speed</h2>
-
-                  <div className="akai-hs-card">
-                    <div className="akai-hs-row">
-                      <div className="akai-hs-row-left">
-                        <span className="akai-hs-index">01</span>
-                        <span className="akai-hs-row-title">Your keys, your bill</span>
-                      </div>
-                      <span className="akai-pill is-good">DIRECT</span>
-                    </div>
-                    <p className="akai-option-desc" style={{ margin: '2px 0 8px' }}>
-                      API keys live exclusively inside your local macOS store or browser storage —
-                      never logged, never resold, zero markup.
-                    </p>
-
-                    <div className="akai-hs-row">
-                      <div className="akai-hs-row-left">
-                        <span className="akai-hs-index">02</span>
-                        <span className="akai-hs-row-title">Zero-downtime fallback</span>
-                      </div>
-                      <span className="akai-pill is-mint">AUTO</span>
-                    </div>
-                    <p className="akai-option-desc" style={{ margin: '2px 0 8px' }}>
-                      If an external LLM is offline or unconfigured, Open Flow falls back seamlessly
-                      to deterministic heuristic cleanup.
-                    </p>
-
-                    <div className="akai-hs-row">
-                      <div className="akai-hs-row-left">
-                        <span className="akai-hs-index">03</span>
-                        <span className="akai-hs-row-title">Governed by default</span>
-                      </div>
-                      <span className="akai-pill is-blue">LOCAL</span>
-                    </div>
-                    <p className="akai-option-desc" style={{ margin: '2px 0 0' }}>
-                      Call transcripts, snippets, dictionary terms, and history stay on your machine
-                      unless you explicitly enable Sync.
-                    </p>
-                  </div>
-                </aside>
-              </div>
-            </>
-          ) : null}
-
-          {/* ==============================================================
-              STAGE 4: PERMISSIONS, MICROPHONE & HOTKEY CALIBRATION
+              STEP 1: PERMISSIONS
              ============================================================== */}
           {step === 'permissions' ? (
             <>
-              <div className="akai-hero-head">
-                <h1 className="akai-h1">
-                  Grant access &amp; set your{' '}
-                  <span className="akai-h1-mint">dictation trigger</span>
-                </h1>
-                <p className="akai-lead">
-                  Enable microphone capture, authorize macOS auto-paste at your cursor, and pick the
-                  global shortcut you want to hold anywhere.
+              <div className="akai-card-head">
+                <h1 className="akai-title">Allow mic &amp; typing</h1>
+                <p className="akai-subtitle">
+                  Two macOS permissions so Open Flow can hear you and type into any app.
                 </p>
               </div>
 
-              <div className="akai-split">
-                <section className="akai-panel akai-panel-glass" aria-label="Permissions and hotkey">
-                  <ol className="akai-how-rail-list">
-                    <li
-                      className={`akai-how-step${permissions.microphone === 'granted' || micVerified ? ' is-lit' : ''}`}
+              <div className="akai-perm-list">
+                {/* Row 1: Microphone */}
+                <div className="akai-perm-row">
+                  <div className="akai-perm-info">
+                    <span
+                      className={`akai-perm-icon${permissions.microphone === 'granted' ? ' is-granted' : ''}`}
                     >
-                      <span className="akai-how-chip">1</span>
-                      <div className="akai-how-step-body">
-                        <div className="akai-option-card-top">
-                          <span className="akai-how-step-title">Microphone Access</span>
-                          <span
-                            className={`akai-pill ${
-                              permissions.microphone === 'granted' || micVerified
-                                ? 'is-good'
-                                : permissions.microphone === 'denied'
-                                  ? 'is-stop'
-                                  : 'is-warn'
-                            }`}
-                          >
-                            {permissions.microphone === 'granted' || micVerified
-                              ? 'GRANTED'
-                              : permissions.microphone === 'denied'
-                                ? 'DENIED'
-                                : 'REQUIRED'}
-                          </span>
-                        </div>
-                        <span className="akai-how-step-copy">
-                          Required to capture voice dictation and live meeting audio.
-                        </span>
-                        <div className="akai-actions-group" style={{ marginTop: 8 }}>
-                          <button
-                            type="button"
-                            className="akai-btn akai-btn-sm akai-btn-primary"
-                            onClick={() => void handleRequestMicPermission()}
-                          >
-                            Grant Microphone Access
-                          </button>
-                          <button
-                            type="button"
-                            className="akai-btn akai-btn-sm"
-                            onClick={handleToggleVoiceCheck}
-                          >
-                            {micTesting ? 'Stop Voice Check' : 'Test Microphone Signal'}
-                          </button>
-                        </div>
-                      </div>
-                    </li>
-
-                    <li
-                      className={`akai-how-step${permissions.accessibility === 'granted' ? ' is-lit' : ''}`}
-                    >
-                      <span className="akai-how-chip">2</span>
-                      <div className="akai-how-step-body">
-                        <div className="akai-option-card-top">
-                          <span className="akai-how-step-title">macOS Accessibility (Auto-Paste)</span>
-                          <span
-                            className={`akai-pill ${
-                              permissions.accessibility === 'granted' ? 'is-good' : 'is-blue'
-                            }`}
-                          >
-                            {permissions.accessibility === 'granted'
-                              ? 'GRANTED'
-                              : effectiveWebMode
-                                ? 'MAC APP STEP'
-                                : 'RECOMMENDED'}
-                          </span>
-                        </div>
-                        <span className="akai-how-step-copy">
-                          Lets Open Flow inject cleaned transcripts straight into Slack, Mail,
-                          Cursor, or any focused text field on macOS.
-                        </span>
-                        <div className="akai-actions-group" style={{ marginTop: 8 }}>
-                          <button
-                            type="button"
-                            className="akai-btn akai-btn-sm akai-btn-white"
-                            onClick={() => void handleRequestAccessibility()}
-                          >
-                            {effectiveWebMode
-                              ? 'Mark Accessibility Reviewed'
-                              : 'Authorize Accessibility'}
-                          </button>
-                        </div>
-                      </div>
-                    </li>
-
-                    <li className={`akai-how-step${hotkeyVerified || Boolean(hotkey) ? ' is-lit' : ''}`}>
-                      <span className="akai-how-chip">3</span>
-                      <div className="akai-how-step-body">
-                        <div className="akai-option-card-top">
-                          <span className="akai-how-step-title">Global Push-to-Talk Hotkey</span>
-                          <kbd className="akai-kbd">{formatHotkeyDisplay(hotkey)}</kbd>
-                        </div>
-                        <span className="akai-how-step-copy">
-                          Pick a macOS preset or record any custom chord.
-                        </span>
-                        <div className="akai-chip-grid" style={{ marginTop: 8 }} role="radiogroup" aria-label="Hotkey presets">
-                          {HOTKEY_PRESETS.map((preset) => {
-                            const selected = hotkey === preset.value;
-                            return (
-                              <button
-                                key={preset.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
-                                className={`akai-chip-btn${selected ? ' is-selected' : ''}`}
-                                onClick={() => {
-                                  markDirty('hotkey');
-                                  setHotkey(preset.value);
-                                  setHotkeyVerified(true);
-                                }}
-                              >
-                                {preset.label}
-                              </button>
-                            );
-                          })}
-                          <button
-                            type="button"
-                            className={`akai-chip-btn${recordingHotkey ? ' is-selected' : ''}`}
-                            onClick={() => setRecordingHotkey((prev) => !prev)}
-                          >
-                            {recordingHotkey ? 'Press shortcut… (Esc cancels)' : 'Record Custom'}
-                          </button>
-                        </div>
-                      </div>
-                    </li>
-                  </ol>
-
-                  {audioDevices.length > 0 ? (
-                    <div className="akai-field">
-                      <label htmlFor={micSelectId} className="akai-label">
-                        Input Microphone Device
-                      </label>
-                      <select
-                        id={micSelectId}
-                        className="akai-select"
-                        value={selectedDeviceId}
-                        onChange={(e) => {
-                          markDirty('selectedDeviceId');
-                          setSelectedDeviceId(e.target.value);
-                        }}
+                      <MicIcon />
+                    </span>
+                    <div className="akai-perm-text">
+                      <span className="akai-perm-name">Microphone</span>
+                      <span
+                        className={`akai-status-badge${
+                          permissions.microphone === 'granted'
+                            ? ' is-ok'
+                            : permissions.microphone === 'denied'
+                              ? ' is-warn'
+                              : ''
+                        }`}
                       >
-                        <option value="">System Default Microphone</option>
-                        {audioDevices.map((dev) => (
-                          <option key={dev.deviceId} value={dev.deviceId}>
-                            {dev.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ) : null}
-
-                  <div className="akai-toggle-row">
-                    <div className="akai-toggle-info">
-                      <span className="akai-toggle-title">Launch Open Flow at macOS login</span>
-                      <span className="akai-toggle-desc">
-                        Keep the menu bar waveform ready immediately after restarting your Mac.
+                        {permissions.microphone === 'granted'
+                          ? 'Allowed ✓'
+                          : permissions.microphone === 'denied'
+                            ? 'Denied'
+                            : 'Needed'}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={launchAtLogin}
-                      aria-label="Launch Open Flow at macOS login"
-                      className={`akai-switch${launchAtLogin ? ' is-on' : ''}`}
-                      onClick={() => {
-                        markDirty('launchAtLogin');
-                        setLaunchAtLogin((prev) => !prev);
-                      }}
-                    >
-                      <span className="akai-switch-thumb" />
-                    </button>
                   </div>
+                  <button
+                    type="button"
+                    className={`akai-row-btn${permissions.microphone === 'granted' ? ' is-granted' : ''}`}
+                    onClick={() => void handleAllowMicrophone()}
+                  >
+                    {permissions.microphone === 'granted' ? (
+                      <>
+                        <CheckIcon size={13} />
+                        <span>Allowed</span>
+                      </>
+                    ) : permissions.microphone === 'denied' ? (
+                      <span>{effectiveWebMode ? 'Retry' : 'Open Settings'}</span>
+                    ) : (
+                      <span>Allow</span>
+                    )}
+                  </button>
+                </div>
 
-                  <div className="akai-toggle-row">
-                    <div className="akai-toggle-info">
-                      <span className="akai-toggle-title">Keep floating overlay pill always visible</span>
-                      <span className="akai-toggle-desc">
-                        Show the compact glass dictation bar even when idle.
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={overlayAlwaysVisible}
-                      aria-label="Keep floating overlay pill always visible"
-                      className={`akai-switch${overlayAlwaysVisible ? ' is-on' : ''}`}
-                      onClick={() => {
-                        markDirty('overlayAlwaysVisible');
-                        setOverlayAlwaysVisible((prev) => !prev);
-                      }}
+                {/* Row 2: Accessibility */}
+                <div className="akai-perm-row">
+                  <div className="akai-perm-info">
+                    <span
+                      className={`akai-perm-icon${permissions.accessibility === 'granted' ? ' is-granted' : ''}`}
                     >
-                      <span className="akai-switch-thumb" />
-                    </button>
-                  </div>
-
-                  <div className="akai-actions-bar">
-                    <button type="button" className="akai-btn" onClick={() => goToStep('engine')}>
-                      Back
-                    </button>
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-primary"
-                      onClick={() => goToStep('install')}
-                    >
-                      <span>Continue to Installation</span>
-                      <ArrowRightIcon />
-                    </button>
-                  </div>
-                </section>
-
-                {/* Right Column: Live Audio Signal & Overlay Preview */}
-                <aside className="akai-panel" aria-label="Live hardware check">
-                  <div className="akai-preview-window">
-                    <div className="akai-preview-chrome">
-                      <div className="akai-preview-chrome-left">
-                        <span className="akai-hs-badge">
-                          <span />
-                        </span>
-                        <div>
-                          <div className="akai-hs-row-title">Audio &amp; Trigger Telemetry</div>
-                          <div className="akai-hs-row-meta">
-                            Trigger: {formatHotkeyDisplay(hotkey)}
-                          </div>
-                        </div>
-                      </div>
-                      <span className={`akai-pill ${micTesting ? 'is-blue' : micVerified ? 'is-good' : 'is-idle'}`}>
-                        <span className={`akai-pill-dot${micTesting ? ' is-pulse' : ''}`} />
-                        <span>{micTesting ? 'RECORDING' : micVerified ? 'VERIFIED' : 'STANDBY'}</span>
-                      </span>
-                    </div>
-
-                    <div className="akai-waveform" aria-label="Live microphone waveform">
-                      {waveformBars.map((height, idx) => (
+                      <AccessibilityIcon />
+                    </span>
+                    <div className="akai-perm-text">
+                      <span className="akai-perm-name">Accessibility</span>
+                      {effectiveWebMode ? (
+                        <span className="akai-status-badge">macOS typing</span>
+                      ) : (
                         <span
-                          key={idx}
-                          className="akai-waveform-bar"
-                          style={{ height: `${micTesting ? height : Math.max(8, Math.round(height * 0.45))}px` }}
-                        />
-                      ))}
-                    </div>
-
-                    <div className="akai-quote-box" role="status" aria-live="polite">
-                      {micTestNote ||
-                        `Press “Test Microphone Signal” to confirm your audio pipeline before installing.`}
-                    </div>
-
-                    <div className="akai-hs-card">
-                      <span className="akai-eyebrow">SYSTEM CHECKLIST</span>
-                      <div className="akai-hs-row">
-                        <span className="akai-hs-row-title">Microphone permission</span>
-                        <span
-                          className={`akai-pill ${
-                            permissions.microphone === 'granted' || micVerified ? 'is-good' : 'is-warn'
-                          }`}
+                          className={`akai-status-badge${permissions.accessibility === 'granted' ? ' is-ok' : ''}`}
                         >
-                          {permissions.microphone === 'granted' || micVerified ? 'READY' : 'PENDING'}
+                          {permissions.accessibility === 'granted' ? 'Allowed ✓' : 'Needed'}
                         </span>
-                      </div>
-                      <div className="akai-hs-row">
-                        <span className="akai-hs-row-title">Accessibility injection</span>
-                        <span
-                          className={`akai-pill ${
-                            permissions.accessibility === 'granted' ? 'is-good' : 'is-blue'
-                          }`}
-                        >
-                          {permissions.accessibility === 'granted' ? 'READY' : 'ON MAC LAUNCH'}
-                        </span>
-                      </div>
-                      <div className="akai-hs-row">
-                        <span className="akai-hs-row-title">Global hotkey</span>
-                        <span className="akai-pill is-mint">{formatHotkeyDisplay(hotkey)}</span>
-                      </div>
+                      )}
                     </div>
                   </div>
-                </aside>
+                  {effectiveWebMode ? (
+                    <span className="akai-web-note-pill">Needed after Mac install</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`akai-row-btn${permissions.accessibility === 'granted' ? ' is-granted' : ''}`}
+                      onClick={() => void handleAllowAccessibility()}
+                    >
+                      {permissions.accessibility === 'granted' ? (
+                        <>
+                          <CheckIcon size={13} />
+                          <span>Allowed</span>
+                        </>
+                      ) : (
+                        <span>Allow</span>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {permissionNote ? (
+                <p className="akai-inline-hint" role="status">
+                  {permissionNote}
+                </p>
+              ) : null}
+
+              <div className="akai-card-footer is-end">
+                <button
+                  type="button"
+                  className="akai-btn-primary"
+                  onClick={() => goToStep('shortcut')}
+                >
+                  <span>Continue</span>
+                  <ArrowRightIcon />
+                </button>
               </div>
             </>
           ) : null}
 
           {/* ==============================================================
-              STAGE 5: MAC APP INSTALLATION & FINAL VERIFICATION
+              STEP 2: SHORTCUT (MX KEYS · MACBOOK · MX MOUSE)
              ============================================================== */}
-          {step === 'install' ? (
+          {step === 'shortcut' ? (
             <>
-              <div className="akai-hero-head">
-                <h1 className="akai-h1">
-                  {effectiveWebMode ? (
-                    <>
-                      Install Open Flow on <span className="akai-h1-mint">macOS</span>
-                    </>
-                  ) : (
-                    <>
-                      Open Flow is <span className="akai-h1-mint">installed &amp; ready</span>
-                    </>
-                  )}
-                </h1>
-                <p className="akai-lead">
-                  {effectiveWebMode
-                    ? 'Download the signed Apple Silicon DMG directly from your server, drag Open Flow into Applications, or jump straight into the Web Workspace.'
-                    : 'Your macOS app bundle, permissions, hotkey, and voice engine are configured and ready for dictation.'}
-                </p>
+              <div className="akai-card-head">
+                <h1 className="akai-title">Pick your shortcut</h1>
+                <p className="akai-subtitle">Press your key or MX Mouse button to test it.</p>
               </div>
 
-              {/* 3-Column Akai Case / Install Cards */}
-              <section className="akai-case-cards" aria-label="Installation options">
-                <article className="akai-case-card is-featured">
-                  <div className="akai-option-card-top">
-                    <span className="akai-case-meta">
-                      MACOS · {installerInfo.arch.toUpperCase()} · v{installerInfo.version}
-                    </span>
-                    <span className={`akai-pill ${installerInfo.available ? 'is-good' : 'is-warn'}`}>
-                      {installerInfo.signed.toUpperCase()} SIGNED
-                    </span>
-                  </div>
-                  <h2 className="akai-case-title">macOS Desktop Installer (.dmg)</h2>
-                  <p className="akai-case-desc">
-                    Native Electron menu-bar app with global push-to-talk hotkey, floating waveform
-                    overlay, system audio call transcription, and cursor paste.
-                  </p>
-                  <div className="akai-hs-row">
-                    <span className="akai-hs-row-meta">{installerInfo.filename}</span>
-                    <span className="akai-hs-row-meta">
-                      {installerInfo.sizeFormatted || 'Apple Silicon'}
-                    </span>
-                  </div>
-                  {installerInfo.sha256 ? (
-                    <div className="akai-hs-row">
-                      <span className="akai-hs-row-meta">SHA-256</span>
-                      <span className="akai-hs-row-meta">
-                        {installerInfo.sha256.slice(0, 14)}…
+              {/* 3 Device Tabs */}
+              <div className="akai-device-tabs" role="tablist" aria-label="Input device">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={deviceTab === 'mx-keys'}
+                  className={`akai-device-tab${deviceTab === 'mx-keys' ? ' is-active' : ''}`}
+                  onClick={() => handleSelectDeviceTab('mx-keys')}
+                >
+                  MX Keys
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={deviceTab === 'macbook'}
+                  className={`akai-device-tab${deviceTab === 'macbook' ? ' is-active' : ''}`}
+                  onClick={() => handleSelectDeviceTab('macbook')}
+                >
+                  MacBook
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={deviceTab === 'mx-mouse'}
+                  className={`akai-device-tab${deviceTab === 'mx-mouse' ? ' is-active' : ''}`}
+                  onClick={() => handleSelectDeviceTab('mx-mouse')}
+                >
+                  MX Mouse
+                </button>
+              </div>
+
+              {/* Quick Sub-Presets for MX Keys or MacBook */}
+              {deviceTab === 'mx-keys' ? (
+                <div className="akai-preset-row" role="radiogroup" aria-label="MX Keys shortcuts">
+                  {MX_KEYS_PRESETS.map((preset) => {
+                    const selected = normalizeTriggerToken(hotkey) === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`akai-preset-chip${selected ? ' is-selected' : ''}`}
+                        onClick={() => handleSelectHotkeyPreset(preset.value, 'mx-keys')}
+                      >
+                        <span>{preset.label}</span>
+                        {preset.badge ? <span className="akai-chip-tag">{preset.badge}</span> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {deviceTab === 'macbook' ? (
+                <div className="akai-preset-row" role="radiogroup" aria-label="MacBook shortcuts">
+                  {MACBOOK_PRESETS.map((preset) => {
+                    const selected = normalizeTriggerToken(hotkey) === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`akai-preset-chip${selected ? ' is-selected' : ''}`}
+                        onClick={() => handleSelectHotkeyPreset(preset.value, 'macbook')}
+                      >
+                        <span>{preset.label}</span>
+                        {preset.badge ? <span className="akai-chip-tag">{preset.badge}</span> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {/* ONE Big Interactive Wispr-Style Live Test Area */}
+              <div
+                className={`akai-test-stage${
+                  deviceTab === 'mx-mouse'
+                    ? activeMouseBtn || mouseVerified
+                      ? ' is-lit'
+                      : ''
+                    : isHoldingTarget || hotkeyVerified
+                      ? ' is-lit'
+                      : ''
+                }${recordingCustom ? ' is-recording' : ''}`}
+                data-testid="shortcut-test-stage"
+              >
+                {deviceTab === 'mx-mouse' ? (
+                  <>
+                    <MxMasterMouseSvg
+                      activeButton={activeMouseBtn}
+                      mouse4Enabled={Boolean(mouseButton)}
+                      mouse4Detected={mouseVerified}
+                      mouse5Enabled={Boolean(mouseSendButton)}
+                      mouse5Detected={mouse5Verified}
+                      onSimulateButton={flashMouseButton}
+                    />
+                    <div className="akai-test-feedback" role="status" aria-live="polite">
+                      {activeMouseBtn ? (
+                        <span className="akai-detected-pill is-live">
+                          Holding {formatTriggerLabel(activeMouseBtn)}…
+                        </span>
+                      ) : mouseVerified && mouseButton ? (
+                        <span className="akai-detected-pill">
+                          <CheckIcon size={13} />
+                          <span>
+                            Detected ✓ · {formatTriggerLabel(mouseButton)}
+                            {mouse5Verified ? ' + Mouse 5' : ''}
+                          </span>
+                        </span>
+                      ) : !mouseButton ? (
+                        <span className="akai-test-prompt">
+                          MX Mouse talk button is off — turn it on below or press Mouse 4 to bind.
+                        </span>
+                      ) : (
+                        <span className="akai-test-prompt">
+                          Press it now — it lights up mint when detected.
+                        </span>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="akai-keycaps-row" aria-label={`Active shortcut ${hotkeyLabel}`}>
+                      {keycaps.map((cap, idx) => {
+                        const isLit =
+                          isHoldingTarget ||
+                          heldTokens.includes(cap.id) ||
+                          (cap.id === 'Alt' && heldTokens.includes('RightAlt')) ||
+                          hotkeyVerified;
+                        const isDepressed =
+                          isHoldingTarget ||
+                          heldTokens.includes(cap.id) ||
+                          (cap.id === 'Alt' && heldTokens.includes('RightAlt'));
+                        return (
+                          <React.Fragment key={`${cap.id}-${idx}`}>
+                            {idx > 0 ? <span className="akai-keycap-plus">+</span> : null}
+                            <kbd
+                              className={`akai-keycap${isLit ? ' is-lit' : ''}${isDepressed ? ' is-down' : ''}`}
+                            >
+                              {cap.symbol ? (
+                                <span className="akai-keycap-sym">{cap.symbol}</span>
+                              ) : null}
+                              <span>{cap.label}</span>
+                            </kbd>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+
+                    <div className="akai-test-feedback" role="status" aria-live="polite">
+                      {isHoldingTarget ? (
+                        <span className="akai-detected-pill is-live">Holding {hotkeyLabel}…</span>
+                      ) : hotkeyVerified ? (
+                        <span className="akai-detected-pill">
+                          <CheckIcon size={13} />
+                          <span>Detected ✓</span>
+                        </span>
+                      ) : (
+                        <span className="akai-test-prompt">
+                          Press it now — it lights up mint when detected.
+                        </span>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* MX Mouse Talk Button toggle + Clear & Mouse 5 = Send / Enter toggle */}
+              {deviceTab === 'mx-mouse' ? (
+                <div className="akai-toggle-stack">
+                  <div className="akai-toggle-row">
+                    <div className="akai-toggle-text">
+                      <span className="akai-toggle-title">Enable MX Mouse Talk Button (Mouse 4)</span>
+                      <span className="akai-toggle-sub">
+                        {mouseButton
+                          ? `Bound to ${formatTriggerLabel(mouseButton)} — hold thumb button to talk`
+                          : 'Disabled — keyboard shortcut only'}
                       </span>
                     </div>
-                  ) : null}
-                  {effectiveWebMode ? (
-                    installerInfo.available ? (
-                      <a
-                        href={installerInfo.remoteUrl || installerInfo.downloadUrl}
-                        download={installerInfo.downloadFilename || installerInfo.filename}
-                        className="akai-btn akai-btn-primary"
-                        onClick={() => setInstallerDownloaded(true)}
+                    <div className="akai-toggle-controls">
+                      {mouseButton || mouseSendButton || mouseVerified ? (
+                        <button
+                          type="button"
+                          className="akai-clear-btn"
+                          onClick={handleClearMouseBindings}
+                        >
+                          Clear
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="Enable MX Mouse Talk Button (Mouse 4)"
+                        aria-checked={Boolean(mouseButton)}
+                        className={`akai-switch${mouseButton ? ' is-on' : ''}`}
+                        onClick={handleToggleMouseTalk}
                       >
-                        <DownloadIcon />
-                        <span>
-                          {installerDownloaded
-                            ? 'Download Again (.dmg)'
-                            : `Download Mac App (${installerInfo.sizeFormatted || 'DMG'})`}
-                        </span>
-                      </a>
-                    ) : (
-                      <a
-                        href="https://github.com/Anidorca/open-flow"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="akai-btn akai-btn-primary"
-                      >
-                        <span>Build or Get DMG on GitHub</span>
-                        <ArrowRightIcon />
-                      </a>
-                    )
+                        <span className="akai-switch-thumb" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="akai-toggle-row">
+                    <div className="akai-toggle-text">
+                      <span className="akai-toggle-title">Mouse 5 (Forward) = Send / Enter</span>
+                      <span className="akai-toggle-sub">Press forward thumb button to send after speaking</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label="Mouse 5 (Forward) = Send / Enter"
+                      aria-checked={Boolean(mouseSendButton)}
+                      className={`akai-switch${mouseSendButton ? ' is-on' : ''}`}
+                      onClick={handleToggleMouseSend}
+                    >
+                      <span className="akai-switch-thumb" />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Compact Custom Recorder */}
+              <div className="akai-custom-row">
+                <button
+                  type="button"
+                  className={`akai-ghost-btn${recordingCustom ? ' is-recording' : ''}`}
+                  onClick={() => {
+                    peakModifiersRef.current.clear();
+                    setRecordingCustom((prev) => !prev);
+                  }}
+                >
+                  {recordingCustom ? (
+                    <>
+                      <span className="akai-rec-dot" aria-hidden="true" />
+                      <span>Press any key or mouse button… (Esc to cancel)</span>
+                    </>
                   ) : (
-                    <span className="akai-pill is-good" style={{ justifyContent: 'center', height: 36 }}>
-                      RUNNING INSTALLED MAC APP
-                    </span>
+                    <span>Record custom key or mouse button</span>
                   )}
-                </article>
+                </button>
+              </div>
 
-                <article className="akai-case-card">
-                  <div className="akai-option-card-top">
-                    <span className="akai-case-meta">TERMINAL · ONE-LINE INSTALL</span>
-                    <span className="akai-pill is-mint">CLI</span>
-                  </div>
-                  <h2 className="akai-case-title">First-Launch Gatekeeper Helper</h2>
-                  <p className="akai-case-desc">
-                    After dragging Open Flow into Applications, right-click → Open once (or run this
-                    signed-local helper in Terminal to launch immediately).
-                  </p>
-                  <div className="akai-code-box">
-                    <code>{gatekeeperCommand}</code>
-                  </div>
-                  <div className="akai-actions-group">
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-sm akai-btn-white"
-                      onClick={() => void handleCopyCommand('gatekeeper', gatekeeperCommand)}
-                    >
-                      {copiedId === 'gatekeeper' ? 'Copied Launch Command' : 'Copy Launch Command'}
-                    </button>
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-sm"
-                      onClick={() => void handleCopyCommand('curl', terminalInstallCommand)}
-                    >
-                      {copiedId === 'curl' ? 'Copied curl Installer' : 'Copy curl Installer'}
-                    </button>
-                  </div>
-                </article>
-
-                <article className="akai-case-card">
-                  <div className="akai-option-card-top">
-                    <span className="akai-case-meta">BROWSER · ZERO INSTALL</span>
-                    <span className="akai-pill is-blue">LIVE NOW</span>
-                  </div>
-                  <h2 className="akai-case-title">Web Staging Companion</h2>
-                  <p className="akai-case-desc">
-                    Test Home, Calls, Transform, Dictionary, Style profiles, Snippets, History, and
-                    Settings right here in your browser with synced storage.
-                  </p>
-                  <div className="akai-hs-row">
-                    <span className="akai-hs-row-meta">Server origin</span>
-                    <span className="akai-hs-row-meta">{originUrl}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="akai-btn"
-                    onClick={() => void handleCompleteSetup()}
-                    disabled={isCompleting}
-                  >
-                    <span>Open Web Hub Now</span>
-                    <ArrowRightIcon />
-                  </button>
-                </article>
-              </section>
-
-              {/* 2-Column Installation Steps + Final Verification Checklist */}
-              <div className="akai-split">
-                <section className="akai-panel" aria-label="macOS installation guide">
-                  <p className="akai-eyebrow">3-STEP MAC INSTALLATION</p>
-                  <h2 className="akai-section-title">From download to first dictation</h2>
-                  <ol className="akai-how-rail-list">
-                    <li className={`akai-how-step${installerDownloaded || !effectiveWebMode ? ' is-lit' : ''}`}>
-                      <span className="akai-how-chip">1</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Open the DMG &amp; drag to Applications</span>
-                        <span className="akai-how-step-copy">
-                          Double-click <strong>{installerInfo.filename}</strong> and drag{' '}
-                          <strong>Open Flow.app</strong> onto the Applications shortcut.
-                        </span>
-                      </div>
-                    </li>
-                    <li className={`akai-how-step${!effectiveWebMode ? ' is-lit' : ''}`}>
-                      <span className="akai-how-chip">2</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">Approve local signature on first launch</span>
-                        <span className="akai-how-step-copy">
-                          Right-click Open Flow in Applications and choose <strong>Open</strong>, or
-                          paste the one-line Terminal command above.
-                        </span>
-                      </div>
-                    </li>
-                    <li className="akai-how-step is-lit">
-                      <span className="akai-how-chip">3</span>
-                      <div className="akai-how-step-body">
-                        <span className="akai-how-step-title">
-                          Hold {formatHotkeyDisplay(hotkey)} anywhere
-                        </span>
-                        <span className="akai-how-step-copy">
-                          Speak naturally in Slack, Mail, Cursor, or Notes — Open Flow cleans,
-                          applies your Style profile, and pastes directly at your cursor.
-                        </span>
-                      </div>
-                    </li>
-                  </ol>
-                </section>
-
-                <section className="akai-panel akai-panel-glass" aria-label="Final verification">
-                  <div className="akai-panel-head">
-                    <div>
-                      <p className="akai-eyebrow">FINAL VERIFICATION</p>
-                      <h2 className="akai-section-title" style={{ marginTop: 4 }}>
-                        Setup Readiness Summary
-                      </h2>
-                    </div>
-                    <span className="akai-pill is-good">
-                      {completedChecks} / {checklistItems.length} READY
-                    </span>
-                  </div>
-
-                  <div className="akai-hs-card">
-                    {checklistItems.map((item, idx) => (
-                      <div key={item.label} className="akai-hs-row">
-                        <div className="akai-hs-row-left">
-                          <span className="akai-hs-index">0{idx + 1}</span>
-                          <div>
-                            <div className="akai-hs-row-title">{item.label}</div>
-                            <div className="akai-hs-row-meta">{item.detail}</div>
-                          </div>
-                        </div>
-                        <span className={`akai-pill ${item.ready ? 'is-good' : 'is-idle'}`}>
-                          {item.ready ? 'GOOD' : 'OPTIONAL'}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-
-                  {completionError ? (
-                    <p className="akai-error-text" role="alert">
-                      {completionError}
-                    </p>
-                  ) : null}
-
-                  <div className="akai-actions-bar">
-                    <button
-                      type="button"
-                      className="akai-btn"
-                      onClick={() => goToStep('permissions')}
-                    >
-                      Back
-                    </button>
-                    <button
-                      type="button"
-                      className="akai-btn akai-btn-primary"
-                      disabled={isCompleting}
-                      onClick={() => void handleCompleteSetup()}
-                    >
-                      <span>
-                        {isCompleting
-                          ? 'Finalizing Setup…'
-                          : 'Complete Setup & Launch Open Flow'}
-                      </span>
-                      <ArrowRightIcon />
-                    </button>
-                  </div>
-                </section>
+              <div className="akai-card-footer">
+                <button
+                  type="button"
+                  className="akai-btn-back"
+                  onClick={() => goToStep('permissions')}
+                >
+                  Back
+                </button>
+                <button
+                  type="button"
+                  className="akai-btn-primary"
+                  onClick={() => goToStep('test')}
+                >
+                  <span>Continue</span>
+                  <ArrowRightIcon />
+                </button>
               </div>
             </>
           ) : null}
 
-          <p className="akai-footnote">
-            Open Flow OS · Local-first voice intelligence for macOS &amp; Web · All preferences can
-            be revisited anytime via Setup &amp; Install or Settings.
-          </p>
-        </div>
+          {/* ==============================================================
+              STEP 3: TEST YOUR VOICE & LIVE NOTCH
+             ============================================================== */}
+          {step === 'test' ? (
+            <>
+              <div className="akai-card-head">
+                <h1 className="akai-title">Try speaking now</h1>
+                <p className="akai-subtitle">Watch the notch check and clean your words.</p>
+              </div>
+
+              {/* ONE Clean Dictation Box */}
+              <div
+                className={`akai-dictation-box is-${notchPhase}`}
+                data-testid="voice-test-box"
+              >
+                <div className="akai-prompt-strip">
+                  <span className="akai-prompt-label">Say aloud</span>
+                  <span className="akai-prompt-quote">&ldquo;{VOICE_TEST_PROMPT}&rdquo;</span>
+                </div>
+
+                <div className="akai-transcript-surface" aria-live="polite">
+                  {notchPhase === 'listening' ? (
+                    <p className="akai-transcript-live">
+                      {liveTranscript || 'Listening… speak the sentence above'}
+                      <span className="akai-caret" aria-hidden="true" />
+                    </p>
+                  ) : notchPhase === 'checking' ? (
+                    <p className="akai-transcript-checking">
+                      {liveTranscript || VOICE_TEST_PROMPT}
+                    </p>
+                  ) : checkedResult ? (
+                    <div className="akai-checked-wrap">
+                      <p className="akai-transcript-final">{checkedResult.cleanedText}</p>
+                      <div className="akai-checked-meta">
+                        <span className="akai-checked-badge">
+                          <CheckIcon size={12} />
+                          <span>Checked ✓</span>
+                        </span>
+                        {checkedResult.fixes.length > 0 ? (
+                          <span className="akai-checked-fixes">
+                            {checkedResult.fixes.join(' · ')}
+                          </span>
+                        ) : null}
+                        {testWpm > 0 ? <span className="akai-checked-wpm">{testWpm} WPM</span> : null}
+                      </div>
+                      {checkedResult.changed ? (
+                        <p className="akai-heard-before">Heard: &ldquo;{checkedResult.rawText}&rdquo;</p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <p className="akai-transcript-placeholder">
+                      Hold <strong>{hotkeyLabel}</strong>
+                      {mouseLabel ? (
+                        <>
+                          {' '}
+                          or <strong>{mouseLabel}</strong>
+                        </>
+                      ) : null}
+                      , or click below to test.
+                    </p>
+                  )}
+                </div>
+
+                <div className="akai-speak-row">
+                  <button
+                    type="button"
+                    className={`akai-speak-btn${notchPhase === 'listening' ? ' is-listening' : ''}`}
+                    disabled={notchPhase === 'checking'}
+                    onPointerDown={handleSpeakPointerDown}
+                    onPointerUp={handleSpeakPointerUp}
+                    onPointerCancel={handleSpeakPointerCancel}
+                    onClick={handleSpeakClick}
+                  >
+                    <MicIcon size={16} />
+                    <span>
+                      {notchPhase === 'listening'
+                        ? 'Stop & Check Text'
+                        : notchPhase === 'checking'
+                          ? 'Checking text…'
+                          : 'Hold or Click to Speak'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {voiceError ? (
+                <p className="akai-inline-hint is-warn" role="alert">
+                  {voiceError}
+                </p>
+              ) : null}
+
+              {/* Quiet helper row: Simulate Voice Test + Optional API key disclosure */}
+              <div className="akai-test-utils">
+                <button
+                  type="button"
+                  className="akai-text-link"
+                  onClick={handleSimulateVoiceTest}
+                  disabled={notchPhase === 'checking'}
+                >
+                  Simulate Voice Test
+                </button>
+                <span className="akai-util-dot" aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  className="akai-text-link"
+                  aria-expanded={showApiKeyField}
+                  onClick={() => setShowApiKeyField((prev) => !prev)}
+                >
+                  Use my own OpenAI / Groq API key (optional)
+                </button>
+              </div>
+
+              {showApiKeyField ? (
+                <div className="akai-optional-key-box">
+                  <label htmlFor={apiKeyId} className="akai-optional-key-label">
+                    <span>OpenAI or Groq API Key</span>
+                    <span className="akai-optional-key-hint">
+                      {apiKeySavedNotice || apiKeyHint}
+                    </span>
+                  </label>
+                  <div className="akai-optional-key-input-row">
+                    <input
+                      id={apiKeyId}
+                      type="password"
+                      className="akai-input"
+                      placeholder="sk-... or gsk_..."
+                      autoComplete="off"
+                      value={optionalApiKey}
+                      onChange={(e) => {
+                        markDirty('apiKey');
+                        setApiKeySavedNotice('');
+                        setOptionalApiKey(e.target.value);
+                      }}
+                    />
+                    {!effectiveWebMode && buildApiKeySettingsPatch(optionalApiKey) ? (
+                      <button
+                        type="button"
+                        className="akai-key-save-btn"
+                        onClick={() => void persistOptionalApiKeyIfNeeded()}
+                      >
+                        Save Key
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="akai-card-footer">
+                <button
+                  type="button"
+                  className="akai-btn-back"
+                  onClick={() => goToStep('shortcut')}
+                >
+                  Back
+                </button>
+                <button
+                  type="button"
+                  className="akai-btn-primary"
+                  onClick={() => goToStep('ready')}
+                >
+                  <span>Continue</span>
+                  <ArrowRightIcon />
+                </button>
+              </div>
+            </>
+          ) : null}
+
+          {/* ==============================================================
+              STEP 4: ALL SET (READY)
+             ============================================================== */}
+          {step === 'ready' ? (
+            <>
+              <div className="akai-card-head is-centered">
+                <span className="akai-ready-check" aria-hidden="true">
+                  <CheckIcon size={20} />
+                </span>
+                <h1 className="akai-title">You&rsquo;re ready to flow</h1>
+              </div>
+
+              {/* Clean 3-Stat Summary Strip */}
+              <div className="akai-summary-strip" aria-label="Setup summary">
+                <div className="akai-summary-tile">
+                  <span className="akai-summary-label">Your Speed</span>
+                  <strong className="akai-summary-val is-mint">{testWpm || 148} WPM</strong>
+                  <span className="akai-summary-sub">~3× faster than typing</span>
+                </div>
+
+                <div className="akai-summary-tile">
+                  <span className="akai-summary-label">Shortcut</span>
+                  <strong className="akai-summary-val">{hotkeyLabel}</strong>
+                  <span className="akai-summary-sub">
+                    {mouseLabel
+                      ? `+ ${mouseLabel}${mouseSendButton ? ' · M5 Send' : ''}`
+                      : 'Ready everywhere'}
+                  </span>
+                </div>
+
+                <div className="akai-summary-tile">
+                  <span className="akai-summary-label">Notch</span>
+                  <strong className="akai-summary-val">
+                    {overlayPosition === 'top' ? 'Top Notch' : 'Bottom Bar'}
+                  </strong>
+                  <span className="akai-summary-sub">Live text checking on</span>
+                </div>
+              </div>
+
+              {completionError ? (
+                <p className="akai-inline-hint is-warn" role="alert">
+                  {completionError}
+                </p>
+              ) : null}
+
+              {effectiveWebMode ? (
+                <div className="akai-ready-actions">
+                  <a
+                    href={primaryDownloadHref}
+                    download={
+                      installerInfo.remoteUrl
+                        ? undefined
+                        : installerInfo.downloadFilename || installerInfo.filename
+                    }
+                    rel="noopener noreferrer"
+                    className="akai-btn-primary is-full"
+                    onClick={() => {
+                      setInstallerDownloaded(true);
+                      persistProgress('ready', { installerDownloaded: true });
+                    }}
+                  >
+                    <DownloadIcon />
+                    <span>Download Mac App (v{installerInfo.version || '0.2.0'})</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    className="akai-btn-secondary is-full"
+                    disabled={isCompleting}
+                    onClick={() => void handleCompleteSetup()}
+                  >
+                    <span>{isCompleting ? 'Opening…' : 'Open Web Dashboard →'}</span>
+                  </button>
+
+                  <details className="akai-terminal-details">
+                    <summary>Install via Terminal</summary>
+                    <div className="akai-terminal-box">
+                      <code>{terminalInstallCommand}</code>
+                      <button
+                        type="button"
+                        className="akai-copy-btn"
+                        onClick={() => void handleCopyTerminal()}
+                      >
+                        {copiedTerminal ? 'Copied ✓' : 'Copy'}
+                      </button>
+                    </div>
+                  </details>
+                </div>
+              ) : (
+                <div className="akai-ready-actions">
+                  <button
+                    type="button"
+                    className="akai-btn-primary is-full"
+                    disabled={isCompleting}
+                    onClick={() => void handleCompleteSetup()}
+                  >
+                    <span>{isCompleting ? 'Starting…' : 'Start Using Open Flow →'}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="akai-card-footer is-ready-foot">
+                <button type="button" className="akai-btn-back" onClick={() => goToStep('test')}>
+                  Back
+                </button>
+              </div>
+            </>
+          ) : null}
+        </section>
       </main>
     </div>
   );

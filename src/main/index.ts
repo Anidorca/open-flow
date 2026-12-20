@@ -1,4 +1,5 @@
-import { app, clipboard, ipcMain } from 'electron';
+import { execFile } from 'node:child_process';
+import { app, clipboard, ipcMain, type BrowserWindow } from 'electron';
 import {
   CallsManager,
   createCallsManager,
@@ -6,8 +7,9 @@ import {
   toCallTranscript,
   type CallExportFormat as CallsManagerExportFormat,
 } from './calls';
-import { HotkeyManager } from './hotkey';
+import { HotkeyManager, isNativeOnlyTrigger, normalizeAccelerator } from './hotkey';
 import { getActiveAppContext, injectText } from './injector';
+import { NativeInputHelper } from './nativeInputHelper';
 import {
   getPermissionsStatus,
   openPermissionSettings,
@@ -57,8 +59,10 @@ import {
   type DictationMode,
   type DictationStartOptions,
   type DictionaryEntry,
+  type KeyboardPreset,
   type KeywordRule,
   type LlmProvider,
+  type NotchStyle,
   type OverlayPosition,
   type PartialSettings,
   type PermissionKind,
@@ -149,7 +153,27 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
   const extFormatting = isRecord(ext.formatting) ? ext.formatting : {};
   const extPrivacy = isRecord(ext.privacy) ? ext.privacy : {};
 
-  const overlayPos = extGeneral.overlayPosition;
+  const overlayPos = extGeneral.overlayPosition ?? raw.overlayPosition;
+  const notchStyleRaw = extGeneral.notchStyle ?? raw.notchStyle;
+  const mouseButton =
+    typeof extHotkeys.mouseButton === 'string'
+      ? extHotkeys.mouseButton
+      : typeof raw.mouseButton === 'string'
+        ? raw.mouseButton
+        : '';
+  const mouseSendButton =
+    typeof extHotkeys.mouseSendButton === 'string'
+      ? extHotkeys.mouseSendButton
+      : typeof raw.mouseSendButton === 'string'
+        ? raw.mouseSendButton
+        : '';
+  const keyboardPresetRaw = extHotkeys.keyboardPreset ?? raw.keyboardPreset;
+  const keyboardPreset: KeyboardPreset | undefined =
+    keyboardPresetRaw === 'macbook' ||
+    keyboardPresetRaw === 'mx-keys' ||
+    keyboardPresetRaw === 'custom'
+      ? keyboardPresetRaw
+      : undefined;
   const sampleRate = extAudio.sampleRate;
 
   const settings: Settings = {
@@ -161,7 +185,11 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
       overlayPosition:
         overlayPos === 'top' || overlayPos === 'bottom' || overlayPos === 'cursor'
           ? (overlayPos as OverlayPosition)
-          : 'bottom',
+          : 'top',
+      notchStyle:
+        notchStyleRaw === 'notch' || notchStyleRaw === 'pill'
+          ? (notchStyleRaw as NotchStyle)
+          : 'notch',
       overlayAlwaysVisible: raw.showFloatingWidget,
       soundEffects: raw.soundEffectsEnabled,
       theme: raw.theme,
@@ -171,6 +199,9 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
       toggleDictation: raw.handsFreeHotkey,
       commandMode: typeof extHotkeys.commandMode === 'string' ? extHotkeys.commandMode : '',
       cancelKey: typeof extHotkeys.cancelKey === 'string' ? extHotkeys.cancelKey : 'Escape',
+      mouseButton,
+      mouseSendButton,
+      ...(keyboardPreset ? { keyboardPreset } : {}),
       ...(typeof extHotkeys.callRecording === 'string'
         ? { callRecording: extHotkeys.callRecording }
         : {}),
@@ -316,6 +347,11 @@ export function buildStoreSettingsPatch(
     }
     if (patch.general.overlayPosition !== undefined) {
       extGen.overlayPosition = patch.general.overlayPosition;
+      next.overlayPosition = patch.general.overlayPosition;
+    }
+    if (patch.general.notchStyle !== undefined) {
+      extGen.notchStyle = patch.general.notchStyle;
+      next.notchStyle = patch.general.notchStyle;
     }
     if (Object.keys(extGen).length > 0) mergeExtSection('general', extGen);
   }
@@ -328,6 +364,18 @@ export function buildStoreSettingsPatch(
     const extHk: Record<string, unknown> = {};
     if (patch.hotkeys.commandMode !== undefined) extHk.commandMode = patch.hotkeys.commandMode;
     if (patch.hotkeys.cancelKey !== undefined) extHk.cancelKey = patch.hotkeys.cancelKey;
+    if (patch.hotkeys.mouseButton !== undefined) {
+      extHk.mouseButton = patch.hotkeys.mouseButton;
+      next.mouseButton = patch.hotkeys.mouseButton;
+    }
+    if (patch.hotkeys.mouseSendButton !== undefined) {
+      extHk.mouseSendButton = patch.hotkeys.mouseSendButton;
+      next.mouseSendButton = patch.hotkeys.mouseSendButton;
+    }
+    if (patch.hotkeys.keyboardPreset !== undefined) {
+      extHk.keyboardPreset = patch.hotkeys.keyboardPreset;
+      next.keyboardPreset = patch.hotkeys.keyboardPreset;
+    }
     if (patch.hotkeys.callRecording !== undefined) {
       extHk.callRecording = patch.hotkeys.callRecording;
     }
@@ -816,6 +864,18 @@ function toAppError(code: AppError['code'], error: unknown, recoverable = true):
   };
 }
 
+function safeNormalizeAccelerator(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    return normalizeAccelerator(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 export interface OpenFlowMainControllerOptions {
   userDataDir?: string;
   fetchFn?: typeof fetch;
@@ -832,14 +892,19 @@ export class OpenFlowMainController {
   private transformer: PromptTransformer;
   private readonly fetchFn: typeof fetch;
   private readonly options: OpenFlowMainControllerOptions;
+  private readonly nativeInputHelper: NativeInputHelper;
   private pttHotkey: HotkeyManager | null = null;
   private toggleHotkey: HotkeyManager | null = null;
   private callEventUnsubs: Array<() => void> = [];
+  private readonly guardedHubWindows = new WeakSet<BrowserWindow>();
+  private readonly lastPermissionSettingsOpenAt = new Map<PermissionKind, number>();
 
   private appState: AppState;
   private recordedChunks: AudioChunk[] = [];
   private recordingStartedAt: number | null = null;
   private activeContext: ActiveAppContext | null = null;
+  private pendingSendAfterInject = false;
+  private dictationSessionSeq = 0;
   private ipcRegistered = false;
   private started = false;
   private disposed = false;
@@ -882,13 +947,16 @@ export class OpenFlowMainController {
           void this.toggleDictation();
         },
         onOpenHub: () => {
-          this.windows.openHub();
+          this.attachHubTestModeGuards();
         },
         onQuit: () => {
           app.quit();
         },
       },
     });
+
+    this.nativeInputHelper = new NativeInputHelper();
+    this.wireNativeInputHelper();
 
     this.appState = {
       status: 'idle',
@@ -924,6 +992,8 @@ export class OpenFlowMainController {
     this.windows.updateAppState(this.appState);
     if (this.options.registerHotkeys !== false) {
       this.registerHotkeys(settings);
+    } else {
+      this.syncNativeInputHelper(settings, { attemptStart: false });
     }
     if (this.options.registerIpc !== false) {
       this.registerIpcHandlers();
@@ -946,10 +1016,12 @@ export class OpenFlowMainController {
       return;
     }
     this.disposed = true;
+    this.pendingSendAfterInject = false;
     for (const unsub of this.callEventUnsubs) {
       unsub();
     }
     this.callEventUnsubs = [];
+    this.nativeInputHelper.dispose();
     this.pttHotkey?.dispose();
     this.toggleHotkey?.dispose();
     this.windows.setQuitting(true);
@@ -1121,61 +1193,267 @@ export class OpenFlowMainController {
     });
   }
 
+  private attachHubTestModeGuards(): void {
+    const hub = this.windows.getHubWindow();
+    if (!hub || this.guardedHubWindows.has(hub)) {
+      return;
+    }
+    this.guardedHubWindows.add(hub);
+
+    const disableTestMode = (): void => {
+      if (!this.disposed && this.nativeInputHelper.isTestMode()) {
+        this.nativeInputHelper.setTestMode(false);
+      }
+    };
+
+    hub.on('hide', disableTestMode);
+    hub.on('closed', disableTestMode);
+    if (hub.webContents && typeof hub.webContents.on === 'function') {
+      hub.webContents.on('render-process-gone', disableTestMode);
+    }
+  }
+
+  private resetHotkeysToIdle(): void {
+    this.pttHotkey?.resetToIdle();
+    this.toggleHotkey?.resetToIdle();
+  }
+
+  private triggerSystemSendEnter(): void {
+    if (this.disposed || process.platform !== 'darwin') {
+      return;
+    }
+    execFile(
+      '/usr/bin/osascript',
+      ['-e', 'tell application "System Events" to key code 36'],
+      { timeout: 2000 },
+      () => {
+        // Ignore AppleScript send errors so native triggers never crash the main process.
+      },
+    );
+  }
+
+  private async openPermissionSettingsOnce(kind: PermissionKind): Promise<boolean> {
+    const now = Date.now();
+    const lastOpened = this.lastPermissionSettingsOpenAt.get(kind) ?? 0;
+    if (now - lastOpened < 2000) {
+      return true;
+    }
+    const opened = await openPermissionSettings(kind);
+    if (opened) {
+      this.lastPermissionSettingsOpenAt.set(kind, Date.now());
+    }
+    return opened;
+  }
+
+  private wireNativeInputHelper(): void {
+    this.nativeInputHelper.on('trigger-down', ({ trigger }) => {
+      if (this.disposed) {
+        return;
+      }
+      const handledByPtt = this.pttHotkey?.handleNativeTriggerDown(trigger) ?? false;
+      if (!handledByPtt) {
+        this.toggleHotkey?.handleNativeTriggerDown(trigger);
+      }
+    });
+
+    this.nativeInputHelper.on('trigger-up', ({ trigger }) => {
+      if (this.disposed) {
+        return;
+      }
+      const handledByPtt = this.pttHotkey?.handleNativeTriggerUp(trigger) ?? false;
+      if (!handledByPtt) {
+        this.toggleHotkey?.handleNativeTriggerUp(trigger);
+      }
+    });
+
+    this.nativeInputHelper.on('send-trigger', () => {
+      if (this.disposed || process.platform !== 'darwin') {
+        return;
+      }
+      if (this.appState.isRecording) {
+        // Ignore Mouse5 / send trigger while actively recording so Enter never fires mid-sentence.
+        return;
+      }
+      if (this.appState.isProcessing || this.appState.status === 'injecting') {
+        // Defer Enter until transcription & text injection finish cleanly.
+        this.pendingSendAfterInject = true;
+        return;
+      }
+      this.triggerSystemSendEnter();
+    });
+
+    this.nativeInputHelper.on('input', (inputEvent) => {
+      if (this.disposed) {
+        return;
+      }
+      this.windows.sendToHub(IPC_CHANNELS.EVENT_NATIVE_INPUT, inputEvent);
+    });
+
+    this.nativeInputHelper.on('status', (status) => {
+      if (this.disposed) {
+        return;
+      }
+      if (status.ready) {
+        console.info(
+          `[native-input-helper] Ready (mode=${status.mode ?? 'unknown'}, canSuppress=${String(status.canSuppress ?? false)})`,
+        );
+        // Release Electron globalShortcut for PTT so native helper handles true key-up with zero duplicate firing.
+        this.pttHotkey?.setUseNativeInput(true);
+      } else {
+        console.warn(
+          `[native-input-helper] Unavailable (reason=${status.reason ?? 'unknown'}, running=${String(status.running)})`,
+        );
+        // Keep/restore Electron globalShortcut fallback when native helper exits (e.g. accessibility_required).
+        this.pttHotkey?.setUseNativeInput(false);
+      }
+    });
+
+    this.nativeInputHelper.on('error', () => {
+      // Keep native helper errors non-fatal; globalShortcut fallback remains active.
+    });
+  }
+
+  private tryStartNativeInputHelper(options: { forceWhenTestMode?: boolean } = {}): boolean {
+    if (this.disposed || process.platform !== 'darwin') {
+      return false;
+    }
+    if (this.nativeInputHelper.isRunning()) {
+      return true;
+    }
+    if (!this.nativeInputHelper.isAvailable()) {
+      return false;
+    }
+    if (!options.forceWhenTestMode) {
+      const permissions = readPermissionsState();
+      if (permissions.accessibility !== 'granted') {
+        return false;
+      }
+    }
+    return this.nativeInputHelper.start();
+  }
+
+  private syncNativeInputHelper(
+    settings: Settings,
+    options: { attemptStart?: boolean } = {},
+  ): void {
+    const pttTrigger = settings.hotkeys.pushToTalk.trim();
+    const mouseTrigger = (settings.hotkeys.mouseButton ?? '').trim();
+    const toggleTrigger = settings.hotkeys.toggleDictation.trim();
+    const pttNorm = safeNormalizeAccelerator(pttTrigger);
+    const mouseNorm = safeNormalizeAccelerator(mouseTrigger);
+    const toggleNorm = safeNormalizeAccelerator(toggleTrigger);
+
+    const includeToggleInNative =
+      Boolean(toggleTrigger) &&
+      isNativeOnlyTrigger(toggleTrigger) &&
+      toggleNorm !== null &&
+      toggleNorm !== pttNorm &&
+      toggleNorm !== mouseNorm;
+
+    const triggers = [
+      pttTrigger,
+      mouseTrigger,
+      includeToggleInNative ? toggleTrigger : '',
+    ].filter(Boolean);
+    const sendTriggers = [(settings.hotkeys.mouseSendButton ?? '').trim()].filter(Boolean);
+
+    this.nativeInputHelper.configure({ triggers, sendTriggers });
+
+    if (options.attemptStart) {
+      this.tryStartNativeInputHelper();
+    }
+  }
+
   private registerHotkeys(settings: Settings): void {
     this.pttHotkey?.dispose();
     this.toggleHotkey?.dispose();
+    this.pttHotkey = null;
+    this.toggleHotkey = null;
 
     const pttAccelerator = settings.hotkeys.pushToTalk.trim();
-    if (pttAccelerator) {
-      this.pttHotkey = new HotkeyManager({
-        accelerator: pttAccelerator,
-        mode: 'push-to-talk',
-        cancelAccelerator: settings.hotkeys.cancelKey || null,
-        pttRepeatTimeoutMs: 450,
-        onStart: () => {
-          void this.startDictation({ mode: 'hold' });
-        },
-        onStop: () => {
-          void this.stopDictation();
-        },
-        onCancel: () => {
-          void this.cancelDictation();
-        },
-      });
-      this.pttHotkey.register();
+    const mouseButton = (settings.hotkeys.mouseButton ?? '').trim();
+    const secondaryTriggers = mouseButton ? [mouseButton] : [];
+    const nativeReady = this.nativeInputHelper.isReady();
+
+    if (pttAccelerator || secondaryTriggers.length > 0) {
+      const primaryAccelerator = pttAccelerator || secondaryTriggers[0]!;
+      const nativeOnly = isNativeOnlyTrigger(primaryAccelerator);
+      try {
+        this.pttHotkey = new HotkeyManager({
+          accelerator: primaryAccelerator,
+          secondaryAccelerators: secondaryTriggers,
+          mode: 'push-to-talk',
+          cancelAccelerator: settings.hotkeys.cancelKey || null,
+          pttRepeatTimeoutMs: nativeOnly ? null : 450,
+          useNativeInput: nativeReady,
+          onStart: () => {
+            void this.startDictation({ mode: 'hold' });
+          },
+          onStop: () => {
+            void this.stopDictation();
+          },
+          onCancel: () => {
+            void this.cancelDictation();
+          },
+        });
+        this.pttHotkey.setSecondaryAccelerators(secondaryTriggers);
+        this.pttHotkey.register();
+      } catch {
+        this.pttHotkey = null;
+      }
     }
 
+    const pttNorm = safeNormalizeAccelerator(pttAccelerator);
+    const mouseNorm = safeNormalizeAccelerator(mouseButton);
     const toggleAccelerator = settings.hotkeys.toggleDictation.trim();
-    if (toggleAccelerator && toggleAccelerator !== pttAccelerator) {
-      this.toggleHotkey = new HotkeyManager({
-        accelerator: toggleAccelerator,
-        mode: 'toggle',
-        cancelAccelerator: settings.hotkeys.cancelKey || null,
-        onStart: () => {
-          void this.startDictation({ mode: 'toggle' });
-        },
-        onStop: () => {
-          void this.stopDictation();
-        },
-        onCancel: () => {
-          void this.cancelDictation();
-        },
-      });
-      this.toggleHotkey.register();
+    const toggleNorm = safeNormalizeAccelerator(toggleAccelerator);
+    if (
+      toggleAccelerator &&
+      toggleNorm !== null &&
+      toggleNorm !== pttNorm &&
+      toggleNorm !== mouseNorm
+    ) {
+      try {
+        this.toggleHotkey = new HotkeyManager({
+          accelerator: toggleAccelerator,
+          mode: 'toggle',
+          cancelAccelerator: settings.hotkeys.cancelKey || null,
+          onStart: () => {
+            void this.startDictation({ mode: 'toggle' });
+          },
+          onStop: () => {
+            void this.stopDictation();
+          },
+          onCancel: () => {
+            void this.cancelDictation();
+          },
+        });
+        this.toggleHotkey.register();
+      } catch {
+        this.toggleHotkey = null;
+      }
     }
+
+    this.syncNativeInputHelper(settings, { attemptStart: true });
   }
 
   private async startDictation(options?: DictationStartOptions): Promise<void> {
     if (this.appState.isRecording || this.appState.isProcessing) {
+      if (!this.appState.isRecording) {
+        this.resetHotkeysToIdle();
+      }
       return;
     }
 
+    this.pendingSendAfterInject = false;
+    const sessionSeq = ++this.dictationSessionSeq;
     const mode: DictationMode = options?.mode ?? 'toggle';
     const permissions = readPermissionsState();
     if (permissions.microphone !== 'granted') {
       const granted = await requestMicrophonePermission({ openSettingsIfDenied: false });
       const refreshed = readPermissionsState();
       if (!granted) {
+        this.resetHotkeysToIdle();
         const err: AppError = {
           code: 'PERMISSION_DENIED',
           message: 'Microphone permission is required to start dictation.',
@@ -1192,9 +1470,19 @@ export class OpenFlowMainController {
       }
     }
 
+    if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+      this.resetHotkeysToIdle();
+      return;
+    }
+
     this.recordedChunks = [];
     this.recordingStartedAt = Date.now();
     this.activeContext = await getActiveAppContext().catch(() => null);
+
+    if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+      this.resetHotkeysToIdle();
+      return;
+    }
 
     this.updateAppState({
       status: 'listening',
@@ -1211,10 +1499,13 @@ export class OpenFlowMainController {
   }
 
   private async stopDictation(): Promise<TranscriptItem | null> {
+    this.resetHotkeysToIdle();
+
     if (!this.appState.isRecording) {
       return null;
     }
 
+    const sessionSeq = this.dictationSessionSeq;
     const startedAt = this.recordingStartedAt ?? Date.now();
     const chunks = this.recordedChunks;
     this.recordedChunks = [];
@@ -1233,6 +1524,11 @@ export class OpenFlowMainController {
       const settings = mapStoreSettingsToShared(rawSettings);
       await this.syncTranscriberFromStore(settings, rawSettings);
 
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+        this.pendingSendAfterInject = false;
+        return null;
+      }
+
       const durationMs = Math.max(
         Date.now() - startedAt,
         chunks.reduce((acc, c) => acc + c.durationMs, 0),
@@ -1240,6 +1536,7 @@ export class OpenFlowMainController {
       const wavBuffer = combineAudioChunksToWav(chunks, settings.audio.sampleRate);
 
       if (wavBuffer.length === 0) {
+        this.pendingSendAfterInject = false;
         this.updateAppState({
           status: 'idle',
           isRecording: false,
@@ -1263,6 +1560,11 @@ export class OpenFlowMainController {
         },
       );
 
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+        this.pendingSendAfterInject = false;
+        return null;
+      }
+
       const finalText = result.text.trim();
       let injected = false;
       let injectionError: string | null = null;
@@ -1273,10 +1575,22 @@ export class OpenFlowMainController {
           prePasteDelayMs: rawSettings.pasteDelayMs,
           restoreClipboard: rawSettings.restoreClipboardAfterPaste,
         });
+        if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+          this.pendingSendAfterInject = false;
+          return null;
+        }
         injected = injectRes.injected;
         if (!injectRes.injected && injectRes.error) {
           injectionError = injectRes.error;
         }
+        if (this.pendingSendAfterInject) {
+          this.pendingSendAfterInject = false;
+          if (injected) {
+            this.triggerSystemSendEnter();
+          }
+        }
+      } else {
+        this.pendingSendAfterInject = false;
       }
 
       const styleApplied = result.cleanupApplied.styleProfileApplied;
@@ -1349,6 +1663,11 @@ export class OpenFlowMainController {
       });
       return transcriptItem;
     } catch (error) {
+      this.pendingSendAfterInject = false;
+      this.resetHotkeysToIdle();
+      if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+        return null;
+      }
       const appError = toAppError('STT_FAILED', error, true);
       this.windows.sendError(appError);
       this.updateAppState({
@@ -1362,12 +1681,25 @@ export class OpenFlowMainController {
   }
 
   private async cancelDictation(): Promise<void> {
-    if (!this.appState.isRecording && !this.appState.isProcessing) {
+    this.dictationSessionSeq += 1;
+    this.pendingSendAfterInject = false;
+    this.resetHotkeysToIdle();
+
+    const wasActive = this.appState.isRecording || this.appState.isProcessing;
+    const isErrorOrInjecting =
+      this.appState.status === 'error' ||
+      this.appState.status === 'injecting' ||
+      this.appState.error !== null;
+
+    if (!wasActive && !isErrorOrInjecting) {
       return;
     }
+
     this.recordedChunks = [];
     this.recordingStartedAt = null;
-    this.windows.sendRecordingStop('cancelled');
+    if (wasActive) {
+      this.windows.sendRecordingStop('cancelled');
+    }
     this.updateAppState({
       status: 'idle',
       isRecording: false,
@@ -1527,29 +1859,46 @@ export class OpenFlowMainController {
     ipcMain.handle(IPC_CHANNELS.APP_GET_VERSION, () => app.getVersion());
     ipcMain.handle(IPC_CHANNELS.APP_OPEN_HUB, () => {
       this.windows.openHub({ focus: true });
+      this.attachHubTestModeGuards();
     });
     ipcMain.handle(IPC_CHANNELS.APP_CLOSE_HUB, () => {
+      if (this.nativeInputHelper.isTestMode()) {
+        this.nativeInputHelper.setTestMode(false);
+      }
       this.windows.closeHub();
     });
     ipcMain.handle(IPC_CHANNELS.APP_TOGGLE_OVERLAY, (_event, visible?: boolean) =>
       this.windows.toggleOverlay(visible),
     );
+    ipcMain.handle(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, (_event, interactive: boolean) => {
+      this.windows.setOverlayIgnoreMouseEvents(!Boolean(interactive));
+    });
     ipcMain.handle(IPC_CHANNELS.APP_CHECK_PERMISSIONS, () => {
       const permissions = readPermissionsState();
       this.updateAppState({ permissions });
+      if (permissions.accessibility === 'granted' && this.options.registerHotkeys !== false) {
+        this.tryStartNativeInputHelper();
+      }
       return permissions;
     });
     ipcMain.handle(IPC_CHANNELS.APP_REQUEST_PERMISSION, async (_event, kind: PermissionKind) => {
       const granted =
         kind === 'microphone'
-          ? await requestMicrophonePermission({ openSettingsIfDenied: true })
-          : requestAccessibilityPermission({ openSettingsIfDenied: true });
-      this.updateAppState({ permissions: readPermissionsState() });
+          ? await requestMicrophonePermission({ openSettingsIfDenied: false })
+          : requestAccessibilityPermission({ openSettingsIfDenied: false });
+      const permissions = readPermissionsState();
+      this.updateAppState({ permissions });
+      if (permissions.accessibility === 'granted' && this.options.registerHotkeys !== false) {
+        this.tryStartNativeInputHelper();
+      }
+      if (!granted) {
+        await this.openPermissionSettingsOnce(kind);
+      }
       return granted;
     });
     ipcMain.handle(
       IPC_CHANNELS.APP_OPEN_PERMISSION_SETTINGS,
-      async (_event, kind: PermissionKind) => openPermissionSettings(kind),
+      async (_event, kind: PermissionKind) => this.openPermissionSettingsOnce(kind),
     );
 
     ipcMain.handle(IPC_CHANNELS.DICTATION_START, async (_event, options?: DictationStartOptions) => {
@@ -1766,6 +2115,8 @@ export class OpenFlowMainController {
       this.windows.applySettings(updated);
       if (this.options.registerHotkeys !== false) {
         this.registerHotkeys(updated);
+      } else {
+        this.syncNativeInputHelper(updated, { attemptStart: false });
       }
       await this.syncTranscriberFromStore(updated, updatedRaw);
       return updated;
@@ -1777,6 +2128,8 @@ export class OpenFlowMainController {
       this.windows.applySettings(reset);
       if (this.options.registerHotkeys !== false) {
         this.registerHotkeys(reset);
+      } else {
+        this.syncNativeInputHelper(reset, { attemptStart: false });
       }
       await this.syncTranscriberFromStore(reset, resetRaw);
       return reset;
@@ -2062,6 +2415,18 @@ export class OpenFlowMainController {
     ipcMain.handle(IPC_CHANNELS.TEXT_INJECT, async (_event, text: string) => {
       const res = await injectText(text);
       return res.injected;
+    });
+    ipcMain.handle(IPC_CHANNELS.INPUT_SET_TEST_MODE, (_event, enabled: boolean) => {
+      const nextEnabled = Boolean(enabled);
+      this.nativeInputHelper.setTestMode(nextEnabled);
+      if (nextEnabled) {
+        this.attachHubTestModeGuards();
+        this.tryStartNativeInputHelper({ forceWhenTestMode: true });
+      }
+      return {
+        active: nextEnabled && this.nativeInputHelper.isRunning(),
+        helperAvailable: this.nativeInputHelper.isAvailable(),
+      };
     });
   }
 }
