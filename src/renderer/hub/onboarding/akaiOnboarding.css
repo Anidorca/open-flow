@@ -460,6 +460,373 @@
   color: var(--akai-warn);
 }
 
+/* Step 1: Choose Your Microphone + Live Green Sound Meter */
+.akai-mic-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px 18px;
+  border-top: 1px solid var(--akai-border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.akai-mic-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.akai-mic-picker-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--akai-paper);
+  letter-spacing: -0.01em;
+}
+
+.akai-mic-saved-pill {
+  font-family: var(--akai-font-mono);
+  font-size: 11px;
+  color: var(--akai-mint);
+}
+
+.akai-mic-select-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.akai-mic-select {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 32px 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--akai-border-strong);
+  background-color: #0b0b09;
+  color: var(--akai-ink);
+  font-family: var(--akai-font-body);
+  font-size: 13.5px;
+  font-weight: 450;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23c2eae0' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.akai-mic-select:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.akai-mic-select:focus {
+  border-color: var(--akai-mint);
+  box-shadow: 0 0 0 3px var(--akai-mint-soft);
+}
+
+.akai-mic-select option {
+  background: #141413;
+  color: #f4f4f2;
+}
+
+.akai-mic-test-btn {
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid var(--akai-border-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--akai-paper);
+  font-family: var(--akai-font-display);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.akai-mic-test-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.akai-mic-test-btn.is-active {
+  background: var(--akai-go-soft);
+  border-color: rgba(44, 232, 144, 0.42);
+  color: var(--akai-go);
+}
+
+.akai-mic-meter-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.akai-mic-meter-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.akai-mic-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2ce890 0%, #c2eae0 100%);
+  box-shadow: 0 0 14px rgba(44, 232, 144, 0.55);
+  transition: width 65ms linear;
+}
+
+.akai-mic-meter-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--akai-font-body);
+  font-size: 12px;
+  color: var(--akai-muted);
+}
+
+.akai-mic-meter-heard {
+  color: var(--akai-go);
+  font-weight: 500;
+}
+
+/* Step 2: Big Glowing Interactive Press-Any-Key Capture Zone */
+.akai-capture-zone {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  min-height: 196px;
+  padding: 28px 22px;
+  border-radius: 16px;
+  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.08) 0%, #0b0b09 72%);
+  border: 1.5px solid rgba(194, 234, 224, 0.28);
+  color: var(--akai-ink);
+  cursor: pointer;
+  outline: none;
+  text-align: center;
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.4),
+    0 0 28px rgba(194, 234, 224, 0.08);
+  transition: border-color 0.2s var(--akai-ease), box-shadow 0.22s var(--akai-ease),
+    background 0.22s var(--akai-ease), transform 0.12s ease;
+}
+
+.akai-capture-zone:hover {
+  border-color: rgba(194, 234, 224, 0.55);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.45),
+    0 0 36px rgba(194, 234, 224, 0.16);
+}
+
+.akai-capture-zone:focus-visible {
+  border-color: var(--akai-mint);
+  box-shadow: 0 0 0 3px var(--akai-mint-soft), 0 0 36px rgba(194, 234, 224, 0.22);
+}
+
+.akai-capture-zone.is-capturing {
+  border-color: var(--akai-mint);
+  background: radial-gradient(circle at 50% 0%, rgba(194, 234, 224, 0.16) 0%, #0b0b09 74%);
+  box-shadow:
+    0 0 0 3px rgba(194, 234, 224, 0.18),
+    0 0 42px rgba(194, 234, 224, 0.26);
+}
+
+.akai-capture-zone.is-lit {
+  border-color: var(--akai-mint);
+  box-shadow:
+    0 0 0 2px rgba(194, 234, 224, 0.24),
+    0 0 40px rgba(194, 234, 224, 0.22);
+}
+
+.akai-capture-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(194, 234, 224, 0.1);
+  border: 1px solid rgba(194, 234, 224, 0.3);
+  color: var(--akai-mint);
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.akai-capture-status-pill.is-live {
+  background: var(--akai-mint);
+  border-color: var(--akai-mint);
+  color: var(--akai-bg);
+  font-weight: 600;
+}
+
+.akai-capture-status-pill.is-saved {
+  background: var(--akai-go-soft);
+  border-color: rgba(44, 232, 144, 0.38);
+  color: var(--akai-go);
+}
+
+.akai-capture-hint {
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-muted);
+}
+
+/* Optional 1-line MX Mouse Row */
+.akai-mouse-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: 12px;
+  background: var(--akai-surface);
+  border: 1px solid var(--akai-border);
+  flex-wrap: wrap;
+}
+
+.akai-mouse-row.is-capturing {
+  border-color: var(--akai-mint-border);
+  background: var(--akai-mint-soft);
+}
+
+.akai-mouse-row-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.akai-mouse-row-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--akai-ink);
+}
+
+.akai-mouse-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  font-family: var(--akai-font-mono);
+  font-size: 11.5px;
+  color: var(--akai-muted);
+}
+
+.akai-mouse-pill.is-bound {
+  background: var(--akai-mint-soft);
+  border: 1px solid var(--akai-mint-border);
+  color: var(--akai-mint);
+}
+
+.akai-mouse-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Quiet collapsible shortcut ideas disclosure */
+.akai-shortcut-ideas {
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 9px 14px;
+}
+
+.akai-shortcut-ideas summary {
+  font-family: var(--akai-font-body);
+  font-size: 12.5px;
+  color: var(--akai-subtle);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: color 0.15s ease;
+}
+
+.akai-shortcut-ideas summary:hover {
+  color: var(--akai-paper);
+}
+
+.akai-idea-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.akai-idea-chip {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--akai-border);
+  background: var(--akai-surface);
+  color: var(--akai-muted);
+  font-family: var(--akai-font-display);
+  font-size: 12.5px;
+  font-weight: 450;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.akai-idea-chip:hover {
+  border-color: var(--akai-border-strong);
+  color: var(--akai-ink);
+}
+
+.akai-idea-chip.is-selected {
+  border-color: var(--akai-mint-border);
+  background: var(--akai-mint-soft);
+  color: var(--akai-mint);
+}
+
+/* Step 3 quiet mic badge */
+.akai-active-mic-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: var(--akai-surface);
+  border: 1px solid var(--akai-border);
+  font-size: 12.5px;
+  color: var(--akai-muted);
+}
+
+.akai-active-mic-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--akai-paper);
+  font-weight: 450;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.akai-active-mic-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  flex-shrink: 0;
+}
+
 /* ==========================================================================
    Step 2: Interactive Shortcut + MX Keys + MX Mouse Setup
    ========================================================================== */

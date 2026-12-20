@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { NativeInputEvent } from '../../../shared/types';
 
 export type ApiProvider = 'openai' | 'groq';
+export type SpeechEngineMode = 'whisper-local' | 'groq' | 'openai';
 export type ExtendedKeyId = ApiProvider | 'anthropic' | 'deepgram';
 export type ToneStyle =
   | 'natural'
@@ -19,6 +21,7 @@ export type T3NoteBotSendMode = 'always' | 'trigger';
 export type T3NoteKind = 'note' | 'task' | 'idea' | 'bug' | 'meeting-note' | 'command';
 export type HotkeyRecordingTarget =
   | 'primary'
+  | 'mouse'
   | 'toggle'
   | 'cancel'
   | 'quickT3Note'
@@ -27,6 +30,11 @@ export type HotkeyRecordingTarget =
   | 'commandMode';
 
 export interface OpenFlowSettings {
+  inputDeviceId: string;
+  inputDeviceLabel?: string;
+  language: string;
+  sttEngine: SpeechEngineMode;
+  overlayAlwaysVisible: boolean;
   provider: ApiProvider;
   openaiApiKey: string;
   groqApiKey: string;
@@ -81,6 +89,11 @@ export interface SettingsViewProps {
   className?: string;
 }
 
+interface MicDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
 interface BridgeSettingsNamespace {
   get?: () => Promise<Record<string, unknown> | null | undefined>;
   getAll?: () => Promise<Record<string, unknown> | null | undefined>;
@@ -110,8 +123,20 @@ interface GenericSettingsBridge {
   testApiKey?: (provider: ApiProvider, apiKey: string) => Promise<ConnectionTestResult>;
   testWebhook?: (url: string, token?: string) => Promise<ConnectionTestResult>;
   invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  on?: (channel: string, cb: (payload: unknown) => void) => (() => void) | void;
   settings?: BridgeSettingsNamespace;
   shortcuts?: BridgeShortcutsNamespace;
+  audio?: {
+    listDevices?: () => Promise<Array<{ deviceId: string; label: string; isDefault?: boolean }>>;
+  };
+  input?: {
+    setTestMode?: (enabled: boolean) => Promise<{ active: boolean; helperAvailable: boolean }>;
+  };
+  events?: {
+    onNativeInput?: (cb: (event: NativeInputEvent) => void) => (() => void) | void;
+    onRecordingStart?: (cb: (payload: unknown) => void) => (() => void) | void;
+    onStateChanged?: (cb: (state: unknown) => void) => (() => void) | void;
+  };
 }
 
 interface BridgeWindow {
@@ -120,11 +145,17 @@ interface BridgeWindow {
   electronAPI?: GenericSettingsBridge;
   electron?: GenericSettingsBridge;
   api?: GenericSettingsBridge;
+  webkitAudioContext?: typeof AudioContext;
 }
 
 const STORAGE_KEY = 'open-flow:settings:v1';
 
 export const DEFAULT_SETTINGS: OpenFlowSettings = {
+  inputDeviceId: '',
+  inputDeviceLabel: '',
+  language: 'auto',
+  sttEngine: 'whisper-local',
+  overlayAlwaysVisible: true,
   provider: 'groq',
   openaiApiKey: '',
   groqApiKey: '',
@@ -140,14 +171,14 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   t3NoteBotSendMode: 'always',
   t3NoteBotTriggerPrefix: 'note:',
   t3NoteBotIncludeMetadata: true,
-  hotkey: 'RightOption',
+  hotkey: 'Control',
   toggleHotkey: '',
   cancelHotkey: 'Escape',
   mouseButton: '',
   mouseSendButton: '',
-  keyboardPreset: 'mx-keys',
-  overlayPosition: 'top',
-  notchStyle: 'notch',
+  keyboardPreset: 'custom',
+  overlayPosition: 'bottom',
+  notchStyle: 'pill',
   quickT3NoteHotkey: '',
   callRecordingHotkey: '',
   transformSelectionHotkey: '',
@@ -159,98 +190,54 @@ export const DEFAULT_SETTINGS: OpenFlowSettings = {
   customTonePrompt: '',
 };
 
+const LANGUAGE_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: 'auto', label: 'Auto (Detect language)' },
+  { value: 'en', label: 'English' },
+  { value: 'de', label: 'Deutsch (German)' },
+  { value: 'fr', label: 'Français (French)' },
+  { value: 'es', label: 'Español (Spanish)' },
+  { value: 'it', label: 'Italiano (Italian)' },
+  { value: 'pt', label: 'Português (Portuguese)' },
+  { value: 'nl', label: 'Nederlands (Dutch)' },
+  { value: 'sq', label: 'Shqip (Albanian)' },
+  { value: 'tr', label: 'Türkçe (Turkish)' },
+  { value: 'ja', label: '日本語 (Japanese)' },
+  { value: 'zh', label: '中文 (Chinese)' },
+] as const;
+
 interface ProviderMeta {
   id: ApiProvider;
   name: string;
-  badge: string;
-  description: string;
   placeholder: string;
   prefixHint: string;
   modelsEndpoint: string;
 }
 
-const PROVIDERS: readonly ProviderMeta[] = [
+const CLOUD_PROVIDERS: readonly ProviderMeta[] = [
   {
     id: 'groq',
     name: 'Groq',
-    badge: 'Ultra-fast',
-    description: 'Low-latency Whisper large-v3 transcription and Llama formatting.',
-    placeholder: 'gsk_••••••••••••••••••••••••••••••••',
+    placeholder: 'gsk_••••••••••••••••••••••••••••',
     prefixHint: 'gsk_',
     modelsEndpoint: 'https://api.groq.com/openai/v1/models',
   },
   {
     id: 'openai',
     name: 'OpenAI',
-    badge: 'High accuracy',
-    description: 'Whisper / gpt-4o-transcribe with GPT post-processing and tone control.',
-    placeholder: 'sk-••••••••••••••••••••••••••••••••',
+    placeholder: 'sk-••••••••••••••••••••••••••••',
     prefixHint: 'sk-',
     modelsEndpoint: 'https://api.openai.com/v1/models',
   },
 ] as const;
 
-interface SecondaryKeyMeta {
-  id: 'anthropic' | 'deepgram';
-  field: 'anthropicApiKey' | 'deepgramApiKey';
-  kind: 'llm' | 'stt';
-  name: string;
-  badge: string;
-  description: string;
-  placeholder: string;
-  prefixHint?: string;
-  verifyAriaLabel: string;
-}
-
-const SECONDARY_KEYS: readonly SecondaryKeyMeta[] = [
-  {
-    id: 'anthropic',
-    field: 'anthropicApiKey',
-    kind: 'llm',
-    name: 'Anthropic',
-    badge: 'LLM cleanup',
-    description: 'Optional Claude key for nuanced transcript formatting and tone rewrite.',
-    placeholder: 'sk-ant-••••••••••••••••••••••••••••',
-    prefixHint: 'sk-ant-',
-    verifyAriaLabel: 'Verify Anthropic API key',
-  },
-  {
-    id: 'deepgram',
-    field: 'deepgramApiKey',
-    kind: 'stt',
-    name: 'Deepgram',
-    badge: 'Nova STT',
-    description: 'Optional Deepgram key for Nova-2 / Nova-3 cloud speech recognition.',
-    placeholder: 'dg_••••••••••••••••••••••••••••••••',
-    verifyAriaLabel: 'Verify Deepgram API key',
-  },
-] as const;
-
-interface HotkeyPreset {
-  value: string;
-  label: string;
-  hint: string;
-}
-
-const HOTKEY_PRESETS: readonly HotkeyPreset[] = [
-  { value: 'Control+Alt', label: 'Ctrl + Option (MX Keys)', hint: 'Logitech MX Keys favorite' },
-  { value: 'RightOption', label: 'Right Option (⌥)', hint: 'Single thumb key on Mac' },
-  { value: 'RightCommand', label: 'Right Command (⌘)', hint: 'Quick right-hand tap/hold' },
-  { value: 'Fn', label: 'Fn / Globe', hint: 'Standard dictation key' },
-  { value: 'Alt+Space', label: 'Option + Space', hint: 'Cross-app chord' },
-  { value: 'CommandOrControl+Shift+Space', label: '⌘/Ctrl + Shift + Space', hint: 'Global shortcut' },
-  { value: 'Control+Space', label: 'Ctrl + Space', hint: 'Classic trigger' },
-] as const;
-
-const KEYBOARD_PRESET_OPTIONS: readonly {
-  id: KeyboardPresetMode;
-  label: string;
-  hint: string;
-  recommendedHotkey?: string;
-}[] = [
-  { id: 'mx-keys', label: 'MX Keys', hint: 'Ctrl + Option', recommendedHotkey: 'Control+Alt' },
-  { id: 'macbook', label: 'MacBook', hint: 'Fn / Globe', recommendedHotkey: 'Fn' },
-  { id: 'custom', label: 'Custom', hint: 'Any shortcut' },
+const MANUAL_SHORTCUT_FALLBACKS: readonly { value: string; label: string }[] = [
+  { value: 'Control', label: 'Control' },
+  { value: 'Control+Alt', label: 'Ctrl + Option' },
+  { value: 'RightAlt', label: 'Right Option' },
+  { value: 'Fn', label: 'Fn' },
+  { value: 'Alt+Space', label: 'Option + Space' },
+  { value: 'Control+Space', label: 'Ctrl + Space' },
+  { value: 'CommandOrControl+Shift+Space', label: '⌘/Ctrl + Shift + Space' },
 ] as const;
 
 const MOUSE_BUTTON_OPTIONS: readonly { value: string; label: string }[] = [
@@ -263,174 +250,78 @@ const MOUSE_BUTTON_OPTIONS: readonly { value: string; label: string }[] = [
 
 const MOUSE_SEND_OPTIONS: readonly { value: string; label: string }[] = [
   { value: '', label: 'None' },
+  { value: 'Mouse4', label: 'Mouse 4 (Back)' },
   { value: 'Mouse5', label: 'Mouse 5 (Forward)' },
 ] as const;
 
-const OVERLAY_POSITION_OPTIONS: readonly {
-  value: OverlayPositionSetting;
-  label: string;
-  hint: string;
-}[] = [
-  { value: 'top', label: 'Top Notch', hint: 'Anchored cleanly at top center' },
-  { value: 'bottom', label: 'Bottom Bar', hint: 'Floating bar above the Dock' },
-  { value: 'cursor', label: 'Follow Cursor', hint: 'Appears near your mouse pointer' },
+const TONE_OPTIONS: readonly { id: ToneStyle; label: string }[] = [
+  { id: 'natural', label: 'Natural' },
+  { id: 'casual', label: 'Casual' },
+  { id: 'formal', label: 'Formal' },
+  { id: 'concise', label: 'Concise' },
+  { id: 'technical', label: 'Technical' },
+  { id: 'email', label: 'Email' },
+  { id: 'code', label: 'Code' },
+  { id: 'custom', label: 'Custom' },
 ] as const;
-
-const NOTCH_STYLE_OPTIONS: readonly {
-  value: NotchStyleSetting;
-  label: string;
-  hint: string;
-}[] = [
-  { value: 'notch', label: 'MacBook Notch', hint: 'Seamless camera-notch island' },
-  { value: 'pill', label: 'Floating Pill', hint: 'Rounded floating capsule' },
-] as const;
-
-const CANCEL_KEY_PRESETS: readonly { value: string; label: string }[] = [
-  { value: 'Escape', label: 'Esc' },
-  { value: 'CommandOrControl+.', label: '⌘/Ctrl + .' },
-  { value: 'CommandOrControl+Escape', label: '⌘/Ctrl + Esc' },
-];
-
-const T3_NOTE_KINDS: readonly { value: T3NoteKind; label: string }[] = [
-  { value: 'note', label: 'Note' },
-  { value: 'task', label: 'Task' },
-  { value: 'idea', label: 'Idea' },
-  { value: 'bug', label: 'Bug' },
-  { value: 'meeting-note', label: 'Meeting Note' },
-  { value: 'command', label: 'Command' },
-];
-
-const VALID_T3_KINDS = new Set<T3NoteKind>(T3_NOTE_KINDS.map((item) => item.value));
-
-interface SecondaryHotkeyMeta {
-  target: Exclude<HotkeyRecordingTarget, 'primary' | 'cancel'>;
-  field:
-    | 'toggleHotkey'
-    | 'quickT3NoteHotkey'
-    | 'callRecordingHotkey'
-    | 'transformSelectionHotkey'
-    | 'commandModeHotkey';
-  label: string;
-  description: string;
-  buttonLabel: string;
-  recommendedHint: string;
-}
-
-const SECONDARY_HOTKEYS: readonly SecondaryHotkeyMeta[] = [
-  {
-    target: 'toggle',
-    field: 'toggleHotkey',
-    label: 'Hands-Free Toggle Hotkey',
-    description: 'Start/stop long-form dictation with a single tap without holding a key.',
-    buttonLabel: 'Set Toggle Key',
-    recommendedHint: 'CommandOrControl+Shift+Space',
-  },
-  {
-    target: 'quickT3Note',
-    field: 'quickT3NoteHotkey',
-    label: 'Quick T3 Note Bot Hotkey',
-    description: 'Capture a voice note and dispatch it directly to your T3 Note Bot webhook.',
-    buttonLabel: 'Set Quick Note Key',
-    recommendedHint: 'CommandOrControl+Shift+N',
-  },
-  {
-    target: 'transformSelection',
-    field: 'transformSelectionHotkey',
-    label: 'Transform Selection Hotkey',
-    description: 'Rewrite or transform currently selected text using AI presets.',
-    buttonLabel: 'Set Transform Key',
-    recommendedHint: 'CommandOrControl+Shift+T',
-  },
-  {
-    target: 'callRecording',
-    field: 'callRecordingHotkey',
-    label: 'Call Recording Hotkey',
-    description: 'Start or stop recording and summarizing an active meeting or call.',
-    buttonLabel: 'Set Call Key',
-    recommendedHint: 'CommandOrControl+Shift+M',
-  },
-  {
-    target: 'commandMode',
-    field: 'commandModeHotkey',
-    label: 'Command Mode Hotkey',
-    description: 'Issue a spoken instruction instead of inserting literal dictation.',
-    buttonLabel: 'Set Command Key',
-    recommendedHint: 'CommandOrControl+Shift+K',
-  },
-] as const;
-
-interface ToneOption {
-  id: ToneStyle;
-  label: string;
-  summary: string;
-  sampleOutput: string;
-}
-
-const TONE_OPTIONS: readonly ToneOption[] = [
-  {
-    id: 'natural',
-    label: 'Natural',
-    summary: 'Removes filler words and fixes punctuation while keeping your exact voice.',
-    sampleOutput: 'Hey team, let’s ship the settings update after lunch once tests pass.',
-  },
-  {
-    id: 'casual',
-    label: 'Casual',
-    summary: 'Warm, conversational phrasing suited for Slack, Discord, and quick DMs.',
-    sampleOutput: 'Hey folks! Let’s push the settings update right after lunch once tests look good.',
-  },
-  {
-    id: 'formal',
-    label: 'Formal',
-    summary: 'Polished, structured prose tailored for client emails and executive docs.',
-    sampleOutput: 'Hi team, we will release the settings update this afternoon following final test verification.',
-  },
-  {
-    id: 'concise',
-    label: 'Concise',
-    summary: 'Distills speech into crisp, direct sentences without extra fluff.',
-    sampleOutput: 'Shipping settings update after lunch pending passing tests.',
-  },
-  {
-    id: 'technical',
-    label: 'Technical',
-    summary: 'Preserves identifiers, CLI flags, API names, and precise engineering terms.',
-    sampleOutput: 'Let’s deploy `SettingsView.tsx` post-lunch once `typecheck` and unit tests pass.',
-  },
-  {
-    id: 'email',
-    label: 'Email',
-    summary: 'Formats spoken thoughts with clear greeting, paragraph flow, and sign-off.',
-    sampleOutput: 'Hi team,\n\nLet’s ship the settings update after lunch once tests pass.\n\nBest,',
-  },
-  {
-    id: 'code',
-    label: 'Code',
-    summary: 'Biased toward inline symbols, camelCase/snake_case, and developer comments.',
-    sampleOutput: '// Ship SettingsView update after lunch once CI tests pass',
-  },
-  {
-    id: 'custom',
-    label: 'Custom',
-    summary: 'Apply your own system prompt instructions to every formatted transcript.',
-    sampleOutput: 'Formatted strictly according to your custom style instructions below.',
-  },
-] as const;
-
-const SAMPLE_RAW_DICTATION =
-  'uh hey team so um let us ship the settings update after lunch once the tests pass';
 
 const VALID_TONES = new Set<ToneStyle>(TONE_OPTIONS.map((item) => item.id));
+const VALID_T3_KINDS = new Set<T3NoteKind>([
+  'note',
+  'task',
+  'idea',
+  'bug',
+  'meeting-note',
+  'command',
+]);
 
-const MODIFIER_CODES: Record<string, string> = {
-  AltRight: 'RightOption',
-  AltLeft: 'LeftOption',
-  MetaRight: 'RightCommand',
-  MetaLeft: 'LeftCommand',
-  ControlRight: 'RightControl',
-  ControlLeft: 'LeftControl',
-  ShiftRight: 'RightShift',
-  ShiftLeft: 'LeftShift',
+const MODIFIER_TOKENS = new Set<string>([
+  'CommandOrControl',
+  'RightCommand',
+  'Control',
+  'RightControl',
+  'Alt',
+  'RightAlt',
+  'Shift',
+  'RightShift',
+  'Fn',
+]);
+
+const MODIFIER_ORDER = [
+  'CommandOrControl',
+  'Control',
+  'Alt',
+  'RightAlt',
+  'Shift',
+  'Fn',
+] as const;
+
+const CODE_KEY_MAP: Record<string, string> = {
+  Space: 'Space',
+  Enter: 'Return',
+  NumpadEnter: 'Return',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  Tab: 'Tab',
+  CapsLock: 'CapsLock',
+  Minus: 'Minus',
+  Equal: 'Plus',
+  NumpadAdd: 'Plus',
+  NumpadSubtract: 'Minus',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  Insert: 'Insert',
+  Period: '.',
+  Comma: ',',
+  Slash: '/',
+  Backslash: '\\',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Semicolon: ';',
+  Quote: "'",
+  Backquote: '`',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -443,6 +334,13 @@ function getBridge(): GenericSettingsBridge | undefined {
   return win.openflow ?? win.openFlow ?? win.electronAPI ?? win.electron ?? win.api;
 }
 
+function cleanMicLabel(raw: string): string {
+  return raw
+    .replace(/^Default\s*-\s*/i, '')
+    .replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')
+    .trim();
+}
+
 function normalizeTone(value: unknown): ToneStyle | undefined {
   if (typeof value !== 'string') return undefined;
   if (value === 'professional') return 'formal';
@@ -452,6 +350,14 @@ function normalizeTone(value: unknown): ToneStyle | undefined {
 function normalizeT3Kind(value: unknown): T3NoteKind | undefined {
   if (typeof value !== 'string') return undefined;
   return VALID_T3_KINDS.has(value as T3NoteKind) ? (value as T3NoteKind) : undefined;
+}
+
+function normalizeEngine(value: unknown): SpeechEngineMode | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value === 'whisper-local' || value === 'local-whisper') return 'whisper-local';
+  if (value === 'groq') return 'groq';
+  if (value === 'openai') return 'openai';
+  return undefined;
 }
 
 function parseTagsString(value: string): string[] {
@@ -475,10 +381,173 @@ function validateHttpUrl(value: string): { valid: boolean; error?: string } {
   }
 }
 
-/**
- * Extracts OpenFlowSettings from flat, nested `shared/types.ts` (`Settings`),
- * or `main/store.ts` (`AppSettings`) payloads.
- */
+function normalizeTriggerToken(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase().replace(/\s+/g, '');
+  if (
+    lower === 'ctrl+alt' ||
+    lower === 'control+alt' ||
+    lower === 'ctrl+option' ||
+    lower === 'control+option'
+  ) {
+    return 'Control+Alt';
+  }
+  if (lower === 'rightalt' || lower === 'altright' || lower === 'rightoption') return 'RightAlt';
+  if (lower === 'leftalt' || lower === 'altleft' || lower === 'leftoption') return 'Alt';
+  if (lower === 'rightctrl' || lower === 'rightcontrol' || lower === 'controlright') {
+    return 'RightControl';
+  }
+  if (lower === 'leftctrl' || lower === 'leftcontrol' || lower === 'controlleft') return 'Control';
+  if (lower === 'ctrl' || lower === 'control') return 'Control';
+  if (lower === 'rightcmd' || lower === 'rightcommand' || lower === 'metaright') {
+    return 'RightCommand';
+  }
+  if (lower === 'rightshift' || lower === 'shiftright') return 'RightShift';
+  if (lower === 'fn' || lower === 'globe') return 'Fn';
+  if (lower === 'capslock') return 'CapsLock';
+  if (lower === 'esc' || lower === 'escape') return 'Escape';
+  if (lower === 'alt+space' || lower === 'option+space') return 'Alt+Space';
+  if (lower === 'mouse4' || lower === 'mouseback' || lower === 'back' || lower === 'button4') {
+    return 'Mouse4';
+  }
+  if (
+    lower === 'mouse5' ||
+    lower === 'mouseforward' ||
+    lower === 'forward' ||
+    lower === 'button5'
+  ) {
+    return 'Mouse5';
+  }
+  if (lower === 'mousemiddle' || lower === 'middle' || lower === 'mouse3' || lower === 'button3') {
+    return 'MouseMiddle';
+  }
+  if (lower === 'mouse6' || lower === 'button6') return 'Mouse6';
+
+  return cleaned
+    .split('+')
+    .map((part) => {
+      const p = part.trim();
+      const pl = p.toLowerCase();
+      if (pl === 'ctrl' || pl === 'control') return 'Control';
+      if (pl === 'rightctrl' || pl === 'rightcontrol' || pl === 'controlright') {
+        return 'RightControl';
+      }
+      if (pl === 'opt' || pl === 'option' || pl === 'alt') return 'Alt';
+      if (pl === 'rightalt' || pl === 'altright' || pl === 'rightoption') return 'RightAlt';
+      if (pl === 'cmd' || pl === 'command' || pl === 'meta' || pl === 'commandorcontrol') {
+        return 'CommandOrControl';
+      }
+      if (pl === 'rightcmd' || pl === 'rightcommand' || pl === 'metaright') return 'RightCommand';
+      if (pl === 'shift') return 'Shift';
+      if (pl === 'rightshift' || pl === 'shiftright') return 'RightShift';
+      if (pl === 'fn' || pl === 'globe') return 'Fn';
+      if (pl === 'capslock') return 'CapsLock';
+      if (pl === 'esc' || pl === 'escape') return 'Escape';
+      if (pl === 'space' || p === ' ') return 'Space';
+      return p.length === 1 ? p.toUpperCase() : p;
+    })
+    .join('+');
+}
+
+function canonicalizeModifierCombo(tokens: Iterable<string>): string {
+  const normalized = new Set<string>();
+  for (const raw of tokens) {
+    const tok = normalizeTriggerToken(raw);
+    if (tok) normalized.add(tok);
+  }
+  if (normalized.size === 0) return '';
+  if (normalized.size === 1) {
+    const [only] = Array.from(normalized);
+    if (only === 'RightAlt') return 'RightAlt';
+    if (only === 'RightControl') return 'RightControl';
+    if (only === 'RightCommand') return 'RightCommand';
+    if (only === 'RightShift') return 'RightShift';
+    if (only === 'Fn') return 'Fn';
+    if (only === 'Control') return 'Control';
+    return only;
+  }
+
+  const collapsed = new Set<string>();
+  for (const tok of normalized) {
+    if (tok === 'RightControl') collapsed.add('Control');
+    else if (tok === 'RightAlt') collapsed.add('Alt');
+    else if (tok === 'RightShift') collapsed.add('Shift');
+    else if (tok === 'RightCommand') collapsed.add('CommandOrControl');
+    else collapsed.add(tok);
+  }
+
+  const ordered: string[] = [];
+  for (const mod of MODIFIER_ORDER) {
+    if (collapsed.has(mod)) {
+      ordered.push(mod);
+      collapsed.delete(mod);
+    }
+  }
+  for (const extra of collapsed) {
+    ordered.push(extra);
+  }
+  return normalizeTriggerToken(ordered.join('+'));
+}
+
+function isMouseTrigger(trigger: string): boolean {
+  return normalizeTriggerToken(trigger).startsWith('Mouse');
+}
+
+function mapDomMouseButton(button: number): string | null {
+  if (button === 3) return 'Mouse4';
+  if (button === 4) return 'Mouse5';
+  if (button === 1) return 'MouseMiddle';
+  return null;
+}
+
+function resolvePhysicalKeyName(event: KeyboardEvent): string {
+  const { code, key } = event;
+  if (CODE_KEY_MAP[code]) return CODE_KEY_MAP[code];
+  if (code.startsWith('Key') && code.length === 4) return code.slice(3);
+  if (code.startsWith('Digit') && code.length === 6) return code.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  if (code.startsWith('Arrow')) return code.slice(5);
+  if (key === '+') return 'Plus';
+  if (key === '-') return 'Minus';
+  if (key === ' ') return 'Space';
+  if (key.length === 1) return key.toUpperCase();
+  return key;
+}
+
+function formatHotkeyDisplay(accelerator: string): string {
+  const trimmed = accelerator.trim();
+  if (!trimmed) return 'Not set';
+  if (trimmed === 'Control+Space') return 'Ctrl + Space';
+  if (trimmed === 'Control+Alt') return 'Ctrl + Option';
+  if (trimmed === 'Alt+Space') return 'Option + Space';
+  if (trimmed === 'RightAlt' || trimmed === 'RightOption') return 'Right Option';
+  if (trimmed === 'LeftAlt' || trimmed === 'LeftOption') return 'Left Option';
+  if (trimmed === 'Control' || trimmed === 'LeftControl') return 'Control';
+  if (trimmed === 'RightControl') return 'Right Control';
+  if (trimmed === 'RightCommand') return 'Right Command';
+  if (trimmed === 'LeftCommand') return 'Left Command';
+  if (trimmed === 'CapsLock') return 'Caps Lock';
+  if (trimmed === 'Fn') return 'Fn';
+  if (trimmed === 'Mouse4') return 'Mouse 4 (Back)';
+  if (trimmed === 'Mouse5') return 'Mouse 5 (Forward)';
+  if (trimmed === 'MouseMiddle') return 'Middle Click';
+  if (trimmed === 'Mouse6') return 'Mouse 6 (Thumb)';
+  return trimmed
+    .replace(/\bCommandOrControl\b/g, '⌘/Ctrl')
+    .replace(/\bRightOption\b/g, 'Right Option')
+    .replace(/\bLeftOption\b/g, 'Left Option')
+    .replace(/\bRightCommand\b/g, 'Right Command')
+    .replace(/\bLeftCommand\b/g, 'Left Command')
+    .replace(/\bRightControl\b/g, 'Right Control')
+    .replace(/\bLeftControl\b/g, 'Left Control')
+    .replace(/\bRightShift\b/g, 'Right Shift')
+    .replace(/\bLeftShift\b/g, 'Left Shift')
+    .replace(/\bAlt\b/g, 'Option')
+    .replace(/\bControl\b/g, 'Ctrl')
+    .replace(/\+/g, ' + ');
+}
+
 function extractSettingsPayload(
   raw: unknown,
   shortcuts?: Record<string, string> | null,
@@ -486,6 +555,7 @@ function extractSettingsPayload(
   if (!isRecord(raw)) return {};
 
   const general = isRecord(raw.general) ? raw.general : undefined;
+  const audio = isRecord(raw.audio) ? raw.audio : undefined;
   const transcription = isRecord(raw.transcription) ? raw.transcription : undefined;
   const formatting = isRecord(raw.formatting) ? raw.formatting : undefined;
   const hotkeys = isRecord(raw.hotkeys) ? raw.hotkeys : undefined;
@@ -493,10 +563,44 @@ function extractSettingsPayload(
   const t3 = isRecord(raw.t3) ? raw.t3 : undefined;
   const t3NoteBot = isRecord(raw.t3NoteBot) ? raw.t3NoteBot : undefined;
 
+  const rawInputDeviceId =
+    typeof raw.inputDeviceId === 'string'
+      ? raw.inputDeviceId
+      : typeof audio?.inputDeviceId === 'string'
+        ? audio.inputDeviceId
+        : typeof raw.microphoneId === 'string'
+          ? raw.microphoneId
+          : undefined;
+  const inputDeviceId =
+    rawInputDeviceId !== undefined
+      ? rawInputDeviceId === 'default'
+        ? ''
+        : rawInputDeviceId
+      : undefined;
+
+  const inputDeviceLabel =
+    typeof raw.inputDeviceLabel === 'string'
+      ? raw.inputDeviceLabel.trim()
+      : typeof audio?.inputDeviceLabel === 'string'
+        ? audio.inputDeviceLabel.trim()
+        : undefined;
+
+  const language =
+    typeof raw.language === 'string' && raw.language.trim()
+      ? raw.language.trim()
+      : typeof transcription?.language === 'string' && transcription.language.trim()
+        ? transcription.language.trim()
+        : undefined;
+
   const rawProvider =
-    raw.provider ?? transcription?.sttProvider ?? raw.transcriptionProvider;
+    raw.sttEngine ?? transcription?.sttProvider ?? raw.transcriptionProvider ?? raw.provider;
+  const sttEngine = normalizeEngine(rawProvider);
   const provider: ApiProvider | undefined =
-    rawProvider === 'openai' || rawProvider === 'groq' ? rawProvider : undefined;
+    rawProvider === 'openai' || rawProvider === 'groq'
+      ? rawProvider
+      : raw.provider === 'openai' || raw.provider === 'groq'
+        ? raw.provider
+        : undefined;
 
   const openaiApiKey =
     typeof raw.openaiApiKey === 'string'
@@ -543,77 +647,24 @@ function extractSettingsPayload(
           ? formatting.customLlmEndpointUrl
           : undefined;
 
-  const t3NoteBotEnabled =
-    typeof raw.t3NoteBotEnabled === 'boolean'
-      ? raw.t3NoteBotEnabled
-      : typeof t3?.enabled === 'boolean'
-        ? t3.enabled
-        : typeof t3NoteBot?.enabled === 'boolean'
-          ? t3NoteBot.enabled
-          : undefined;
-
-  const t3NoteBotWebhookUrl =
-    typeof raw.t3NoteBotWebhookUrl === 'string'
-      ? raw.t3NoteBotWebhookUrl
-      : typeof t3?.endpointUrl === 'string'
-        ? t3.endpointUrl
-        : typeof t3NoteBot?.webhookUrl === 'string'
-          ? t3NoteBot.webhookUrl
-          : typeof t3NoteBot?.url === 'string'
-            ? t3NoteBot.url
-            : undefined;
-
-  const t3NoteBotToken =
-    typeof raw.t3NoteBotToken === 'string'
-      ? raw.t3NoteBotToken
-      : typeof t3?.apiKey === 'string'
-        ? t3.apiKey
-        : typeof t3NoteBot?.token === 'string'
-          ? t3NoteBot.token
-          : typeof t3NoteBot?.secret === 'string'
-            ? t3NoteBot.secret
-            : undefined;
-
-  const t3NoteBotProject =
-    typeof raw.t3NoteBotProject === 'string'
-      ? raw.t3NoteBotProject
-      : typeof t3?.defaultProject === 'string'
-        ? t3.defaultProject
-        : typeof t3NoteBot?.defaultProject === 'string'
-          ? t3NoteBot.defaultProject
-          : undefined;
-
-  const t3NoteBotKind = normalizeT3Kind(
-    raw.t3NoteBotKind ?? t3?.defaultKind ?? t3NoteBot?.defaultKind,
-  );
-
-  const rawTags = raw.t3NoteBotTags ?? t3?.defaultTags ?? t3NoteBot?.defaultTags;
-  const t3NoteBotTags =
-    typeof rawTags === 'string'
-      ? rawTags
-      : Array.isArray(rawTags)
-        ? rawTags.filter((item): item is string => typeof item === 'string').join(', ')
+  const overlayAlwaysVisible =
+    typeof raw.overlayAlwaysVisible === 'boolean'
+      ? raw.overlayAlwaysVisible
+      : typeof general?.overlayAlwaysVisible === 'boolean'
+        ? general.overlayAlwaysVisible
         : undefined;
 
-  const rawSendMode = raw.t3NoteBotSendMode ?? t3NoteBot?.sendMode;
-  const t3NoteBotSendMode: T3NoteBotSendMode | undefined =
-    rawSendMode === 'always' || rawSendMode === 'trigger' ? rawSendMode : undefined;
+  const rawOverlayPosition = raw.overlayPosition ?? general?.overlayPosition;
+  const overlayPosition: OverlayPositionSetting | undefined =
+    rawOverlayPosition === 'top' ||
+    rawOverlayPosition === 'bottom' ||
+    rawOverlayPosition === 'cursor'
+      ? rawOverlayPosition
+      : undefined;
 
-  const t3NoteBotTriggerPrefix =
-    typeof raw.t3NoteBotTriggerPrefix === 'string'
-      ? raw.t3NoteBotTriggerPrefix
-      : typeof t3NoteBot?.triggerPrefix === 'string'
-        ? t3NoteBot.triggerPrefix
-        : undefined;
-
-  const t3NoteBotIncludeMetadata =
-    typeof raw.t3NoteBotIncludeMetadata === 'boolean'
-      ? raw.t3NoteBotIncludeMetadata
-      : typeof t3?.autoAttachContext === 'boolean'
-        ? t3.autoAttachContext
-        : typeof t3NoteBot?.includeMetadata === 'boolean'
-          ? t3NoteBot.includeMetadata
-          : undefined;
+  const rawNotchStyle = raw.notchStyle ?? general?.notchStyle;
+  const notchStyle: NotchStyleSetting | undefined =
+    rawNotchStyle === 'notch' || rawNotchStyle === 'pill' ? rawNotchStyle : undefined;
 
   const rawHotkeyMode = raw.hotkeyMode ?? raw.activationMode;
   const hotkeyMode: HotkeyActivationMode | undefined =
@@ -625,10 +676,11 @@ function extractSettingsPayload(
 
   const rawHotkey =
     raw.hotkey ||
-    (hotkeyMode === 'toggle'
-      ? (shortcuts?.toggleDictation || hotkeys?.toggleDictation || raw.handsFreeHotkey || shortcuts?.pushToTalk || hotkeys?.pushToTalk || raw.pushToTalkHotkey)
-      : (shortcuts?.pushToTalk || hotkeys?.pushToTalk || raw.pushToTalkHotkey || shortcuts?.toggleDictation || hotkeys?.toggleDictation || raw.handsFreeHotkey));
-
+    shortcuts?.pushToTalk ||
+    hotkeys?.pushToTalk ||
+    raw.pushToTalkHotkey ||
+    shortcuts?.toggleDictation ||
+    hotkeys?.toggleDictation;
   const hotkey = typeof rawHotkey === 'string' && rawHotkey.trim() ? rawHotkey.trim() : undefined;
 
   const rawToggleHotkey =
@@ -638,9 +690,7 @@ function extractSettingsPayload(
         ? shortcuts.toggleDictation
         : typeof hotkeys?.toggleDictation === 'string'
           ? hotkeys.toggleDictation
-          : typeof raw.handsFreeHotkey === 'string'
-            ? raw.handsFreeHotkey
-            : undefined;
+          : undefined;
   const toggleHotkey = rawToggleHotkey !== undefined ? rawToggleHotkey.trim() : undefined;
 
   const rawCancelHotkey =
@@ -676,54 +726,6 @@ function extractSettingsPayload(
       ? rawKeyboardPreset
       : undefined;
 
-  const rawOverlayPosition = raw.overlayPosition ?? general?.overlayPosition;
-  const overlayPosition: OverlayPositionSetting | undefined =
-    rawOverlayPosition === 'top' ||
-    rawOverlayPosition === 'bottom' ||
-    rawOverlayPosition === 'cursor'
-      ? rawOverlayPosition
-      : undefined;
-
-  const rawNotchStyle = raw.notchStyle ?? general?.notchStyle;
-  const notchStyle: NotchStyleSetting | undefined =
-    rawNotchStyle === 'notch' || rawNotchStyle === 'pill' ? rawNotchStyle : undefined;
-
-  const quickT3NoteHotkey =
-    typeof raw.quickT3NoteHotkey === 'string'
-      ? raw.quickT3NoteHotkey.trim()
-      : typeof shortcuts?.quickT3Note === 'string'
-        ? shortcuts.quickT3Note.trim()
-        : typeof hotkeys?.quickT3Note === 'string'
-          ? hotkeys.quickT3Note.trim()
-          : undefined;
-
-  const callRecordingHotkey =
-    typeof raw.callRecordingHotkey === 'string'
-      ? raw.callRecordingHotkey.trim()
-      : typeof shortcuts?.callRecording === 'string'
-        ? shortcuts.callRecording.trim()
-        : typeof hotkeys?.callRecording === 'string'
-          ? hotkeys.callRecording.trim()
-          : undefined;
-
-  const transformSelectionHotkey =
-    typeof raw.transformSelectionHotkey === 'string'
-      ? raw.transformSelectionHotkey.trim()
-      : typeof shortcuts?.transformSelection === 'string'
-        ? shortcuts.transformSelection.trim()
-        : typeof hotkeys?.transformSelection === 'string'
-          ? hotkeys.transformSelection.trim()
-          : undefined;
-
-  const commandModeHotkey =
-    typeof raw.commandModeHotkey === 'string'
-      ? raw.commandModeHotkey.trim()
-      : typeof shortcuts?.commandMode === 'string'
-        ? shortcuts.commandMode.trim()
-        : typeof hotkeys?.commandMode === 'string'
-          ? hotkeys.commandMode.trim()
-          : undefined;
-
   const autoPaste = typeof raw.autoPaste === 'boolean' ? raw.autoPaste : undefined;
   const restoreClipboard =
     typeof raw.restoreClipboard === 'boolean'
@@ -750,7 +752,55 @@ function extractSettingsPayload(
       ? 'custom'
       : rawTone;
 
+  const t3NoteBotEnabled =
+    typeof raw.t3NoteBotEnabled === 'boolean'
+      ? raw.t3NoteBotEnabled
+      : typeof t3?.enabled === 'boolean'
+        ? t3.enabled
+        : typeof t3NoteBot?.enabled === 'boolean'
+          ? t3NoteBot.enabled
+          : undefined;
+
+  const t3NoteBotWebhookUrl =
+    typeof raw.t3NoteBotWebhookUrl === 'string'
+      ? raw.t3NoteBotWebhookUrl
+      : typeof t3?.endpointUrl === 'string'
+        ? t3.endpointUrl
+        : typeof t3NoteBot?.webhookUrl === 'string'
+          ? t3NoteBot.webhookUrl
+          : undefined;
+
+  const t3NoteBotToken =
+    typeof raw.t3NoteBotToken === 'string'
+      ? raw.t3NoteBotToken
+      : typeof t3?.apiKey === 'string'
+        ? t3.apiKey
+        : typeof t3NoteBot?.token === 'string'
+          ? t3NoteBot.token
+          : undefined;
+
+  const t3NoteBotProject =
+    typeof raw.t3NoteBotProject === 'string'
+      ? raw.t3NoteBotProject
+      : typeof t3?.defaultProject === 'string'
+        ? t3.defaultProject
+        : undefined;
+
+  const t3NoteBotKind = normalizeT3Kind(raw.t3NoteBotKind ?? t3?.defaultKind);
+  const rawTags = raw.t3NoteBotTags ?? t3?.defaultTags;
+  const t3NoteBotTags =
+    typeof rawTags === 'string'
+      ? rawTags
+      : Array.isArray(rawTags)
+        ? rawTags.filter((item): item is string => typeof item === 'string').join(', ')
+        : undefined;
+
   return {
+    ...(inputDeviceId !== undefined ? { inputDeviceId } : {}),
+    ...(inputDeviceLabel !== undefined ? { inputDeviceLabel } : {}),
+    ...(language !== undefined ? { language } : {}),
+    ...(sttEngine !== undefined ? { sttEngine } : {}),
+    ...(overlayAlwaysVisible !== undefined ? { overlayAlwaysVisible } : {}),
     ...(provider !== undefined ? { provider } : {}),
     ...(openaiApiKey !== undefined ? { openaiApiKey } : {}),
     ...(groqApiKey !== undefined ? { groqApiKey } : {}),
@@ -763,9 +813,6 @@ function extractSettingsPayload(
     ...(t3NoteBotProject !== undefined ? { t3NoteBotProject } : {}),
     ...(t3NoteBotKind !== undefined ? { t3NoteBotKind } : {}),
     ...(t3NoteBotTags !== undefined ? { t3NoteBotTags } : {}),
-    ...(t3NoteBotSendMode !== undefined ? { t3NoteBotSendMode } : {}),
-    ...(t3NoteBotTriggerPrefix !== undefined ? { t3NoteBotTriggerPrefix } : {}),
-    ...(t3NoteBotIncludeMetadata !== undefined ? { t3NoteBotIncludeMetadata } : {}),
     ...(hotkey !== undefined ? { hotkey } : {}),
     ...(toggleHotkey !== undefined ? { toggleHotkey } : {}),
     ...(cancelHotkey !== undefined ? { cancelHotkey } : {}),
@@ -774,10 +821,6 @@ function extractSettingsPayload(
     ...(keyboardPreset !== undefined ? { keyboardPreset } : {}),
     ...(overlayPosition !== undefined ? { overlayPosition } : {}),
     ...(notchStyle !== undefined ? { notchStyle } : {}),
-    ...(quickT3NoteHotkey !== undefined ? { quickT3NoteHotkey } : {}),
-    ...(callRecordingHotkey !== undefined ? { callRecordingHotkey } : {}),
-    ...(transformSelectionHotkey !== undefined ? { transformSelectionHotkey } : {}),
-    ...(commandModeHotkey !== undefined ? { commandModeHotkey } : {}),
     ...(hotkeyMode !== undefined ? { hotkeyMode } : {}),
     ...(autoPaste !== undefined ? { autoPaste } : {}),
     ...(restoreClipboard !== undefined ? { restoreClipboard } : {}),
@@ -791,18 +834,50 @@ function mergeSettings(
   incoming?: Partial<OpenFlowSettings> | null,
 ): OpenFlowSettings {
   if (!incoming) return base;
+  const resolvedProvider: ApiProvider =
+    incoming.provider === 'openai' || incoming.provider === 'groq'
+      ? incoming.provider
+      : base.provider;
+  const resolvedEngine: SpeechEngineMode =
+    normalizeEngine(incoming.sttEngine) ??
+    (incoming.provider === 'openai' || incoming.provider === 'groq'
+      ? incoming.provider
+      : base.sttEngine);
+
   return {
-    provider: incoming.provider === 'openai' || incoming.provider === 'groq' ? incoming.provider : base.provider,
-    openaiApiKey: typeof incoming.openaiApiKey === 'string' ? incoming.openaiApiKey : base.openaiApiKey,
+    inputDeviceId:
+      typeof incoming.inputDeviceId === 'string' ? incoming.inputDeviceId : base.inputDeviceId,
+    inputDeviceLabel:
+      typeof incoming.inputDeviceLabel === 'string'
+        ? incoming.inputDeviceLabel
+        : (base.inputDeviceLabel ?? ''),
+    language:
+      typeof incoming.language === 'string' && incoming.language.trim()
+        ? incoming.language.trim()
+        : base.language,
+    sttEngine: resolvedEngine,
+    overlayAlwaysVisible:
+      typeof incoming.overlayAlwaysVisible === 'boolean'
+        ? incoming.overlayAlwaysVisible
+        : base.overlayAlwaysVisible,
+    provider: resolvedProvider,
+    openaiApiKey:
+      typeof incoming.openaiApiKey === 'string' ? incoming.openaiApiKey : base.openaiApiKey,
     groqApiKey: typeof incoming.groqApiKey === 'string' ? incoming.groqApiKey : base.groqApiKey,
     anthropicApiKey:
-      typeof incoming.anthropicApiKey === 'string' ? incoming.anthropicApiKey : base.anthropicApiKey,
+      typeof incoming.anthropicApiKey === 'string'
+        ? incoming.anthropicApiKey
+        : base.anthropicApiKey,
     deepgramApiKey:
       typeof incoming.deepgramApiKey === 'string' ? incoming.deepgramApiKey : base.deepgramApiKey,
     customEndpointUrl:
-      typeof incoming.customEndpointUrl === 'string' ? incoming.customEndpointUrl : base.customEndpointUrl,
+      typeof incoming.customEndpointUrl === 'string'
+        ? incoming.customEndpointUrl
+        : base.customEndpointUrl,
     t3NoteBotEnabled:
-      typeof incoming.t3NoteBotEnabled === 'boolean' ? incoming.t3NoteBotEnabled : base.t3NoteBotEnabled,
+      typeof incoming.t3NoteBotEnabled === 'boolean'
+        ? incoming.t3NoteBotEnabled
+        : base.t3NoteBotEnabled,
     t3NoteBotWebhookUrl:
       typeof incoming.t3NoteBotWebhookUrl === 'string'
         ? incoming.t3NoteBotWebhookUrl
@@ -828,8 +903,10 @@ function mergeSettings(
       typeof incoming.t3NoteBotIncludeMetadata === 'boolean'
         ? incoming.t3NoteBotIncludeMetadata
         : base.t3NoteBotIncludeMetadata,
-    hotkey: typeof incoming.hotkey === 'string' && incoming.hotkey.trim() ? incoming.hotkey : base.hotkey,
-    toggleHotkey: typeof incoming.toggleHotkey === 'string' ? incoming.toggleHotkey : base.toggleHotkey,
+    hotkey:
+      typeof incoming.hotkey === 'string' && incoming.hotkey.trim() ? incoming.hotkey : base.hotkey,
+    toggleHotkey:
+      typeof incoming.toggleHotkey === 'string' ? incoming.toggleHotkey : base.toggleHotkey,
     cancelHotkey:
       typeof incoming.cancelHotkey === 'string' && incoming.cancelHotkey.trim()
         ? incoming.cancelHotkey
@@ -872,13 +949,20 @@ function mergeSettings(
       typeof incoming.commandModeHotkey === 'string'
         ? incoming.commandModeHotkey
         : base.commandModeHotkey,
-    hotkeyMode: incoming.hotkeyMode === 'toggle' || incoming.hotkeyMode === 'hold' ? incoming.hotkeyMode : base.hotkeyMode,
+    hotkeyMode:
+      incoming.hotkeyMode === 'toggle' || incoming.hotkeyMode === 'hold'
+        ? incoming.hotkeyMode
+        : base.hotkeyMode,
     autoPaste: typeof incoming.autoPaste === 'boolean' ? incoming.autoPaste : base.autoPaste,
     restoreClipboard:
-      typeof incoming.restoreClipboard === 'boolean' ? incoming.restoreClipboard : base.restoreClipboard,
+      typeof incoming.restoreClipboard === 'boolean'
+        ? incoming.restoreClipboard
+        : base.restoreClipboard,
     tone: normalizeTone(incoming.tone) ?? base.tone,
     customTonePrompt:
-      typeof incoming.customTonePrompt === 'string' ? incoming.customTonePrompt : base.customTonePrompt,
+      typeof incoming.customTonePrompt === 'string'
+        ? incoming.customTonePrompt
+        : base.customTonePrompt,
   };
 }
 
@@ -890,9 +974,10 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
 
   return {
     ...next,
+    microphoneId: next.inputDeviceId || null,
     autoPaste: next.autoPaste,
     restoreClipboardAfterPaste: next.restoreClipboard,
-    transcriptionProvider: next.provider,
+    transcriptionProvider: next.sttEngine,
     ...(pushToTalk !== undefined ? { pushToTalkHotkey: pushToTalk } : {}),
     handsFreeHotkey: toggleDictation,
     activationMode: next.hotkeyMode === 'toggle' ? 'hands-free' : 'push-to-talk',
@@ -903,9 +988,14 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       anthropic: next.anthropicApiKey,
       deepgram: next.deepgramApiKey,
     },
+    audio: {
+      inputDeviceId: next.inputDeviceId,
+      inputDeviceLabel: next.inputDeviceLabel ?? '',
+    },
     general: {
       overlayPosition: next.overlayPosition,
       notchStyle: next.notchStyle,
+      overlayAlwaysVisible: next.overlayAlwaysVisible,
     },
     hotkeys: {
       ...(pushToTalk !== undefined ? { pushToTalk } : {}),
@@ -920,14 +1010,15 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       quickT3Note: next.quickT3NoteHotkey,
     },
     transcription: {
-      sttProvider: next.provider,
+      sttProvider: next.sttEngine,
+      language: next.language,
       openaiApiKey: next.openaiApiKey,
       groqApiKey: next.groqApiKey,
       deepgramApiKey: next.deepgramApiKey,
       customEndpointUrl: next.customEndpointUrl,
     },
     formatting: {
-      llmProvider: next.provider,
+      llmProvider: next.sttEngine === 'whisper-local' ? 'none' : next.sttEngine,
       anthropicApiKey: next.anthropicApiKey,
       customLlmEndpointUrl: next.customEndpointUrl,
       defaultStyle: effectiveStyle,
@@ -941,17 +1032,6 @@ function buildBridgePatch(next: OpenFlowSettings): Record<string, unknown> {
       defaultKind: next.t3NoteBotKind,
       defaultTags,
       autoAttachContext: next.t3NoteBotIncludeMetadata,
-    },
-    t3NoteBot: {
-      enabled: next.t3NoteBotEnabled,
-      webhookUrl: next.t3NoteBotWebhookUrl,
-      token: next.t3NoteBotToken,
-      defaultProject: next.t3NoteBotProject,
-      defaultKind: next.t3NoteBotKind,
-      defaultTags,
-      sendMode: next.t3NoteBotSendMode,
-      triggerPrefix: next.t3NoteBotTriggerPrefix,
-      includeMetadata: next.t3NoteBotIncludeMetadata,
     },
   };
 }
@@ -972,113 +1052,17 @@ function writeLocalSettings(next: OpenFlowSettings): void {
     if (typeof window === 'undefined' || !window.localStorage) return;
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch {
-    // Ignore storage quota or private browsing errors.
+    // Ignore storage errors.
   }
-}
-
-function formatHotkeyDisplay(accelerator: string): string {
-  if (accelerator === 'RightAlt') return 'Right Option (⌥)';
-  if (accelerator === 'Mouse4') return 'Mouse 4 (Back)';
-  if (accelerator === 'Mouse5') return 'Mouse 5 (Forward)';
-  if (accelerator === 'MouseMiddle') return 'Middle Click';
-  if (accelerator === 'Mouse6') return 'Mouse 6 (Thumb)';
-  const preset = HOTKEY_PRESETS.find((item) => item.value === accelerator);
-  if (preset) return preset.label;
-  return accelerator
-    .replace(/\bCommandOrControl\b/g, '⌘/Ctrl')
-    .replace(/\bRightOption\b/g, 'Right ⌥')
-    .replace(/\bLeftOption\b/g, 'Left ⌥')
-    .replace(/\bRightCommand\b/g, 'Right ⌘')
-    .replace(/\bLeftCommand\b/g, 'Left ⌘')
-    .replace(/\bRightControl\b/g, 'Right ⌃')
-    .replace(/\bLeftControl\b/g, 'Left ⌃')
-    .replace(/\bRightShift\b/g, 'Right ⇧')
-    .replace(/\bLeftShift\b/g, 'Left ⇧')
-    .replace(/\bOption\b/g, '⌥')
-    .replace(/\bAlt\b/g, '⌥')
-    .replace(/\bControl\b/g, '⌃')
-    .replace(/\+/g, ' + ');
-}
-
-const CODE_KEY_MAP: Record<string, string> = {
-  Space: 'Space',
-  Enter: 'Return',
-  NumpadEnter: 'Return',
-  Backspace: 'Backspace',
-  Delete: 'Delete',
-  Tab: 'Tab',
-  Minus: 'Minus',
-  Equal: 'Plus',
-  NumpadAdd: 'Plus',
-  NumpadSubtract: 'Minus',
-  Home: 'Home',
-  End: 'End',
-  PageUp: 'PageUp',
-  PageDown: 'PageDown',
-  Insert: 'Insert',
-  Period: '.',
-  Comma: ',',
-  Slash: '/',
-  Backslash: '\\',
-  BracketLeft: '[',
-  BracketRight: ']',
-  Semicolon: ';',
-  Quote: "'",
-  Backquote: '`',
-};
-
-/**
- * Resolves a key event into a stable Electron accelerator using `event.code`
- * so macOS Option-composed dead/accent keys still record cleanly.
- */
-function resolvePhysicalKeyName(event: KeyboardEvent): string {
-  const { code, key } = event;
-  if (CODE_KEY_MAP[code]) return CODE_KEY_MAP[code];
-  if (code.startsWith('Key') && code.length === 4) return code.slice(3);
-  if (code.startsWith('Digit') && code.length === 6) return code.slice(5);
-  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
-  if (code.startsWith('Arrow')) return code.slice(5);
-  if (key === '+') return 'Plus';
-  if (key === '-') return 'Minus';
-  if (key === ' ') return 'Space';
-  if (key.length === 1) return key.toUpperCase();
-  return key;
-}
-
-function formatKeyEventToShortcut(event: KeyboardEvent): string | null {
-  if (event.key === 'Escape') return null;
-  if (event.key === 'Fn' || event.code === 'Fn') return 'Fn';
-
-  const isBareModifier =
-    event.key === 'Meta' ||
-    event.key === 'Alt' ||
-    event.key === 'Control' ||
-    event.key === 'Shift';
-
-  if (isBareModifier) {
-    if (event.ctrlKey && event.altKey) {
-      return 'Control+Alt';
-    }
-    return MODIFIER_CODES[event.code] ?? null;
-  }
-
-  const parts: string[] = [];
-  if (event.metaKey) parts.push('CommandOrControl');
-  if (event.ctrlKey) parts.push('Control');
-  if (event.altKey) parts.push('Alt');
-  if (event.shiftKey) parts.push('Shift');
-
-  const keyName = resolvePhysicalKeyName(event);
-  if (parts.length === 0 && !/^F([1-9]|1[0-9]|2[0-4])$/.test(keyName)) {
-    return null;
-  }
-
-  parts.push(keyName);
-  return parts.join('+');
 }
 
 function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
   return (
+    a.inputDeviceId === b.inputDeviceId &&
+    (a.inputDeviceLabel ?? '') === (b.inputDeviceLabel ?? '') &&
+    a.language === b.language &&
+    a.sttEngine === b.sttEngine &&
+    a.overlayAlwaysVisible === b.overlayAlwaysVisible &&
     a.provider === b.provider &&
     a.openaiApiKey === b.openaiApiKey &&
     a.groqApiKey === b.groqApiKey &&
@@ -1114,18 +1098,101 @@ function settingsEqual(a: OpenFlowSettings, b: OpenFlowSettings): boolean {
   );
 }
 
-/* Inline icons avoid hard dependencies on external icon packages. */
-const IconKey = () => (
+async function listConnectedMicrophones(): Promise<{
+  defaultLabel: string;
+  devices: MicDeviceOption[];
+}> {
+  const devices: MicDeviceOption[] = [];
+  const seen = new Set<string>();
+  let defaultLabel = 'Mac Default Microphone';
+
+  const addDevice = (deviceId: string, rawLabel: string) => {
+    const id = deviceId.trim();
+    if (!id) return;
+    if (id === 'default') {
+      const cleaned = cleanMicLabel(rawLabel);
+      if (cleaned) defaultLabel = `Mac Default (${cleaned})`;
+      return;
+    }
+    if (id === 'communications') return;
+    if (seen.has(id)) return;
+    seen.add(id);
+    const cleaned = cleanMicLabel(rawLabel);
+    devices.push({
+      deviceId: id,
+      label: cleaned || `Microphone ${devices.length + 1}`,
+    });
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      for (const dev of list) {
+        if (dev.kind === 'audioinput') {
+          addDevice(dev.deviceId, dev.label);
+        }
+      }
+    } catch {
+      // Ignore enumerateDevices errors.
+    }
+  }
+
+  const bridge = getBridge();
+  if (devices.length === 0 && bridge?.audio?.listDevices) {
+    try {
+      const bridgeList = await bridge.audio.listDevices();
+      if (Array.isArray(bridgeList)) {
+        for (const dev of bridgeList) {
+          addDevice(dev.deviceId, dev.label);
+        }
+      }
+    } catch {
+      // Ignore bridge errors.
+    }
+  }
+
+  return { defaultLabel, devices };
+}
+
+/* ==========================================================================
+   Minimal Inline Icons
+   ========================================================================== */
+
+const IconMic = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+    <rect x="9" y="2" width="6" height="12" rx="3" />
+    <path d="M5 10a7 7 0 0 0 14 0" />
+    <line x1="12" y1="17" x2="12" y2="22" />
+    <line x1="8" y1="22" x2="16" y2="22" />
   </svg>
 );
 
-const IconWebhook = () => (
+const IconRefresh = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <polyline points="23 4 23 10 17 10" />
+    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+  </svg>
+);
+
+const IconKeyboard = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2" />
-    <path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06" />
-    <path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8" />
+    <rect x="2" y="4" width="20" height="16" rx="2" />
+    <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
+  </svg>
+);
+
+const IconPill = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="8" width="18" height="8" rx="4" />
+    <line x1="8" y1="12" x2="16" y2="12" />
+  </svg>
+);
+
+const IconGlobe = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="9" />
+    <line x1="3" y1="12" x2="21" y2="12" />
+    <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
   </svg>
 );
 
@@ -1142,54 +1209,12 @@ const IconEye = ({ open }: { open: boolean }) =>
     </svg>
   );
 
-const IconKeyboard = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="2" y="4" width="20" height="16" rx="2" />
-    <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
-  </svg>
-);
-
-const IconMouse = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="6" y="3" width="12" height="18" rx="6" />
-    <line x1="12" y1="7" x2="12" y2="11" />
-  </svg>
-);
-
-const IconNotch = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="2" y="4" width="20" height="15" rx="3" />
-    <path d="M8.5 4v2.5a1.5 1.5 0 0 0 1.5 1.5h4a1.5 1.5 0 0 0 1.5-1.5V4" />
-  </svg>
-);
-
-const IconClipboard = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="9" y="2" width="6" height="4" rx="1" />
-    <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" />
-    <path d="M9 14l2 2 4-4" />
-  </svg>
-);
-
-const IconSparkles = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
-    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z" />
-  </svg>
-);
-
-const IconCheck = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <polyline points="20 6 9 17 4 12" />
-  </svg>
-);
-
 interface ToggleSwitchProps {
   id: string;
   checked: boolean;
   disabled?: boolean;
   label: string;
-  description: string;
+  description?: string;
   onChange: (checked: boolean) => void;
 }
 
@@ -1200,7 +1225,7 @@ function ToggleSwitch({ id, checked, disabled, label, description, onChange }: T
         <label htmlFor={id} className="of-toggle-label">
           {label}
         </label>
-        <p className="of-toggle-desc">{description}</p>
+        {description ? <p className="of-toggle-desc">{description}</p> : null}
       </div>
       <button
         id={id}
@@ -1229,6 +1254,8 @@ const INITIAL_KEY_TESTS: Record<ExtendedKeyId, KeyTestState> = {
   deepgram: { status: 'idle' },
 };
 
+const METER_SEGMENTS = 24;
+
 export function SettingsView({
   settings: controlledSettings,
   onSave,
@@ -1240,29 +1267,42 @@ export function SettingsView({
   const baseId = useId();
   const initialMerged = useMemo(
     () => mergeSettings(DEFAULT_SETTINGS, controlledSettings ?? readLocalSettings()),
-    // Initial snapshot on mount only; updates are synced explicitly below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
   const [form, setForm] = useState<OpenFlowSettings>(initialMerged);
   const [savedSnapshot, setSavedSnapshot] = useState<OpenFlowSettings>(initialMerged);
-  const [revealedKeys, setRevealedKeys] = useState<Record<ExtendedKeyId | 't3NoteBotToken', boolean>>({
+  const [revealedKeys, setRevealedKeys] = useState<Record<ApiProvider | 't3NoteBotToken', boolean>>({
     openai: false,
     groq: false,
-    anthropic: false,
-    deepgram: false,
     t3NoteBotToken: false,
   });
   const [keyTests, setKeyTests] = useState<Record<ExtendedKeyId, KeyTestState>>(INITIAL_KEY_TESTS);
   const [webhookTest, setWebhookTest] = useState<KeyTestState>({ status: 'idle' });
   const [recordingTarget, setRecordingTarget] = useState<HotkeyRecordingTarget | null>(null);
+  const [heldPreview, setHeldPreview] = useState<string>('');
   const [saving, setSaving] = useState(false);
-  const [saveBanner, setSaveBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [saveBanner, setSaveBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(
+    null,
+  );
+
+  // Card 1: Real Microphone Picker + Live Audio Level Meter
+  const [micDevices, setMicDevices] = useState<MicDeviceOption[]>([]);
+  const [defaultMicLabel, setDefaultMicLabel] = useState('Mac Default Microphone');
+  const [micLevel, setMicLevel] = useState(0);
+  const [micMeterState, setMicMeterState] = useState<'idle' | 'active' | 'denied' | 'unsupported'>(
+    'idle',
+  );
+  const [micMeterEnabled, setMicMeterEnabled] = useState(false);
+  const [micSavedFlash, setMicSavedFlash] = useState(false);
 
   const formRef = useRef(form);
   formRef.current = form;
   const isMountedRef = useRef(true);
+  const dirtyFieldsRef = useRef<Set<keyof OpenFlowSettings>>(new Set());
+  const peakModifiersRef = useRef<Set<string>>(new Set());
+  const micSavedTimerRef = useRef<number | null>(null);
   const testReqSeqRef = useRef<Record<ExtendedKeyId, number>>({
     openai: 0,
     groq: 0,
@@ -1278,25 +1318,24 @@ export function SettingsView({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (micSavedTimerRef.current !== null) window.clearTimeout(micSavedTimerRef.current);
     };
   }, []);
 
-  // Sync controlled settings only when the serialized value changes externally.
+  // Sync controlled settings
   useEffect(() => {
     if (!controlledSettings) return;
     const serialized = JSON.stringify(controlledSettings);
     if (serialized === lastControlledSerializedRef.current) return;
     lastControlledSerializedRef.current = serialized;
-
     const merged = mergeSettings(DEFAULT_SETTINGS, controlledSettings);
     setForm(merged);
     setSavedSnapshot(merged);
   }, [controlledSettings]);
 
-  // Load persisted settings from Electron preload bridge when uncontrolled.
+  // Hydrate from Electron / WebShim bridge on mount
   useEffect(() => {
     if (controlledSettings) return;
-
     let cancelled = false;
     const bridge = getBridge();
     if (!bridge) return;
@@ -1320,10 +1359,17 @@ export function SettingsView({
         const localBase = mergeSettings(DEFAULT_SETTINGS, readLocalSettings());
         const extracted = extractSettingsPayload(rawSettings, rawShortcuts);
         const merged = mergeSettings(localBase, extracted);
-        setForm(merged);
         setSavedSnapshot(merged);
+        setForm((prev) => {
+          if (dirtyFieldsRef.current.size === 0) return merged;
+          const preserved: OpenFlowSettings = { ...merged };
+          for (const key of dirtyFieldsRef.current) {
+            (preserved as unknown as Record<string, unknown>)[key] = prev[key];
+          }
+          return preserved;
+        });
       } catch {
-        // Local storage fallback remains active.
+        // Keep local defaults.
       }
     };
 
@@ -1333,120 +1379,574 @@ export function SettingsView({
     };
   }, [controlledSettings]);
 
+  // Enumerate connected microphones & auto-update on plug/unplug
+  const refreshMicrophones = useCallback(async () => {
+    const { defaultLabel, devices } = await listConnectedMicrophones();
+    if (!isMountedRef.current) return;
+    setDefaultMicLabel(defaultLabel);
+    setMicDevices(devices);
+  }, []);
+
+  useEffect(() => {
+    void refreshMicrophones();
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!md?.addEventListener) return;
+    const onChangeDevices = () => {
+      void refreshMicrophones();
+    };
+    md.addEventListener('devicechange', onChangeDevices);
+    return () => {
+      md.removeEventListener('devicechange', onChangeDevices);
+    };
+  }, [refreshMicrophones]);
+
+  // Live Green Mic Level Meter (starts ONLY on Test Mic / dropdown change;
+  // auto-stops immediately on document.hidden, window blur, EVENT_RECORDING_START, or unmount
+  // so it never holds USB mics like RODE NT-USB locked in the background)
+  useEffect(() => {
+    if (!micMeterEnabled) {
+      setMicLevel(0);
+      setMicMeterState((prev) => (prev === 'active' ? 'idle' : prev));
+      return;
+    }
+
+    if (typeof document !== 'undefined' && document.hidden) {
+      setMicLevel(0);
+      setMicMeterState('idle');
+      setMicMeterEnabled(false);
+      return;
+    }
+
+    const win = typeof window !== 'undefined' ? (window as unknown as BridgeWindow) : undefined;
+    const AudioCtx =
+      typeof AudioContext !== 'undefined' ? AudioContext : win?.webkitAudioContext;
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+
+    if (typeof md?.getUserMedia !== 'function' || !AudioCtx) {
+      setMicMeterState('unsupported');
+      setMicLevel(0);
+      setMicMeterEnabled(false);
+      return;
+    }
+
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let audioCtx: AudioContext | null = null;
+    let rafId: number | null = null;
+
+    const cleanupAudio = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (stream) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        stream = null;
+      }
+      if (audioCtx) {
+        void audioCtx.close().catch(() => undefined);
+        audioCtx = null;
+      }
+    };
+
+    const stopImmediately = () => {
+      if (cancelled) return;
+      cancelled = true;
+      cleanupAudio();
+      if (isMountedRef.current) {
+        setMicLevel(0);
+        setMicMeterState('idle');
+        setMicMeterEnabled(false);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        stopImmediately();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      stopImmediately();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleWindowBlur);
+    }
+
+    const bridge = getBridge();
+    const bridgeCleanups: Array<() => void> = [];
+    const registerBridgeCleanup = (unsub: (() => void) | void) => {
+      if (typeof unsub === 'function') bridgeCleanups.push(unsub);
+    };
+
+    if (bridge?.events?.onRecordingStart) {
+      registerBridgeCleanup(bridge.events.onRecordingStart(() => stopImmediately()));
+    } else if (bridge?.on) {
+      registerBridgeCleanup(bridge.on('event:recording-start', () => stopImmediately()));
+    }
+    if (bridge?.events?.onStateChanged) {
+      registerBridgeCleanup(
+        bridge.events.onStateChanged((state) => {
+          if (
+            isRecord(state) &&
+            (state.isRecording === true || state.status === 'listening')
+          ) {
+            stopImmediately();
+          }
+        }),
+      );
+    }
+
+    const startMeter = async () => {
+      try {
+        const deviceId = form.inputDeviceId.trim();
+        try {
+          stream = await md.getUserMedia({
+            audio: deviceId
+              ? { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false }
+              : { echoCancellation: false, noiseSuppression: false },
+          });
+        } catch {
+          if (cancelled) return;
+          // Fallback to ideal / default if exact device is no longer attached
+          stream = await md.getUserMedia({
+            audio: deviceId ? { deviceId: { ideal: deviceId } } : true,
+          });
+        }
+
+        if (cancelled) {
+          cleanupAudio();
+          return;
+        }
+
+        // Refresh device list now that mic permission is active so full names appear
+        void refreshMicrophones();
+
+        audioCtx = new AudioCtx();
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        source.connect(analyser);
+
+        const data = new Float32Array(analyser.fftSize);
+        setMicMeterState('active');
+
+        const tick = () => {
+          if (cancelled) return;
+          analyser.getFloatTimeDomainData(data);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i += 1) {
+            const sample = data[i] ?? 0;
+            if (Number.isFinite(sample)) sumSq += sample * sample;
+          }
+          const rms = Math.sqrt(sumSq / data.length);
+          const boosted = Math.min(1, Math.max(0, rms * 5.2));
+          setMicLevel(boosted);
+          rafId = window.requestAnimationFrame(tick);
+        };
+
+        rafId = window.requestAnimationFrame(tick);
+      } catch {
+        cleanupAudio();
+        if (!cancelled && isMountedRef.current) {
+          setMicMeterState('denied');
+          setMicLevel(0);
+          setMicMeterEnabled(false);
+        }
+      }
+    };
+
+    void startMeter();
+
+    return () => {
+      cancelled = true;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleWindowBlur);
+      }
+      for (const unsub of bridgeCleanups) {
+        try {
+          unsub();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+      cleanupAudio();
+    };
+  }, [form.inputDeviceId, micMeterEnabled, refreshMicrophones]);
+
   const isDirty = useMemo(() => !settingsEqual(form, savedSnapshot), [form, savedSnapshot]);
 
+  const persistImmediatePatch = useCallback(
+    async (patch: Record<string, unknown>, nextFull: OpenFlowSettings) => {
+      writeLocalSettings(nextFull);
+      if (onSave) return;
+      const bridge = getBridge();
+      try {
+        if (bridge?.settings?.update) {
+          await bridge.settings.update(patch);
+        } else if (bridge?.updateSettings) {
+          await bridge.updateSettings(patch);
+        } else if (bridge?.invoke) {
+          await bridge.invoke('settings:update', patch);
+        }
+        if (isMountedRef.current) {
+          setSavedSnapshot(nextFull);
+          setSaveBanner({ kind: 'success', text: 'Saved ✓' });
+        }
+      } catch {
+        // Ignore bridge errors; user can still click Save Settings.
+      }
+    },
+    [onSave],
+  );
+
   const updateForm = useCallback(
-    (patch: Partial<OpenFlowSettings>) => {
+    (patch: Partial<OpenFlowSettings>, immediateBridgePatch?: Record<string, unknown>) => {
       setSaveBanner(null);
+      for (const key of Object.keys(patch) as Array<keyof OpenFlowSettings>) {
+        dirtyFieldsRef.current.add(key);
+      }
       setForm((prev) => {
         const next = { ...prev, ...patch };
         onChange?.(next);
+        if (immediateBridgePatch) {
+          void persistImmediatePatch(immediateBridgePatch, next);
+        }
         return next;
       });
     },
-    [onChange],
+    [onChange, persistImmediatePatch],
   );
 
-  // Global key capture while recording any custom shortcut.
+  const applyMouseTalkButton = useCallback(
+    (nextMouseBtn: string, saveImmediately: boolean) => {
+      const cleaned = nextMouseBtn.trim();
+      const shouldClearSend = Boolean(cleaned && formRef.current.mouseSendButton === cleaned);
+      const patch: Partial<OpenFlowSettings> = {
+        mouseButton: cleaned,
+        ...(shouldClearSend ? { mouseSendButton: '' } : {}),
+      };
+      updateForm(
+        patch,
+        saveImmediately
+          ? {
+              hotkeys: {
+                mouseButton: cleaned,
+                ...(shouldClearSend ? { mouseSendButton: '' } : {}),
+              },
+            }
+          : undefined,
+      );
+    },
+    [updateForm],
+  );
+
+  const applyMouseSendButton = useCallback(
+    (nextSendBtn: string, saveImmediately: boolean) => {
+      const cleaned = nextSendBtn.trim();
+      const shouldClearTalk = Boolean(cleaned && formRef.current.mouseButton === cleaned);
+      const patch: Partial<OpenFlowSettings> = {
+        mouseSendButton: cleaned,
+        ...(shouldClearTalk ? { mouseButton: '' } : {}),
+      };
+      updateForm(
+        patch,
+        saveImmediately
+          ? {
+              hotkeys: {
+                mouseSendButton: cleaned,
+                ...(shouldClearTalk ? { mouseButton: '' } : {}),
+              },
+            }
+          : undefined,
+      );
+    },
+    [updateForm],
+  );
+
+  // Press-Any-Key & Click-Any-Mouse-Button Capture (DOM + Native CGEvent via INPUT_SET_TEST_MODE)
   useEffect(() => {
-    if (!recordingTarget) return;
+    if (!recordingTarget) {
+      peakModifiersRef.current.clear();
+      setHeldPreview('');
+      return;
+    }
+
+    const bridge = getBridge();
+    peakModifiersRef.current.clear();
+    setHeldPreview('');
+
+    // Enable native macOS CGEvent test mode so single modifiers, Fn, CapsLock, and MX Mouse side buttons stream live!
+    const setNativeTestMode = (enabled: boolean) => {
+      if (bridge?.input?.setTestMode) {
+        void bridge.input.setTestMode(enabled).catch(() => undefined);
+      } else if (bridge?.invoke) {
+        void bridge.invoke('input:set-test-mode', enabled).catch(() => undefined);
+      }
+    };
+    setNativeTestMode(true);
+
+    const stopRecording = () => {
+      peakModifiersRef.current.clear();
+      setHeldPreview('');
+      setRecordingTarget(null);
+    };
+
+    const commitKeyCombo = (rawCombo: string) => {
+      const normalized = normalizeTriggerToken(rawCombo);
+      if (!normalized || normalized === 'Escape') {
+        stopRecording();
+        return;
+      }
+
+      if (isMouseTrigger(normalized)) {
+        applyMouseTalkButton(normalized, true);
+        stopRecording();
+        return;
+      }
+
+      if (recordingTarget === 'mouse') {
+        // Ignore keyboard keys while waiting for a mouse button click
+        return;
+      }
+
+      switch (recordingTarget) {
+        case 'primary':
+          updateForm(
+            { hotkey: normalized, keyboardPreset: 'custom' },
+            { hotkeys: { pushToTalk: normalized, keyboardPreset: 'custom' } },
+          );
+          break;
+        case 'toggle':
+          updateForm({ toggleHotkey: normalized }, { hotkeys: { toggleDictation: normalized } });
+          break;
+        case 'cancel':
+          updateForm({ cancelHotkey: normalized }, { hotkeys: { cancelKey: normalized } });
+          break;
+        case 'quickT3Note':
+          updateForm({ quickT3NoteHotkey: normalized }, { hotkeys: { quickT3Note: normalized } });
+          break;
+        case 'callRecording':
+          updateForm(
+            { callRecordingHotkey: normalized },
+            { hotkeys: { callRecording: normalized } },
+          );
+          break;
+        case 'transformSelection':
+          updateForm(
+            { transformSelectionHotkey: normalized },
+            { hotkeys: { transformSelection: normalized } },
+          );
+          break;
+        case 'commandMode':
+          updateForm({ commandModeHotkey: normalized }, { hotkeys: { commandMode: normalized } });
+          break;
+      }
+      stopRecording();
+    };
+
+    const handleNativeInput = (evt: NativeInputEvent) => {
+      const trigger = normalizeTriggerToken(evt.trigger || '');
+      const heldNorm = Array.isArray(evt.held)
+        ? evt.held.map(normalizeTriggerToken).filter(Boolean)
+        : [];
+
+      if (trigger === 'Escape' || heldNorm.includes('Escape') || evt.keyCode === 53) {
+        stopRecording();
+        return;
+      }
+
+      if (evt.kind === 'mouse' || isMouseTrigger(trigger)) {
+        if (evt.action === 'down' && trigger) {
+          applyMouseTalkButton(trigger, true);
+          stopRecording();
+        }
+        return;
+      }
+
+      if (recordingTarget === 'mouse') return;
+
+      if (evt.action === 'down') {
+        const rawTokens =
+          heldNorm.length > 0
+            ? heldNorm
+            : trigger
+              ? trigger.split('+').map(normalizeTriggerToken).filter(Boolean)
+              : [];
+
+        const nonModifiers: string[] = [];
+        for (const tok of rawTokens) {
+          if (MODIFIER_TOKENS.has(tok)) {
+            peakModifiersRef.current.add(tok);
+          } else if (tok) {
+            nonModifiers.push(tok);
+          }
+        }
+
+        if (nonModifiers.length > 0) {
+          const modPrefix =
+            peakModifiersRef.current.size > 0
+              ? canonicalizeModifierCombo(peakModifiersRef.current)
+              : '';
+          commitKeyCombo(modPrefix ? `${modPrefix}+${nonModifiers[0]}` : nonModifiers[0]);
+        } else {
+          setHeldPreview(formatHotkeyDisplay(canonicalizeModifierCombo(peakModifiersRef.current)));
+        }
+        return;
+      }
+
+      // action === 'up': commit single modifier or modifier chord on release
+      if (peakModifiersRef.current.size > 0) {
+        commitKeyCombo(canonicalizeModifierCombo(peakModifiersRef.current));
+      }
+    };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
 
-      if (event.key === 'Escape') {
-        setRecordingTarget(null);
+      if (event.key === 'Escape' || event.code === 'Escape') {
+        stopRecording();
         return;
       }
 
-      const formatted = formatKeyEventToShortcut(event);
-      if (!formatted) return;
+      if (recordingTarget === 'mouse') return;
 
-      switch (recordingTarget) {
-        case 'primary':
-          updateForm({ hotkey: formatted });
-          break;
-        case 'toggle':
-          updateForm({ toggleHotkey: formatted });
-          break;
-        case 'cancel':
-          updateForm({ cancelHotkey: formatted });
-          break;
-        case 'quickT3Note':
-          updateForm({ quickT3NoteHotkey: formatted });
-          break;
-        case 'callRecording':
-          updateForm({ callRecordingHotkey: formatted });
-          break;
-        case 'transformSelection':
-          updateForm({ transformSelectionHotkey: formatted });
-          break;
-        case 'commandMode':
-          updateForm({ commandModeHotkey: formatted });
-          break;
+      if (event.metaKey || event.key === 'Meta') {
+        peakModifiersRef.current.add(
+          event.code === 'MetaRight' ? 'RightCommand' : 'CommandOrControl',
+        );
       }
-      setRecordingTarget(null);
+      if (event.ctrlKey || event.key === 'Control') {
+        peakModifiersRef.current.add(event.code === 'ControlRight' ? 'RightControl' : 'Control');
+      }
+      if (event.altKey || event.key === 'Alt') {
+        peakModifiersRef.current.add(event.code === 'AltRight' ? 'RightAlt' : 'Alt');
+      }
+      if (event.shiftKey || event.key === 'Shift') {
+        peakModifiersRef.current.add(event.code === 'ShiftRight' ? 'RightShift' : 'Shift');
+      }
+      if (event.key === 'Fn' || event.code === 'Fn') {
+        peakModifiersRef.current.add('Fn');
+      }
+
+      const isBareModifier =
+        event.key === 'Meta' ||
+        event.key === 'Control' ||
+        event.key === 'Alt' ||
+        event.key === 'Shift' ||
+        event.key === 'Fn' ||
+        event.code === 'Fn';
+
+      if (isBareModifier) {
+        setHeldPreview(formatHotkeyDisplay(canonicalizeModifierCombo(peakModifiersRef.current)));
+        return;
+      }
+
+      const keyName = resolvePhysicalKeyName(event);
+      const parts: string[] = [];
+      if (event.metaKey) parts.push('CommandOrControl');
+      if (event.ctrlKey) parts.push('Control');
+      if (event.altKey) parts.push('Alt');
+      if (event.shiftKey) parts.push('Shift');
+
+      if (parts.length > 0) {
+        commitKeyCombo(`${parts.join('+')}+${keyName}`);
+        return;
+      }
+
+      if (peakModifiersRef.current.size > 0) {
+        const modPrefix = canonicalizeModifierCombo(peakModifiersRef.current);
+        commitKeyCombo(modPrefix ? `${modPrefix}+${keyName}` : keyName);
+        return;
+      }
+
+      // Allow single dedicated keys (CapsLock, F1-F24, Backquote, etc.) without breaking regular typing keys
+      const isSafeSingleKey =
+        keyName === 'CapsLock' ||
+        keyName === '`' ||
+        keyName === 'Tab' ||
+        keyName === 'Insert' ||
+        keyName === 'Home' ||
+        keyName === 'End' ||
+        keyName === 'PageUp' ||
+        keyName === 'PageDown' ||
+        /^F([1-9]|1[0-9]|2[0-4])$/.test(keyName);
+      if (isSafeSingleKey) {
+        commitKeyCombo(keyName);
+      }
     };
 
-    const handleBlur = () => setRecordingTarget(null);
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (recordingTarget === 'mouse') return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.key === 'Escape' || event.code === 'Escape') {
+        stopRecording();
+        return;
+      }
+
+      if (peakModifiersRef.current.size > 0) {
+        commitKeyCombo(canonicalizeModifierCombo(peakModifiersRef.current));
+      }
+    };
+
+    const handleMouseDown = (event: MouseEvent) => {
+      const mapped = mapDomMouseButton(event.button);
+      if (!mapped) return;
+      event.preventDefault();
+      event.stopPropagation();
+      applyMouseTalkButton(mapped, true);
+      stopRecording();
+    };
+
+    const handleAuxClick = (event: MouseEvent) => {
+      if (event.button === 1 || event.button === 3 || event.button === 4) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    let unsubNative: (() => void) | void;
+    if (bridge?.events?.onNativeInput) {
+      unsubNative = bridge.events.onNativeInput(handleNativeInput);
+    } else if (bridge?.on) {
+      unsubNative = bridge.on('event:native-input', (payload) => {
+        if (isRecord(payload)) {
+          handleNativeInput(payload as unknown as NativeInputEvent);
+        }
+      });
+    }
 
     window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleBlur);
+    window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('auxclick', handleAuxClick, true);
+
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('auxclick', handleAuxClick, true);
+      if (typeof unsubNative === 'function') unsubNative();
+      setNativeTestMode(false);
     };
-  }, [recordingTarget, updateForm]);
-
-  const customEndpointValidation = useMemo(
-    () => validateHttpUrl(form.customEndpointUrl),
-    [form.customEndpointUrl],
-  );
-
-  const webhookUrlValidation = useMemo(
-    () => validateHttpUrl(form.t3NoteBotWebhookUrl),
-    [form.t3NoteBotWebhookUrl],
-  );
-
-  const hotkeyConflicts = useMemo(() => {
-    const entries: Array<{ label: string; value: string }> = [
-      { label: 'Primary dictation', value: form.hotkey.trim() },
-      { label: 'Hands-free toggle', value: form.toggleHotkey.trim() },
-      { label: 'Cancel dictation', value: form.cancelHotkey.trim() },
-      { label: 'MX Mouse dictation', value: form.mouseButton.trim() },
-      { label: 'MX Mouse send', value: form.mouseSendButton.trim() },
-      { label: 'Quick T3 Note', value: form.quickT3NoteHotkey.trim() },
-      { label: 'Call recording', value: form.callRecordingHotkey.trim() },
-      { label: 'Transform selection', value: form.transformSelectionHotkey.trim() },
-      { label: 'Command mode', value: form.commandModeHotkey.trim() },
-    ].filter((entry) => entry.value.length > 0);
-
-    const byShortcut = new Map<string, string[]>();
-    for (const entry of entries) {
-      const list = byShortcut.get(entry.value) ?? [];
-      list.push(entry.label);
-      byShortcut.set(entry.value, list);
-    }
-
-    const conflicts: string[] = [];
-    for (const [shortcut, labels] of byShortcut.entries()) {
-      if (labels.length > 1) {
-        conflicts.push(`${labels.join(' and ')} share the same shortcut (${formatHotkeyDisplay(shortcut)}).`);
-      }
-    }
-    return conflicts;
-  }, [
-    form.callRecordingHotkey,
-    form.cancelHotkey,
-    form.commandModeHotkey,
-    form.hotkey,
-    form.mouseButton,
-    form.mouseSendButton,
-    form.quickT3NoteHotkey,
-    form.toggleHotkey,
-    form.transformSelectionHotkey,
-  ]);
+  }, [applyMouseTalkButton, recordingTarget, updateForm]);
 
   const handleSave = useCallback(async () => {
     const current = formRef.current;
@@ -1467,30 +1967,18 @@ export function SettingsView({
       cancelHotkey: current.cancelHotkey.trim() || DEFAULT_SETTINGS.cancelHotkey,
       mouseButton: current.mouseButton.trim(),
       mouseSendButton: current.mouseSendButton.trim(),
-      quickT3NoteHotkey: current.quickT3NoteHotkey.trim(),
-      callRecordingHotkey: current.callRecordingHotkey.trim(),
-      transformSelectionHotkey: current.transformSelectionHotkey.trim(),
-      commandModeHotkey: current.commandModeHotkey.trim(),
       customTonePrompt: current.customTonePrompt.trim(),
     };
 
     const customUrlCheck = validateHttpUrl(normalized.customEndpointUrl);
     if (!customUrlCheck.valid) {
-      setSaveBanner({ kind: 'error', text: `Custom endpoint URL invalid: ${customUrlCheck.error}` });
+      setSaveBanner({ kind: 'error', text: customUrlCheck.error ?? 'Invalid endpoint URL' });
       return;
     }
 
     const webhookCheck = validateHttpUrl(normalized.t3NoteBotWebhookUrl);
     if (!webhookCheck.valid) {
-      setSaveBanner({ kind: 'error', text: `T3 Note Bot URL invalid: ${webhookCheck.error}` });
-      return;
-    }
-
-    if (normalized.t3NoteBotEnabled && !normalized.t3NoteBotWebhookUrl) {
-      setSaveBanner({
-        kind: 'error',
-        text: 'Enter a T3 Note Bot webhook URL before enabling the integration.',
-      });
+      setSaveBanner({ kind: 'error', text: webhookCheck.error ?? 'Invalid webhook URL' });
       return;
     }
 
@@ -1508,21 +1996,6 @@ export function SettingsView({
         if (bridge.shortcuts?.set) {
           const action = normalized.hotkeyMode === 'toggle' ? 'toggleDictation' : 'pushToTalk';
           await bridge.shortcuts.set(action, normalized.hotkey);
-          if (normalized.hotkeyMode === 'hold' && normalized.toggleHotkey) {
-            await bridge.shortcuts.set('toggleDictation', normalized.toggleHotkey);
-          }
-          if (normalized.quickT3NoteHotkey) {
-            await bridge.shortcuts.set('quickT3Note', normalized.quickT3NoteHotkey);
-          }
-          if (normalized.callRecordingHotkey) {
-            await bridge.shortcuts.set('callRecording', normalized.callRecordingHotkey);
-          }
-          if (normalized.transformSelectionHotkey) {
-            await bridge.shortcuts.set('transformSelection', normalized.transformSelectionHotkey);
-          }
-          if (normalized.commandModeHotkey) {
-            await bridge.shortcuts.set('commandMode', normalized.commandModeHotkey);
-          }
         }
       } else if (bridge?.saveSettings) {
         await bridge.saveSettings(normalized);
@@ -1534,9 +2007,8 @@ export function SettingsView({
 
       writeLocalSettings(normalized);
       if (!isMountedRef.current) return;
-      if (!settingsEqual(normalized, current)) {
-        onChange?.(normalized);
-      }
+      dirtyFieldsRef.current.clear();
+      if (!settingsEqual(normalized, current)) onChange?.(normalized);
       setForm(normalized);
       setSavedSnapshot(normalized);
       setSaveBanner({ kind: 'success', text: 'Settings saved' });
@@ -1545,29 +2017,83 @@ export function SettingsView({
       const message = error instanceof Error ? error.message : 'Unable to save settings';
       setSaveBanner({ kind: 'error', text: message });
     } finally {
-      if (isMountedRef.current) {
-        setSaving(false);
-      }
+      if (isMountedRef.current) setSaving(false);
     }
   }, [onChange, onSave]);
 
-  // Support Cmd/Ctrl + S while the view is mounted.
+  // Support Cmd/Ctrl + S
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        if (!saving && isDirty) {
-          void handleSave();
-        }
+        if (!saving && isDirty) void handleSave();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSave, isDirty, saving]);
 
+  const persistApiKeyImmediately = useCallback(
+    async (providerId: ApiProvider, explicitValue?: string) => {
+      const current = formRef.current;
+      const rawKey = (
+        explicitValue !== undefined
+          ? explicitValue
+          : providerId === 'openai'
+            ? current.openaiApiKey
+            : current.groqApiKey
+      ).trim();
+
+      const sttProvider: SpeechEngineMode =
+        current.sttEngine === 'openai' || current.sttEngine === 'groq'
+          ? current.sttEngine
+          : providerId;
+
+      const keyField: 'openaiApiKey' | 'groqApiKey' =
+        providerId === 'openai' ? 'openaiApiKey' : 'groqApiKey';
+      const transcriptionPatch: Record<string, unknown> = {
+        sttProvider,
+        [keyField]: rawKey,
+      };
+      const nextFull: OpenFlowSettings = {
+        ...current,
+        sttEngine: sttProvider,
+        provider: providerId,
+        [keyField]: rawKey,
+      };
+
+      writeLocalSettings(nextFull);
+      if (onSave) return;
+      const bridge = getBridge();
+      try {
+        if (bridge?.settings?.update) {
+          await bridge.settings.update({ transcription: transcriptionPatch });
+        } else if (bridge?.updateSettings) {
+          await bridge.updateSettings({ transcription: transcriptionPatch });
+        } else if (bridge?.invoke) {
+          await bridge.invoke('settings:update', { transcription: transcriptionPatch });
+        }
+        if (isMountedRef.current) {
+          dirtyFieldsRef.current.delete(keyField);
+          setSavedSnapshot((prev) => ({
+            ...prev,
+            sttEngine: sttProvider,
+            provider: providerId,
+            [keyField]: rawKey,
+          }));
+          setSaveBanner({ kind: 'success', text: 'Saved ✓' });
+        }
+      } catch {
+        // Non-fatal: user can still click Save Settings.
+      }
+    },
+    [onSave],
+  );
+
   const handleTestKey = useCallback(
     async (meta: ProviderMeta) => {
-      const rawKey = meta.id === 'openai' ? form.openaiApiKey.trim() : form.groqApiKey.trim();
+      const current = formRef.current;
+      const rawKey = (meta.id === 'openai' ? current.openaiApiKey : current.groqApiKey).trim();
       const reqSeq = (testReqSeqRef.current[meta.id] += 1);
       if (!rawKey) {
         setKeyTests((prev) => ({
@@ -1577,9 +2103,12 @@ export function SettingsView({
         return;
       }
 
+      // Persist immediately on Verify so verified keys are never lost if user navigates away
+      void persistApiKeyImmediately(meta.id, rawKey);
+
       setKeyTests((prev) => ({
         ...prev,
-        [meta.id]: { status: 'testing', message: 'Verifying key…' },
+        [meta.id]: { status: 'testing', message: 'Verifying…' },
       }));
 
       const isStale = () => !isMountedRef.current || testReqSeqRef.current[meta.id] !== reqSeq;
@@ -1612,7 +2141,6 @@ export function SettingsView({
             provider: meta.id,
             apiKey: rawKey,
           })) as { ok?: boolean; error?: string; latencyMs?: number } | null;
-
           if (isStale()) return;
           if (result && typeof result.ok === 'boolean') {
             setKeyTests((prev) => ({
@@ -1632,7 +2160,6 @@ export function SettingsView({
           method: 'GET',
           headers: { Authorization: `Bearer ${rawKey}` },
         });
-
         if (isStale()) return;
         if (response.ok) {
           setKeyTests((prev) => ({
@@ -1642,110 +2169,23 @@ export function SettingsView({
         } else if (response.status === 401 || response.status === 403) {
           setKeyTests((prev) => ({
             ...prev,
-            [meta.id]: { status: 'error', message: 'Authentication rejected (invalid key).' },
+            [meta.id]: { status: 'error', message: 'Invalid API key.' },
           }));
         } else {
           setKeyTests((prev) => ({
             ...prev,
-            [meta.id]: { status: 'error', message: `Verification returned HTTP ${response.status}.` },
+            [meta.id]: { status: 'error', message: `HTTP ${response.status}` },
           }));
         }
       } catch {
         if (isStale()) return;
         setKeyTests((prev) => ({
           ...prev,
-          [meta.id]: {
-            status: 'error',
-            message: 'Network check failed. Verify connectivity or save to test on dictation.',
-          },
+          [meta.id]: { status: 'error', message: 'Network check failed.' },
         }));
       }
     },
-    [form.groqApiKey, form.openaiApiKey, onTestConnection],
-  );
-
-  const handleTestSecondaryKey = useCallback(
-    async (meta: SecondaryKeyMeta) => {
-      const rawKey = form[meta.field].trim();
-      const reqSeq = (testReqSeqRef.current[meta.id] += 1);
-      if (!rawKey) {
-        setKeyTests((prev) => ({
-          ...prev,
-          [meta.id]: { status: 'error', message: 'Enter an API key first.' },
-        }));
-        return;
-      }
-
-      setKeyTests((prev) => ({
-        ...prev,
-        [meta.id]: { status: 'testing', message: 'Verifying key…' },
-      }));
-
-      const isStale = () => !isMountedRef.current || testReqSeqRef.current[meta.id] !== reqSeq;
-
-      try {
-        const bridge = getBridge();
-        if (bridge?.invoke) {
-          const result = (await bridge.invoke('provider:test', {
-            kind: meta.kind,
-            provider: meta.id,
-            apiKey: rawKey,
-          })) as { ok?: boolean; error?: string; latencyMs?: number } | null;
-
-          if (isStale()) return;
-          if (result && typeof result.ok === 'boolean') {
-            setKeyTests((prev) => ({
-              ...prev,
-              [meta.id]: {
-                status: result.ok ? 'ok' : 'error',
-                message: result.ok
-                  ? `${meta.name} key verified${result.latencyMs ? ` (${result.latencyMs}ms)` : ''}.`
-                  : (result.error ?? 'Key verification failed.'),
-              },
-            }));
-            return;
-          }
-        }
-
-        const endpoint =
-          meta.id === 'anthropic'
-            ? 'https://api.anthropic.com/v1/models'
-            : 'https://api.deepgram.com/v1/projects';
-        const headers: Record<string, string> =
-          meta.id === 'anthropic'
-            ? { 'x-api-key': rawKey, 'anthropic-version': '2023-06-01' }
-            : { Authorization: `Token ${rawKey}` };
-
-        const response = await fetch(endpoint, { method: 'GET', headers });
-        if (isStale()) return;
-        if (response.ok) {
-          setKeyTests((prev) => ({
-            ...prev,
-            [meta.id]: { status: 'ok', message: `${meta.name} key verified.` },
-          }));
-        } else if (response.status === 401 || response.status === 403) {
-          setKeyTests((prev) => ({
-            ...prev,
-            [meta.id]: { status: 'error', message: 'Authentication rejected (invalid key).' },
-          }));
-        } else {
-          setKeyTests((prev) => ({
-            ...prev,
-            [meta.id]: { status: 'error', message: `Verification returned HTTP ${response.status}.` },
-          }));
-        }
-      } catch {
-        if (isStale()) return;
-        setKeyTests((prev) => ({
-          ...prev,
-          [meta.id]: {
-            status: 'error',
-            message: 'Network check failed. Save settings and test directly during dictation.',
-          },
-        }));
-      }
-    },
-    [form],
+    [onTestConnection, persistApiKeyImmediately],
   );
 
   const handleTestWebhook = useCallback(async () => {
@@ -1755,272 +2195,488 @@ export function SettingsView({
     const isStale = () => !isMountedRef.current || webhookTestSeqRef.current !== reqSeq;
 
     if (!url) {
-      setWebhookTest({ status: 'error', message: 'Enter a T3 Note Bot webhook URL first.' });
+      setWebhookTest({ status: 'error', message: 'Enter a webhook URL first.' });
       return;
     }
 
-    const check = validateHttpUrl(url);
-    if (!check.valid) {
-      setWebhookTest({ status: 'error', message: check.error ?? 'Invalid webhook URL.' });
-      return;
-    }
-
-    setWebhookTest({ status: 'testing', message: 'Sending test ping…' });
-
+    setWebhookTest({ status: 'testing', message: 'Testing…' });
     try {
-      const bridge = getBridge();
       if (onTestWebhook) {
         const result = await onTestWebhook(url, token || undefined);
         if (isStale()) return;
-        setWebhookTest({
-          status: result.ok ? 'ok' : 'error',
-          message: result.message,
-        });
+        setWebhookTest({ status: result.ok ? 'ok' : 'error', message: result.message });
         return;
       }
-
-      if (bridge?.testWebhook) {
-        const result = await bridge.testWebhook(url, token || undefined);
-        if (isStale()) return;
-        setWebhookTest({
-          status: result.ok ? 'ok' : 'error',
-          message: result.message,
-        });
-        return;
-      }
-
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-        headers['X-Webhook-Secret'] = token;
-      }
-
       const response = await fetch(url, {
         method: 'POST',
-        headers,
-        body: JSON.stringify({
-          id: `test-${Date.now()}`,
-          event: 'openflow.t3-note.test',
-          source: 'open-flow',
-          kind: form.t3NoteBotKind,
-          project: form.t3NoteBotProject.trim() || null,
-          tags: parseTagsString(form.t3NoteBotTags),
-          body: 'Test note ping from Open Flow Settings.',
-          createdAt: Date.now(),
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ event: 'openflow.t3-note.test', createdAt: Date.now() }),
       });
-
       if (isStale()) return;
-      if (response.ok) {
-        setWebhookTest({
-          status: 'ok',
-          message: `Webhook reachable (HTTP ${response.status}).`,
-        });
-      } else {
-        setWebhookTest({
-          status: 'error',
-          message: `Webhook returned HTTP ${response.status}.`,
-        });
-      }
+      setWebhookTest(
+        response.ok
+          ? { status: 'ok', message: `Connected (HTTP ${response.status}).` }
+          : { status: 'error', message: `HTTP ${response.status}` },
+      );
     } catch {
       if (isStale()) return;
-      setWebhookTest({
-        status: 'error',
-        message: 'Could not reach webhook URL. Check host availability or network rules.',
-      });
+      setWebhookTest({ status: 'error', message: 'Could not reach webhook URL.' });
     }
-  }, [
-    form.t3NoteBotKind,
-    form.t3NoteBotProject,
-    form.t3NoteBotTags,
-    form.t3NoteBotToken,
-    form.t3NoteBotWebhookUrl,
-    onTestWebhook,
-  ]);
+  }, [form.t3NoteBotToken, form.t3NoteBotWebhookUrl, onTestWebhook]);
 
-  const activeToneMeta = useMemo(
-    () => TONE_OPTIONS.find((item) => item.id === form.tone) ?? TONE_OPTIONS[0],
-    [form.tone],
+  const handleMicChange = useCallback(
+    (nextId: string) => {
+      const selectedDevice = micDevices.find((dev) => dev.deviceId === nextId);
+      const nextLabel = nextId ? (selectedDevice?.label ?? '') : '';
+      updateForm(
+        { inputDeviceId: nextId, inputDeviceLabel: nextLabel },
+        { audio: { inputDeviceId: nextId, inputDeviceLabel: nextLabel } },
+      );
+      setMicMeterState('idle');
+      setMicMeterEnabled(true);
+      setMicSavedFlash(true);
+      if (micSavedTimerRef.current !== null) window.clearTimeout(micSavedTimerRef.current);
+      micSavedTimerRef.current = window.setTimeout(() => {
+        if (isMountedRef.current) setMicSavedFlash(false);
+      }, 1500);
+    },
+    [micDevices, updateForm],
   );
 
-  const activeKeyMissing =
-    form.provider === 'openai' ? !form.openaiApiKey.trim() : !form.groqApiKey.trim();
+  const hasSelectedMicInList =
+    form.inputDeviceId === '' || micDevices.some((dev) => dev.deviceId === form.inputDeviceId);
+
+  const activeSegments = Math.round(micLevel * METER_SEGMENTS);
+  const hearingVoice = micMeterState === 'active' && micLevel > 0.06;
 
   return (
     <div className={`of-settings-root ${className}`}>
       <style>{SETTINGS_STYLES}</style>
 
-      <header className="of-settings-header">
-        <div>
-          <h2 className="of-settings-title">Dictation &amp; Engine Settings</h2>
-          <p className="of-settings-subtitle">
-            Configure API keys, T3 Note Bot webhook forwarding, dictation hotkeys, auto-paste behavior, and writing tone.
-          </p>
-        </div>
-        <div className="of-header-status">
-          {saveBanner && (
-            <span
-              role="status"
-              className={`of-status-pill ${saveBanner.kind === 'error' ? 'is-error' : 'is-success'}`}
-            >
-              {saveBanner.text}
-            </span>
-          )}
-          {!saveBanner && isDirty && <span className="of-status-pill is-dirty">Unsaved changes</span>}
-        </div>
-      </header>
-
-      <div className="of-settings-sections">
-        {/* Section 1: API Keys & Provider */}
-        <section className="of-card" aria-labelledby={`${baseId}-api-heading`}>
-          <div className="of-card-header">
+      <div className="of-settings-stack">
+        {/* Card 1: Microphone (Top Priority!) */}
+        <section className="of-card" aria-labelledby={`${baseId}-mic-heading`}>
+          <div className="of-card-head">
             <div className="of-card-icon">
-              <IconKey />
+              <IconMic />
             </div>
-            <div>
-              <h3 id={`${baseId}-api-heading`} className="of-card-title">
-                AI Providers &amp; API Keys
-              </h3>
+            <div className="of-card-head-copy">
+              <h2 id={`${baseId}-mic-heading`} className="of-card-title">
+                Microphone
+              </h2>
+              <p className="of-card-subtitle">Pick which microphone listens to you.</p>
+            </div>
+            {micSavedFlash ? <span className="of-pill-ok">Saved ✓</span> : null}
+          </div>
+
+          <div className="of-mic-select-row">
+            <select
+              id={`${baseId}-mic-select`}
+              aria-label="Microphone"
+              className="of-select"
+              value={form.inputDeviceId}
+              onChange={(event) => handleMicChange(event.target.value)}
+            >
+              <option value="">{defaultMicLabel}</option>
+              {!hasSelectedMicInList ? (
+                <option value={form.inputDeviceId}>
+                  {form.inputDeviceLabel || 'Saved Microphone'}
+                </option>
+              ) : null}
+              {micDevices.map((dev) => (
+                <option key={dev.deviceId} value={dev.deviceId}>
+                  {dev.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              className="of-icon-btn"
+              aria-label="Refresh microphones"
+              title="Refresh microphones"
+              onClick={() => void refreshMicrophones()}
+            >
+              <IconRefresh />
+            </button>
+          </div>
+
+          {/* Live Green Audio Level Bar */}
+          <div className="of-meter-box" aria-label="Live microphone level">
+            <div className="of-meter-top">
+              <span className="of-meter-label">
+                <span
+                  className={`of-meter-dot${micMeterState === 'active' ? ' is-live' : ''}`}
+                  aria-hidden="true"
+                />
+                {micMeterState === 'active'
+                  ? hearingVoice
+                    ? 'Hearing you clearly ✓'
+                    : 'Talk now — the green bar jumps when your mic hears you'
+                  : micMeterState === 'denied'
+                    ? 'Allow microphone access to see the live green bar'
+                    : 'Click Test Mic to check your microphone'}
+              </span>
+              <button
+                type="button"
+                className="of-btn-ghost"
+                onClick={() => {
+                  if (micMeterEnabled && micMeterState === 'active') {
+                    setMicMeterEnabled(false);
+                  } else {
+                    setMicMeterState('idle');
+                    setMicMeterEnabled(true);
+                  }
+                }}
+              >
+                {micMeterEnabled && micMeterState === 'active' ? 'Pause' : 'Test Mic'}
+              </button>
+            </div>
+
+            <div className="of-meter-bars" role="meter" aria-label="Microphone volume" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(micLevel * 100)}>
+              {Array.from({ length: METER_SEGMENTS }, (_, idx) => (
+                <span
+                  key={idx}
+                  className={`of-meter-seg${idx < activeSegments ? ' is-lit' : ''}`}
+                />
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Card 2: Your Shortcuts — ALWAYS Press Any Key or Mouse Button You Want */}
+        <section className="of-card" aria-labelledby={`${baseId}-shortcuts-heading`}>
+          <div className="of-card-head">
+            <div className="of-card-icon">
+              <IconKeyboard />
+            </div>
+            <div className="of-card-head-copy">
+              <h2 id={`${baseId}-shortcuts-heading`} className="of-card-title">
+                Your Shortcuts
+              </h2>
               <p className="of-card-subtitle">
-                Select your active transcription &amp; formatting engine and manage local API keys.
+                Click a box and press any key or mouse button you want.
               </p>
             </div>
           </div>
 
-          <div className="of-provider-grid" role="radiogroup" aria-label="Active AI provider">
-            {PROVIDERS.map((meta) => {
-              const selected = form.provider === meta.id;
-              const value = meta.id === 'openai' ? form.openaiApiKey : form.groqApiKey;
-              const isRevealed = revealedKeys[meta.id];
-              const testState = keyTests[meta.id];
-              const hasPrefixMismatch =
-                value.trim().length > 0 && !value.trim().startsWith(meta.prefixHint);
-              const inputId = `${baseId}-key-${meta.id}`;
+          {/* Keyboard Shortcut Press-Any-Key Box */}
+          <div
+            className={`of-bind-box${recordingTarget === 'primary' ? ' is-recording' : ''}`}
+          >
+            <div className="of-bind-info">
+              <span className="of-bind-label">Keyboard Talk Key</span>
+              <kbd className="of-kbd">
+                {recordingTarget === 'primary' && heldPreview
+                  ? heldPreview
+                  : formatHotkeyDisplay(form.hotkey)}
+              </kbd>
+            </div>
+            <button
+              type="button"
+              aria-label={
+                recordingTarget === 'primary'
+                  ? 'Listening — press any key (Escape to cancel)'
+                  : 'Record custom shortcut'
+              }
+              className={`of-btn-mint${recordingTarget === 'primary' ? ' is-recording' : ''}`}
+              onClick={() =>
+                setRecordingTarget((prev) => (prev === 'primary' ? null : 'primary'))
+              }
+            >
+              {recordingTarget === 'primary'
+                ? 'Press any key… (Esc to cancel)'
+                : 'Press any key you want'}
+            </button>
+          </div>
 
-              return (
-                <div
-                  key={meta.id}
-                  className={`of-provider-card ${selected ? 'is-selected' : ''}`}
+          {/* MX Mouse Button Press-Any-Button Box */}
+          <div className={`of-bind-box${recordingTarget === 'mouse' ? ' is-recording' : ''}`}>
+            <div className="of-bind-info">
+              <span className="of-bind-label">Mouse Talk Button</span>
+              <kbd className="of-kbd">
+                {form.mouseButton ? formatHotkeyDisplay(form.mouseButton) : 'Not set'}
+              </kbd>
+            </div>
+            <div className="of-bind-actions">
+              <button
+                type="button"
+                className={`of-btn-secondary${recordingTarget === 'mouse' ? ' is-recording' : ''}`}
+                onClick={() =>
+                  setRecordingTarget((prev) => (prev === 'mouse' ? null : 'mouse'))
+                }
+              >
+                {recordingTarget === 'mouse'
+                  ? 'Click any mouse button… (Esc)'
+                  : 'Click any mouse button'}
+              </button>
+              {form.mouseButton ? (
+                <button
+                  type="button"
+                  className="of-btn-ghost"
+                  onClick={() => applyMouseTalkButton('', true)}
                 >
-                  <div className="of-provider-top">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      className="of-provider-select"
-                      onClick={() => updateForm({ provider: meta.id })}
-                    >
-                      <span className={`of-radio-dot ${selected ? 'is-selected' : ''}`} />
-                      <span className="of-provider-name">{meta.name}</span>
-                      <span className="of-badge">{meta.badge}</span>
-                    </button>
-                    {selected && <span className="of-active-tag">Active</span>}
-                  </div>
-
-                  <p className="of-provider-desc">{meta.description}</p>
-
-                  <label htmlFor={inputId} className="of-field-label">
-                    {meta.name} API Key
-                  </label>
-
-                  <div className="of-input-group">
-                    <input
-                      id={inputId}
-                      type={isRevealed ? 'text' : 'password'}
-                      value={value}
-                      placeholder={meta.placeholder}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="of-input"
-                      onChange={(event) => {
-                        const nextVal = event.target.value;
-                        setKeyTests((prev) => ({ ...prev, [meta.id]: { status: 'idle' } }));
-                        updateForm(
-                          meta.id === 'openai' ? { openaiApiKey: nextVal } : { groqApiKey: nextVal },
-                        );
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="of-icon-btn"
-                      aria-label={isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`}
-                      aria-pressed={isRevealed}
-                      onClick={() =>
-                        setRevealedKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
-                      }
-                    >
-                      <IconEye open={isRevealed} />
-                    </button>
-                    <button
-                      type="button"
-                      className="of-btn-secondary"
-                      disabled={testState.status === 'testing' || !value.trim()}
-                      onClick={() => void handleTestKey(meta)}
-                    >
-                      {testState.status === 'testing' ? 'Testing…' : 'Verify'}
-                    </button>
-                  </div>
-
-                  {hasPrefixMismatch && (
-                    <p className="of-hint of-hint-warn">
-                      Typical {meta.name} keys begin with <code>{meta.prefixHint}</code>.
-                    </p>
-                  )}
-                  {testState.message && (
-                    <p
-                      className={`of-hint ${
-                        testState.status === 'ok'
-                          ? 'of-hint-ok'
-                          : testState.status === 'error'
-                            ? 'of-hint-error'
-                            : ''
-                      }`}
-                    >
-                      {testState.message}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
+                  Clear
+                </button>
+              ) : null}
+            </div>
           </div>
 
-          {activeKeyMissing && (
-            <div className="of-callout-warn" role="alert">
-              Add an API key for{' '}
-              <strong>{form.provider === 'openai' ? 'OpenAI' : 'Groq'}</strong> to enable dictation.
+          {/* Optional Mouse Send (Enter) Picker */}
+          <div className="of-row-between">
+            <div>
+              <span className="of-toggle-label">Mouse Send (Press Enter)</span>
+              <p className="of-toggle-desc">Optional: tap a mouse button to press Enter after talking.</p>
             </div>
-          )}
+            <div className="of-segmented" role="radiogroup" aria-label="MX Mouse send button">
+              {MOUSE_SEND_OPTIONS.map((opt) => {
+                const selected = form.mouseSendButton === opt.value;
+                const usedByTalk = Boolean(
+                  opt.value &&
+                  form.mouseButton &&
+                  normalizeTriggerToken(form.mouseButton) === normalizeTriggerToken(opt.value),
+                );
+                return (
+                  <button
+                    key={opt.value || 'none'}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={usedByTalk}
+                    title={usedByTalk ? `${opt.label} is already used for Mouse Talk` : undefined}
+                    className={`of-seg-btn${selected ? ' is-selected' : ''}`}
+                    onClick={() => applyMouseSendButton(opt.value, true)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
 
-          <div className="of-subsection">
-            <div className="of-subsection-header">
-              <span className="of-toggle-label">Optional Provider Keys &amp; Custom Endpoint</span>
-              <p className="of-toggle-desc">
-                Configure secondary LLM/STT credentials or route requests through a self-hosted Open Flow proxy server.
+        {/* Card 3: Floating Pill */}
+        <section className="of-card" aria-labelledby={`${baseId}-pill-heading`}>
+          <div className="of-card-head">
+            <div className="of-card-icon">
+              <IconPill />
+            </div>
+            <div className="of-card-head-copy">
+              <h2 id={`${baseId}-pill-heading`} className="of-card-title">
+                Floating Pill
+              </h2>
+              <p className="of-card-subtitle">
+                Pick where the little talking bar sits on your screen.
               </p>
             </div>
+          </div>
 
-            <div className="of-provider-grid">
-              {SECONDARY_KEYS.map((meta) => {
-                const value = form[meta.field];
+          <div
+            className="of-two-col"
+            role="radiogroup"
+            aria-label="Transcription notch position"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={form.overlayPosition === 'bottom'}
+              className={`of-choice-tile${form.overlayPosition === 'bottom' ? ' is-selected' : ''}`}
+              onClick={() =>
+                updateForm(
+                  { overlayPosition: 'bottom', notchStyle: 'pill' },
+                  { general: { overlayPosition: 'bottom', notchStyle: 'pill' } },
+                )
+              }
+            >
+              <span className="of-choice-title">Bottom Bar</span>
+              <span className="of-choice-sub">Sits cleanly above your Dock</span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={form.overlayPosition === 'top'}
+              className={`of-choice-tile${form.overlayPosition === 'top' ? ' is-selected' : ''}`}
+              onClick={() =>
+                updateForm(
+                  { overlayPosition: 'top', notchStyle: 'notch' },
+                  { general: { overlayPosition: 'top', notchStyle: 'notch' } },
+                )
+              }
+            >
+              <span className="of-choice-title">Top Notch</span>
+              <span className="of-choice-sub">Tucked cleanly at the top center</span>
+            </button>
+          </div>
+
+          <div
+            className={`of-row-between${form.overlayPosition !== 'top' ? ' of-sr-hidden' : ''}`}
+            data-hidden={form.overlayPosition !== 'top' ? 'true' : undefined}
+          >
+            <div>
+              <span className="of-toggle-label">Pill Shape</span>
+              <p className="of-toggle-desc">Rounded floating capsule or camera-notch bar.</p>
+            </div>
+            <div className="of-segmented" role="radiogroup" aria-label="Transcription notch style">
+              <button
+                type="button"
+                role="radio"
+                tabIndex={form.overlayPosition !== 'top' ? -1 : undefined}
+                aria-checked={form.notchStyle === 'pill'}
+                className={`of-seg-btn${form.notchStyle === 'pill' ? ' is-selected' : ''}`}
+                onClick={() =>
+                  updateForm({ notchStyle: 'pill' }, { general: { notchStyle: 'pill' } })
+                }
+              >
+                Floating Pill
+              </button>
+              <button
+                type="button"
+                role="radio"
+                tabIndex={form.overlayPosition !== 'top' ? -1 : undefined}
+                aria-checked={form.notchStyle === 'notch'}
+                className={`of-seg-btn${form.notchStyle === 'notch' ? ' is-selected' : ''}`}
+                onClick={() =>
+                  updateForm({ notchStyle: 'notch' }, { general: { notchStyle: 'notch' } })
+                }
+              >
+                MacBook Notch
+              </button>
+            </div>
+          </div>
+
+          <div className="of-divider-top">
+            <ToggleSwitch
+              id={`${baseId}-always-show-pill`}
+              checked={form.overlayAlwaysVisible}
+              label="Always show pill"
+              description="Keep the small talking pill ready on screen even when you are not speaking."
+              onChange={(checked) =>
+                updateForm(
+                  { overlayAlwaysVisible: checked },
+                  { general: { overlayAlwaysVisible: checked } },
+                )
+              }
+            />
+          </div>
+        </section>
+
+        {/* Card 4: Voice Engine & Language */}
+        <section className="of-card" aria-labelledby={`${baseId}-voice-heading`}>
+          <div className="of-card-head">
+            <div className="of-card-icon">
+              <IconGlobe />
+            </div>
+            <div className="of-card-head-copy">
+              <h2 id={`${baseId}-voice-heading`} className="of-card-title">
+                Voice &amp; Speech Engine
+              </h2>
+              <p className="of-card-subtitle">
+                Choose your language and how your voice turns into text.
+              </p>
+            </div>
+          </div>
+
+          <div className="of-row-between of-row-between--top">
+            <div>
+              <label htmlFor={`${baseId}-language`} className="of-toggle-label">
+                Language
+              </label>
+              <p className="of-toggle-desc">Auto detects whatever language you speak.</p>
+            </div>
+            <select
+              id={`${baseId}-language`}
+              aria-label="Language"
+              className="of-select of-select--compact"
+              value={form.language}
+              onChange={(event) =>
+                updateForm(
+                  { language: event.target.value },
+                  { transcription: { language: event.target.value } },
+                )
+              }
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="of-row-between">
+            <div>
+              <span className="of-toggle-label">Voice Engine</span>
+              <p className="of-toggle-desc">Local Whisper is free &amp; stays on your Mac.</p>
+            </div>
+            <div className="of-segmented" role="radiogroup" aria-label="Speech engine">
+              {(
+                [
+                  { id: 'whisper-local', label: 'Local Whisper' },
+                  { id: 'groq', label: 'Groq' },
+                  { id: 'openai', label: 'OpenAI' },
+                ] as const
+              ).map((eng) => {
+                const selected = form.sttEngine === eng.id;
+                return (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`of-seg-btn${selected ? ' is-selected' : ''}`}
+                    onClick={() => {
+                      const nextProvider: ApiProvider =
+                        eng.id === 'openai' || eng.id === 'groq' ? eng.id : form.provider;
+                      updateForm(
+                        { sttEngine: eng.id, provider: nextProvider },
+                        { transcription: { sttProvider: eng.id } },
+                      );
+                    }}
+                  >
+                    {eng.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {form.sttEngine === 'whisper-local' ? (
+            <div className="of-local-pill">
+              <span className="of-meter-dot is-live" aria-hidden="true" />
+              <span>Built-in Local Whisper — Free &amp; Private. No API key needed.</span>
+            </div>
+          ) : null}
+
+          {/* Clean masked cloud API key field — show ONLY the selected engine's key */}
+          {form.sttEngine !== 'whisper-local' ? (
+            <div className="of-keys-stack">
+              {CLOUD_PROVIDERS.map((meta) => {
+                const value = meta.id === 'openai' ? form.openaiApiKey : form.groqApiKey;
+                const savedVal =
+                  meta.id === 'openai' ? savedSnapshot.openaiApiKey : savedSnapshot.groqApiKey;
                 const isRevealed = revealedKeys[meta.id];
                 const testState = keyTests[meta.id];
-                const hasPrefixMismatch =
-                  Boolean(meta.prefixHint) &&
-                  value.trim().length > 0 &&
-                  !value.trim().startsWith(meta.prefixHint!);
                 const inputId = `${baseId}-key-${meta.id}`;
+                const isSelectedCloud = form.sttEngine === meta.id;
+
+                if (!isSelectedCloud && form.sttEngine === 'groq') {
+                  return null;
+                }
+
+                const isVisuallyHidden = !isSelectedCloud;
 
                 return (
-                  <div key={meta.id} className="of-provider-card">
-                    <div className="of-provider-top">
-                      <div className="of-provider-select">
-                        <span className="of-provider-name">{meta.name}</span>
-                        <span className="of-badge">{meta.badge}</span>
-                      </div>
-                    </div>
-                    <p className="of-provider-desc">{meta.description}</p>
+                  <div
+                    key={meta.id}
+                    data-hidden={isVisuallyHidden ? 'true' : undefined}
+                    className={`of-key-row${isSelectedCloud ? ' is-active' : ''}${
+                      isVisuallyHidden ? ' of-sr-hidden' : ''
+                    }`}
+                  >
                     <label htmlFor={inputId} className="of-field-label">
                       {meta.name} API Key
                     </label>
@@ -2028,6 +2684,7 @@ export function SettingsView({
                       <input
                         id={inputId}
                         type={isRevealed ? 'text' : 'password'}
+                        tabIndex={isVisuallyHidden ? -1 : undefined}
                         value={value}
                         placeholder={meta.placeholder}
                         autoComplete="off"
@@ -2036,13 +2693,36 @@ export function SettingsView({
                         onChange={(event) => {
                           const nextVal = event.target.value;
                           setKeyTests((prev) => ({ ...prev, [meta.id]: { status: 'idle' } }));
-                          updateForm({ [meta.field]: nextVal });
+                          updateForm(
+                            meta.id === 'openai'
+                              ? { openaiApiKey: nextVal }
+                              : { groqApiKey: nextVal },
+                          );
+                        }}
+                        onBlur={(event) => {
+                          const trimmed = event.target.value.trim();
+                          if (trimmed !== savedVal.trim()) {
+                            void persistApiKeyImmediately(meta.id, trimmed);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            const trimmed = event.currentTarget.value.trim();
+                            void persistApiKeyImmediately(meta.id, trimmed);
+                            if (trimmed) {
+                              void handleTestKey(meta);
+                            }
+                          }
                         }}
                       />
                       <button
                         type="button"
                         className="of-icon-btn"
-                        aria-label={isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`}
+                        tabIndex={isVisuallyHidden ? -1 : undefined}
+                        aria-label={
+                          isRevealed ? `Hide ${meta.name} API key` : `Show ${meta.name} API key`
+                        }
                         aria-pressed={isRevealed}
                         onClick={() =>
                           setRevealedKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
@@ -2053,19 +2733,14 @@ export function SettingsView({
                       <button
                         type="button"
                         className="of-btn-secondary"
-                        aria-label={meta.verifyAriaLabel}
+                        tabIndex={isVisuallyHidden ? -1 : undefined}
                         disabled={testState.status === 'testing' || !value.trim()}
-                        onClick={() => void handleTestSecondaryKey(meta)}
+                        onClick={() => void handleTestKey(meta)}
                       >
-                        {testState.status === 'testing' ? 'Testing…' : 'Test Key'}
+                        {testState.status === 'testing' ? 'Testing…' : 'Verify'}
                       </button>
                     </div>
-                    {hasPrefixMismatch && (
-                      <p className="of-hint of-hint-warn">
-                        Typical {meta.name} keys begin with <code>{meta.prefixHint}</code>.
-                      </p>
-                    )}
-                    {testState.message && (
+                    {testState.message ? (
                       <p
                         className={`of-hint ${
                           testState.status === 'ok'
@@ -2077,648 +2752,23 @@ export function SettingsView({
                       >
                         {testState.message}
                       </p>
-                    )}
+                    ) : null}
                   </div>
                 );
               })}
             </div>
-
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-custom-endpoint`} className="of-field-label">
-                Custom Proxy / Server Endpoint URL (Optional)
-              </label>
-              <input
-                id={`${baseId}-custom-endpoint`}
-                type="url"
-                value={form.customEndpointUrl}
-                placeholder="https://open-flow-server.example.com or http://127.0.0.1:3001"
-                autoComplete="off"
-                spellCheck={false}
-                className="of-input"
-                onChange={(event) => updateForm({ customEndpointUrl: event.target.value })}
-              />
-              {!customEndpointValidation.valid ? (
-                <p className="of-hint of-hint-error">{customEndpointValidation.error}</p>
-              ) : (
-                <p className="of-hint">
-                  Leave empty to connect directly to Groq or OpenAI APIs.
-                </p>
-              )}
-            </div>
-          </div>
+          ) : null}
         </section>
 
-        {/* Section 2: T3 Note Bot Webhook / URL Config */}
-        <section className="of-card" aria-labelledby={`${baseId}-t3bot-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconWebhook />
-            </div>
-            <div>
-              <h3 id={`${baseId}-t3bot-heading`} className="of-card-title">
-                T3 Note Bot Webhook &amp; URL
-              </h3>
-              <p className="of-card-subtitle">
-                Forward dictated notes, tasks, and meeting summaries directly to your T3 Note Bot endpoint.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-toggle-stack">
-            <ToggleSwitch
-              id={`${baseId}-t3bot-enabled`}
-              checked={form.t3NoteBotEnabled}
-              label="Enable T3 Note Bot integration"
-              description="Dispatch voice notes and triggered transcripts to your T3 Note Bot webhook URL."
-              onChange={(checked) => {
-                setWebhookTest({ status: 'idle' });
-                updateForm({ t3NoteBotEnabled: checked });
-              }}
-            />
-          </div>
-
-          <div className="of-field-grid">
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-t3bot-url`} className="of-field-label">
-                T3 Note Bot Webhook URL
-              </label>
-              <div className="of-input-group">
-                <input
-                  id={`${baseId}-t3bot-url`}
-                  type="url"
-                  value={form.t3NoteBotWebhookUrl}
-                  placeholder="https://your-t3-note-bot.example.com/webhook/notes"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="of-input"
-                  onChange={(event) => {
-                    setWebhookTest({ status: 'idle' });
-                    updateForm({ t3NoteBotWebhookUrl: event.target.value });
-                  }}
-                />
-                <button
-                  type="button"
-                  className="of-btn-secondary"
-                  disabled={webhookTest.status === 'testing' || !form.t3NoteBotWebhookUrl.trim()}
-                  onClick={() => void handleTestWebhook()}
-                >
-                  {webhookTest.status === 'testing' ? 'Testing…' : 'Test Webhook'}
-                </button>
-              </div>
-              {!webhookUrlValidation.valid && (
-                <p className="of-hint of-hint-error">{webhookUrlValidation.error}</p>
-              )}
-              {webhookTest.message && (
-                <p
-                  className={`of-hint ${
-                    webhookTest.status === 'ok'
-                      ? 'of-hint-ok'
-                      : webhookTest.status === 'error'
-                        ? 'of-hint-error'
-                        : ''
-                  }`}
-                >
-                  {webhookTest.message}
-                </p>
-              )}
-            </div>
-
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-t3bot-token`} className="of-field-label">
-                Webhook Secret / API Key (Optional)
-              </label>
-              <div className="of-input-group">
-                <input
-                  id={`${baseId}-t3bot-token`}
-                  type={revealedKeys.t3NoteBotToken ? 'text' : 'password'}
-                  value={form.t3NoteBotToken}
-                  placeholder="Optional Bearer token or webhook secret"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="of-input"
-                  onChange={(event) => {
-                    setWebhookTest({ status: 'idle' });
-                    updateForm({ t3NoteBotToken: event.target.value });
-                  }}
-                />
-                <button
-                  type="button"
-                  className="of-icon-btn"
-                  aria-label={
-                    revealedKeys.t3NoteBotToken
-                      ? 'Hide T3 Note Bot token'
-                      : 'Show T3 Note Bot token'
-                  }
-                  aria-pressed={revealedKeys.t3NoteBotToken}
-                  onClick={() =>
-                    setRevealedKeys((prev) => ({
-                      ...prev,
-                      t3NoteBotToken: !prev.t3NoteBotToken,
-                    }))
-                  }
-                >
-                  <IconEye open={revealedKeys.t3NoteBotToken} />
-                </button>
-              </div>
-              <p className="of-hint">
-                Sent in <code>Authorization: Bearer</code> and <code>X-Webhook-Secret</code> headers.
-              </p>
-            </div>
-
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-t3bot-project`} className="of-field-label">
-                Default Project / Workspace (Optional)
-              </label>
-              <input
-                id={`${baseId}-t3bot-project`}
-                type="text"
-                value={form.t3NoteBotProject}
-                placeholder="e.g. inbox, engineering, personal"
-                autoComplete="off"
-                spellCheck={false}
-                className="of-input"
-                onChange={(event) => updateForm({ t3NoteBotProject: event.target.value })}
-              />
-            </div>
-
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-t3bot-tags`} className="of-field-label">
-                Default Tags (Comma-separated)
-              </label>
-              <input
-                id={`${baseId}-t3bot-tags`}
-                type="text"
-                value={form.t3NoteBotTags}
-                placeholder="e.g. voice, inbox, open-flow"
-                autoComplete="off"
-                spellCheck={false}
-                className="of-input"
-                onChange={(event) => updateForm({ t3NoteBotTags: event.target.value })}
-              />
-            </div>
-          </div>
-
-          <div className="of-subsection">
-            <span className="of-field-label">Default Note Classification</span>
-            <div className="of-chip-row" role="radiogroup" aria-label="Default T3 note kind">
-              {T3_NOTE_KINDS.map((kind) => {
-                const selected = form.t3NoteBotKind === kind.value;
-                return (
-                  <button
-                    key={kind.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
-                    onClick={() => updateForm({ t3NoteBotKind: kind.value })}
-                  >
-                    {kind.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="of-segmented-row of-subsection">
-            <div>
-              <span className="of-toggle-label">Note Dispatch Rule</span>
-              <p className="of-toggle-desc">
-                Send every dictation or only utterances beginning with a spoken note trigger.
-              </p>
-            </div>
-            <div className="of-segmented" role="radiogroup" aria-label="T3 Note Bot dispatch rule">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.t3NoteBotSendMode === 'always'}
-                className={`of-seg-btn ${form.t3NoteBotSendMode === 'always' ? 'is-selected' : ''}`}
-                onClick={() => updateForm({ t3NoteBotSendMode: 'always' })}
-              >
-                Every Dictation
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.t3NoteBotSendMode === 'trigger'}
-                className={`of-seg-btn ${form.t3NoteBotSendMode === 'trigger' ? 'is-selected' : ''}`}
-                onClick={() => updateForm({ t3NoteBotSendMode: 'trigger' })}
-              >
-                Trigger Prefix
-              </button>
-            </div>
-          </div>
-
-          {form.t3NoteBotSendMode === 'trigger' && (
-            <div className="of-field-block">
-              <label htmlFor={`${baseId}-t3bot-prefix`} className="of-field-label">
-                Note Trigger Prefix
-              </label>
-              <input
-                id={`${baseId}-t3bot-prefix`}
-                type="text"
-                value={form.t3NoteBotTriggerPrefix}
-                placeholder="note:"
-                autoComplete="off"
-                spellCheck={false}
-                className="of-input"
-                onChange={(event) => updateForm({ t3NoteBotTriggerPrefix: event.target.value })}
-              />
-              <p className="of-hint">
-                Only dictations starting with <code>{form.t3NoteBotTriggerPrefix.trim() || 'note:'}</code> will be forwarded to T3 Note Bot.
-              </p>
-            </div>
-          )}
-
-          <div className="of-subsection">
-            <ToggleSwitch
-              id={`${baseId}-t3bot-metadata`}
-              checked={form.t3NoteBotIncludeMetadata}
-              disabled={!form.t3NoteBotEnabled}
-              label="Auto-attach active app &amp; context metadata"
-              description="Includes source app name, window title, raw transcript, and timestamp in the T3 payload."
-              onChange={(checked) => updateForm({ t3NoteBotIncludeMetadata: checked })}
-            />
-          </div>
-
-          {form.t3NoteBotEnabled && !form.t3NoteBotWebhookUrl.trim() && (
-            <div className="of-callout-warn" role="alert">
-              T3 Note Bot is enabled, but no webhook URL is configured yet.
-            </div>
-          )}
-        </section>
-
-        {/* Section 3: Hotkey Selection */}
-        <section className="of-card" aria-labelledby={`${baseId}-hotkey-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconKeyboard />
-            </div>
-            <div>
-              <h3 id={`${baseId}-hotkey-heading`} className="of-card-title">
-                Dictation Hotkeys
-              </h3>
-              <p className="of-card-subtitle">
-                Configure your primary dictation trigger, quick T3 note shortcut, call recording, and cancel key.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-hotkey-bar">
-            <div className="of-hotkey-current">
-              <span className="of-field-label">Current Shortcut</span>
-              <kbd className="of-kbd">{formatHotkeyDisplay(form.hotkey)}</kbd>
-            </div>
-            <div className="of-hotkey-actions">
-              <button
-                type="button"
-                className={`of-btn-secondary ${recordingTarget === 'primary' ? 'is-recording' : ''}`}
-                onClick={() =>
-                  setRecordingTarget((prev) => (prev === 'primary' ? null : 'primary'))
-                }
-              >
-                {recordingTarget === 'primary'
-                  ? 'Press shortcut (Esc to cancel)…'
-                  : 'Record Custom Shortcut'}
-              </button>
-              {form.hotkey !== DEFAULT_SETTINGS.hotkey && (
-                <button
-                  type="button"
-                  className="of-btn-ghost"
-                  onClick={() => updateForm({ hotkey: DEFAULT_SETTINGS.hotkey })}
-                >
-                  Reset
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="of-preset-grid" role="radiogroup" aria-label="Hotkey presets">
-            {HOTKEY_PRESETS.map((preset) => {
-              const active = form.hotkey === preset.value;
-              return (
-                <button
-                  key={preset.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`of-preset-chip ${active ? 'is-selected' : ''}`}
-                  onClick={() => {
-                    setRecordingTarget(null);
-                    updateForm({ hotkey: preset.value });
-                  }}
-                >
-                  <span className="of-preset-label">{preset.label}</span>
-                  <span className="of-preset-hint">{preset.hint}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="of-segmented-row">
-            <div>
-              <span className="of-toggle-label">Activation Mode</span>
-              <p className="of-toggle-desc">
-                Hold for quick phrases, or tap once to start and tap again to finish.
-              </p>
-            </div>
-            <div className="of-segmented" role="radiogroup" aria-label="Hotkey activation mode">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.hotkeyMode === 'hold'}
-                className={`of-seg-btn ${form.hotkeyMode === 'hold' ? 'is-selected' : ''}`}
-                onClick={() => updateForm({ hotkeyMode: 'hold' })}
-              >
-                Push-to-Talk
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.hotkeyMode === 'toggle'}
-                className={`of-seg-btn ${form.hotkeyMode === 'toggle' ? 'is-selected' : ''}`}
-                onClick={() => updateForm({ hotkeyMode: 'toggle' })}
-              >
-                Tap to Toggle
-              </button>
-            </div>
-          </div>
-
-          <div className="of-subsection of-secondary-hotkeys">
-            {SECONDARY_HOTKEYS.map((item) => {
-              const currentValue = form[item.field];
-              const isRecording = recordingTarget === item.target;
-
-              return (
-                <div key={item.target} className="of-hotkey-subrow">
-                  <div className="of-hotkey-subcopy">
-                    <span className="of-toggle-label">{item.label}</span>
-                    <p className="of-toggle-desc">{item.description}</p>
-                  </div>
-                  <div className="of-hotkey-actions">
-                    <kbd className="of-kbd">
-                      {currentValue ? formatHotkeyDisplay(currentValue) : 'Not set'}
-                    </kbd>
-                    <button
-                      type="button"
-                      className={`of-btn-secondary ${isRecording ? 'is-recording' : ''}`}
-                      onClick={() =>
-                        setRecordingTarget((prev) => (prev === item.target ? null : item.target))
-                      }
-                    >
-                      {isRecording ? 'Press keys (Esc to cancel)…' : item.buttonLabel}
-                    </button>
-                    {!currentValue ? (
-                      <button
-                        type="button"
-                        className="of-mini-chip"
-                        onClick={() => {
-                          setRecordingTarget(null);
-                          updateForm({ [item.field]: item.recommendedHint });
-                        }}
-                      >
-                        Use {formatHotkeyDisplay(item.recommendedHint)}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="of-btn-ghost"
-                        onClick={() => updateForm({ [item.field]: '' })}
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-
-            <div className="of-hotkey-subrow">
-              <div className="of-hotkey-subcopy">
-                <span className="of-toggle-label">Cancel Dictation Key</span>
-                <p className="of-toggle-desc">
-                  Immediately discard the active recording without pasting or saving.
-                </p>
-              </div>
-              <div className="of-hotkey-actions">
-                <kbd className="of-kbd">{formatHotkeyDisplay(form.cancelHotkey)}</kbd>
-                {CANCEL_KEY_PRESETS.map((preset) => (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    className={`of-mini-chip ${form.cancelHotkey === preset.value ? 'is-selected' : ''}`}
-                    onClick={() => {
-                      setRecordingTarget(null);
-                      updateForm({ cancelHotkey: preset.value });
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className={`of-btn-secondary ${recordingTarget === 'cancel' ? 'is-recording' : ''}`}
-                  onClick={() =>
-                    setRecordingTarget((prev) => (prev === 'cancel' ? null : 'cancel'))
-                  }
-                >
-                  {recordingTarget === 'cancel'
-                    ? 'Press key (Esc to cancel)…'
-                    : 'Set Cancel Key'}
-                </button>
-              </div>
-            </div>
-
-            {hotkeyConflicts.length > 0 && (
-              <div className="of-callout-warn" role="alert">
-                {hotkeyConflicts.map((msg) => (
-                  <div key={msg}>{msg}</div>
-                ))}
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Section 3b: MX Keys & MX Mouse Shortcuts */}
-        <section className="of-card" aria-labelledby={`${baseId}-mx-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconMouse />
-            </div>
-            <div>
-              <h3 id={`${baseId}-mx-heading`} className="of-card-title">
-                MX Keys &amp; MX Mouse Shortcuts
-              </h3>
-              <p className="of-card-subtitle">
-                Tailor keyboard presets and Logitech MX Master thumb buttons for effortless hands-on dictation.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-segmented-row" style={{ borderTop: 'none', paddingTop: 0 }}>
-            <div>
-              <span className="of-toggle-label">Keyboard Preset</span>
-              <p className="of-toggle-desc">
-                Choose your hardware layout to apply the most ergonomic hold-to-talk trigger.
-              </p>
-            </div>
-            <div className="of-segmented" role="radiogroup" aria-label="Keyboard hardware preset">
-              {KEYBOARD_PRESET_OPTIONS.map((preset) => {
-                const selected = form.keyboardPreset === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-seg-btn ${selected ? 'is-selected' : ''}`}
-                    onClick={() => {
-                      setRecordingTarget(null);
-                      updateForm({
-                        keyboardPreset: preset.id,
-                        ...(preset.recommendedHotkey ? { hotkey: preset.recommendedHotkey } : {}),
-                      });
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="of-subsection">
-            <span className="of-field-label">MX Mouse Dictation Button</span>
-            <p className="of-toggle-desc" style={{ marginBottom: 10 }}>
-              Hold a side or middle mouse button to dictate alongside your keyboard shortcut.
-            </p>
-            <div className="of-chip-row" role="radiogroup" aria-label="MX Mouse dictation button">
-              {MOUSE_BUTTON_OPTIONS.map((option) => {
-                const selected = form.mouseButton === option.value;
-                return (
-                  <button
-                    key={option.value || 'none'}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
-                    onClick={() => updateForm({ mouseButton: option.value })}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="of-subsection">
-            <span className="of-field-label">MX Mouse Send / Enter Button</span>
-            <p className="of-toggle-desc" style={{ marginBottom: 10 }}>
-              Optionally tap your forward thumb button to press Enter and send right after speaking.
-            </p>
-            <div className="of-chip-row" role="radiogroup" aria-label="MX Mouse send button">
-              {MOUSE_SEND_OPTIONS.map((option) => {
-                const selected = form.mouseSendButton === option.value;
-                return (
-                  <button
-                    key={option.value || 'none'}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-mini-chip ${selected ? 'is-selected' : ''}`}
-                    onClick={() => updateForm({ mouseSendButton: option.value })}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-
-        {/* Section 3c: Transcription Notch */}
-        <section className="of-card" aria-labelledby={`${baseId}-notch-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconNotch />
-            </div>
-            <div>
-              <h3 id={`${baseId}-notch-heading`} className="of-card-title">
-                Transcription Notch
-              </h3>
-              <p className="of-card-subtitle">
-                Choose where the live listening waveform and text checker appear while you dictate.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-preset-grid" role="radiogroup" aria-label="Transcription notch position">
-            {OVERLAY_POSITION_OPTIONS.map((option) => {
-              const selected = form.overlayPosition === option.value;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={`of-preset-chip ${selected ? 'is-selected' : ''}`}
-                  onClick={() => updateForm({ overlayPosition: option.value })}
-                >
-                  <span className="of-preset-label">{option.label}</span>
-                  <span className="of-preset-hint">{option.hint}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="of-segmented-row">
-            <div>
-              <span className="of-toggle-label">Notch Style</span>
-              <p className="of-toggle-desc">
-                Extend seamlessly from the MacBook camera notch or float as a rounded pill.
-              </p>
-            </div>
-            <div className="of-segmented" role="radiogroup" aria-label="Transcription notch style">
-              {NOTCH_STYLE_OPTIONS.map((option) => {
-                const selected = form.notchStyle === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`of-seg-btn ${selected ? 'is-selected' : ''}`}
-                    onClick={() => updateForm({ notchStyle: option.value })}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-
-        {/* Section 4: Auto-Paste & Clipboard */}
-        <section className="of-card" aria-labelledby={`${baseId}-paste-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconClipboard />
-            </div>
-            <div>
-              <h3 id={`${baseId}-paste-heading`} className="of-card-title">
-                Output &amp; Auto-Paste
-              </h3>
-              <p className="of-card-subtitle">
-                Control how completed transcriptions are inserted into your active application.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-toggle-stack">
+        {/* Collapsed Advanced Section (Hidden by default — zero clutter!) */}
+        <details className="of-advanced-details" open={form.tone === 'custom' ? true : undefined}>
+          <summary className="of-advanced-summary">Advanced</summary>
+          <div className="of-advanced-body">
             <ToggleSwitch
               id={`${baseId}-autopaste`}
               checked={form.autoPaste}
               label="Auto-paste into active app"
-              description="Automatically inserts transcribed text at your cursor. When disabled, text is copied to your clipboard instead."
+              description="Inserts text right at your cursor when you finish talking."
               onChange={(checked) => updateForm({ autoPaste: checked })}
             />
 
@@ -2726,130 +2776,201 @@ export function SettingsView({
               id={`${baseId}-restore-clip`}
               checked={form.restoreClipboard}
               disabled={!form.autoPaste}
-              label="Restore previous clipboard contents"
-              description="Restores whatever was on your clipboard before dictation right after auto-pasting."
+              label="Restore clipboard after pasting"
+              description="Puts your previous clipboard text back after auto-pasting."
               onChange={(checked) => updateForm({ restoreClipboard: checked })}
             />
-          </div>
-        </section>
 
-        {/* Section 5: Tone & Writing Style */}
-        <section className="of-card" aria-labelledby={`${baseId}-tone-heading`}>
-          <div className="of-card-header">
-            <div className="of-card-icon">
-              <IconSparkles />
-            </div>
-            <div>
-              <h3 id={`${baseId}-tone-heading`} className="of-card-title">
-                Tone &amp; Writing Style
-              </h3>
-              <p className="of-card-subtitle">
-                Choose how Open Flow cleans up filler words, grammar, and phrasing.
-              </p>
-            </div>
-          </div>
-
-          <div className="of-tone-grid" role="radiogroup" aria-label="Tone and writing style">
-            {TONE_OPTIONS.map((option) => {
-              const selected = form.tone === option.id;
-              return (
+            <div className="of-adv-block">
+              <span className="of-field-label">Activation Mode</span>
+              <div className="of-segmented" role="radiogroup" aria-label="Hotkey activation mode">
                 <button
-                  key={option.id}
                   type="button"
                   role="radio"
-                  aria-checked={selected}
-                  className={`of-tone-card ${selected ? 'is-selected' : ''}`}
-                  onClick={() => updateForm({ tone: option.id })}
+                  aria-checked={form.hotkeyMode === 'hold'}
+                  className={`of-seg-btn${form.hotkeyMode === 'hold' ? ' is-selected' : ''}`}
+                  onClick={() => updateForm({ hotkeyMode: 'hold' })}
                 >
-                  <div className="of-tone-card-top">
-                    <span className="of-tone-name">{option.label}</span>
-                    {selected && (
-                      <span className="of-tone-check">
-                        <IconCheck />
-                      </span>
-                    )}
-                  </div>
-                  <p className="of-tone-desc">{option.summary}</p>
+                  Hold to Talk
                 </button>
-              );
-            })}
-          </div>
-
-          {form.tone === 'custom' && (
-            <div className="of-custom-tone">
-              <label htmlFor={`${baseId}-custom-tone`} className="of-field-label">
-                Custom Style Instructions
-              </label>
-              <textarea
-                id={`${baseId}-custom-tone`}
-                rows={3}
-                maxLength={600}
-                value={form.customTonePrompt}
-                placeholder="Example: Format as concise bullet points in British English with no emojis."
-                className="of-textarea"
-                onChange={(event) => updateForm({ customTonePrompt: event.target.value })}
-              />
-              <div className="of-textarea-meta">
-                <span>Applied as formatting instructions after speech transcription.</span>
-                <span>{form.customTonePrompt.length}/600</span>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={form.hotkeyMode === 'toggle'}
+                  className={`of-seg-btn${form.hotkeyMode === 'toggle' ? ' is-selected' : ''}`}
+                  onClick={() => updateForm({ hotkeyMode: 'toggle' })}
+                >
+                  Tap to Toggle
+                </button>
               </div>
             </div>
-          )}
 
-          <div className="of-preview-box">
-            <div className="of-preview-col">
-              <span className="of-preview-label">Spoken</span>
-              <p className="of-preview-text is-raw">“{SAMPLE_RAW_DICTATION}”</p>
+            <div className="of-adv-block">
+              <span className="of-field-label">Manual Shortcut Selection</span>
+              <div className="of-chip-row" role="radiogroup" aria-label="Manual keyboard shortcut">
+                {MANUAL_SHORTCUT_FALLBACKS.map((item) => {
+                  const selected = form.hotkey === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`of-mini-chip${selected ? ' is-selected' : ''}`}
+                      onClick={() => updateForm({ hotkey: item.value })}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="of-preview-col">
-              <span className="of-preview-label">{activeToneMeta.label} Output</span>
-              <p className="of-preview-text">“{activeToneMeta.sampleOutput}”</p>
+
+            <div className="of-adv-block">
+              <span className="of-field-label">Manual Mouse Button Selection</span>
+              <div className="of-chip-row" role="radiogroup" aria-label="MX Mouse dictation button">
+                {MOUSE_BUTTON_OPTIONS.map((opt) => {
+                  const selected = form.mouseButton === opt.value;
+                  return (
+                    <button
+                      key={opt.value || 'none'}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`of-mini-chip${selected ? ' is-selected' : ''}`}
+                      onClick={() => applyMouseTalkButton(opt.value, false)}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="of-adv-block">
+              <span className="of-field-label">Writing Style</span>
+              <div className="of-chip-row" role="radiogroup" aria-label="Tone and writing style">
+                {TONE_OPTIONS.map((opt) => {
+                  const selected = form.tone === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`of-mini-chip${selected ? ' is-selected' : ''}`}
+                      onClick={() => updateForm({ tone: opt.id })}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {form.tone === 'custom' ? (
+                <div className="of-adv-field">
+                  <label htmlFor={`${baseId}-custom-tone`} className="of-field-label">
+                    Custom Style Instructions
+                  </label>
+                  <textarea
+                    id={`${baseId}-custom-tone`}
+                    rows={3}
+                    maxLength={600}
+                    value={form.customTonePrompt}
+                    placeholder="Example: Short bullet points in plain English."
+                    className="of-textarea"
+                    onChange={(event) => updateForm({ customTonePrompt: event.target.value })}
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            <div className="of-adv-block">
+              <ToggleSwitch
+                id={`${baseId}-t3bot-enabled`}
+                checked={form.t3NoteBotEnabled}
+                label="T3 Note Bot Webhook"
+                description="Send voice notes to your T3 webhook URL."
+                onChange={(checked) => updateForm({ t3NoteBotEnabled: checked })}
+              />
+              {form.t3NoteBotEnabled ? (
+                <div className="of-adv-field">
+                  <label htmlFor={`${baseId}-t3bot-url`} className="of-field-label">
+                    Webhook URL
+                  </label>
+                  <div className="of-input-group">
+                    <input
+                      id={`${baseId}-t3bot-url`}
+                      type="url"
+                      value={form.t3NoteBotWebhookUrl}
+                      placeholder="https://your-webhook.example.com/notes"
+                      className="of-input"
+                      onChange={(event) => updateForm({ t3NoteBotWebhookUrl: event.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="of-btn-secondary"
+                      disabled={webhookTest.status === 'testing' || !form.t3NoteBotWebhookUrl.trim()}
+                      onClick={() => void handleTestWebhook()}
+                    >
+                      {webhookTest.status === 'testing' ? 'Testing…' : 'Test'}
+                    </button>
+                  </div>
+                  {webhookTest.message ? (
+                    <p
+                      className={`of-hint ${
+                        webhookTest.status === 'ok'
+                          ? 'of-hint-ok'
+                          : webhookTest.status === 'error'
+                            ? 'of-hint-error'
+                            : ''
+                      }`}
+                    >
+                      {webhookTest.message}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
-        </section>
-      </div>
+        </details>
 
-      <footer className="of-settings-footer">
-        <button
-          type="button"
-          className="of-btn-ghost"
-          disabled={saving || settingsEqual(form, DEFAULT_SETTINGS)}
-          onClick={() => {
-            setKeyTests(INITIAL_KEY_TESTS);
-            setWebhookTest({ status: 'idle' });
-            setRecordingTarget(null);
-            updateForm(DEFAULT_SETTINGS);
-          }}
-        >
-          Reset to Defaults
-        </button>
-
-        <div className="of-footer-right">
-          {isDirty && (
+        {/* Clean Minimal Footer */}
+        <footer className="of-settings-footer">
+          <div className="of-footer-left">
             <button
               type="button"
-              className="of-btn-secondary"
-              disabled={saving}
+              className="of-btn-ghost"
+              disabled={saving || settingsEqual(form, DEFAULT_SETTINGS)}
               onClick={() => {
-                setSaveBanner(null);
+                setKeyTests(INITIAL_KEY_TESTS);
+                setWebhookTest({ status: 'idle' });
                 setRecordingTarget(null);
-                setForm(savedSnapshot);
-                onChange?.(savedSnapshot);
+                updateForm(DEFAULT_SETTINGS);
               }}
             >
-              Discard
+              Reset
             </button>
-          )}
+            {saveBanner ? (
+              <span
+                role="status"
+                className={`of-status-text${saveBanner.kind === 'error' ? ' is-error' : ''}`}
+              >
+                {saveBanner.text}
+              </span>
+            ) : null}
+          </div>
+
           <button
             type="button"
-            className="of-btn-primary"
+            className="of-btn-mint"
             disabled={saving || !isDirty}
             onClick={() => void handleSave()}
           >
             {saving ? 'Saving…' : 'Save Settings'}
           </button>
-        </div>
-      </footer>
+        </footer>
+      </div>
     </div>
   );
 }
@@ -2858,87 +2979,26 @@ export default SettingsView;
 
 const SETTINGS_STYLES = `
 .of-settings-root {
-  --of-bg: var(--hub-bg-surface-subtle, #f7f7fa);
-  --of-surface: var(--hub-bg-surface, #ffffff);
-  --of-surface-elevated: var(--hub-bg-surface-subtle, #f4f4f7);
-  --of-border: var(--hub-border-subtle, rgba(0, 0, 0, 0.085));
-  --of-border-strong: var(--hub-border-strong, rgba(0, 0, 0, 0.16));
-  --of-text: var(--hub-text-primary, #141418);
-  --of-text-muted: var(--hub-text-secondary, #5c5c66);
-  --of-accent: var(--hub-accent, #007aff);
-  --of-accent-hover: var(--hub-accent-hover, #0066dc);
-  --of-accent-soft: var(--hub-accent-soft, rgba(0, 122, 255, 0.11));
-  --of-accent-fg: var(--hub-accent-fg, #ffffff);
-  --of-success: #15803d;
-  --of-success-bg: rgba(21, 128, 61, 0.11);
-  --of-warn: #b45309;
-  --of-warn-bg: rgba(217, 119, 6, 0.12);
-  --of-danger: #b91c1c;
-  --of-danger-bg: rgba(220, 38, 38, 0.11);
+  --of-surface: var(--hub-bg-surface, #141413);
+  --of-surface-subtle: var(--hub-bg-surface-subtle, #1b1a16);
+  --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.055));
+  --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.08));
+  --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
+  --of-text: var(--hub-text-primary, #f4f4f2);
+  --of-muted: var(--hub-text-secondary, rgba(244, 244, 242, 0.62));
+  --of-subtle: var(--hub-text-tertiary, rgba(244, 244, 242, 0.38));
+  --of-mint: var(--hub-accent, #c2eae0);
+  --of-mint-hover: var(--hub-accent-hover, #d4f3eb);
+  --of-mint-soft: var(--hub-accent-soft, rgba(194, 234, 224, 0.12));
+  --of-mint-fg: var(--hub-accent-fg, #090802);
+  --of-go: var(--hub-status-ready, #2ce890);
+  --of-go-soft: rgba(44, 232, 144, 0.14);
+  --of-danger: var(--hub-danger, #f87171);
 
   color: var(--of-text);
-  font-family: var(--hub-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif);
+  font-family: var(--hub-font-sans, 'Geist', 'Inter', -apple-system, sans-serif);
   width: 100%;
   box-sizing: border-box;
-}
-
-@media (prefers-color-scheme: dark) {
-  .of-settings-root {
-    --of-bg: var(--hub-bg-canvas, #131316);
-    --of-surface: var(--hub-bg-surface, #1b1b1f);
-    --of-surface-elevated: var(--hub-bg-surface-subtle, #222227);
-    --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.09));
-    --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.18));
-    --of-text: var(--hub-text-primary, #f5f5f7);
-    --of-text-muted: var(--hub-text-secondary, #a1a1aa);
-    --of-accent: var(--hub-accent, #0a84ff);
-    --of-accent-hover: var(--hub-accent-hover, #3399ff);
-    --of-accent-soft: var(--hub-accent-soft, rgba(10, 132, 255, 0.18));
-    --of-success: #4ade80;
-    --of-success-bg: rgba(34, 197, 94, 0.14);
-    --of-warn: #fbbf24;
-    --of-warn-bg: rgba(245, 158, 11, 0.14);
-    --of-danger: #f87171;
-    --of-danger-bg: rgba(239, 68, 68, 0.15);
-  }
-}
-
-[data-theme="light"] .of-settings-root {
-  --of-bg: var(--hub-bg-surface-subtle, #f7f7fa);
-  --of-surface: var(--hub-bg-surface, #ffffff);
-  --of-surface-elevated: var(--hub-bg-surface-subtle, #f4f4f7);
-  --of-border: var(--hub-border-subtle, rgba(0, 0, 0, 0.085));
-  --of-border-strong: var(--hub-border-strong, rgba(0, 0, 0, 0.16));
-  --of-text: var(--hub-text-primary, #141418);
-  --of-text-muted: var(--hub-text-secondary, #5c5c66);
-  --of-accent: var(--hub-accent, #007aff);
-  --of-accent-hover: var(--hub-accent-hover, #0066dc);
-  --of-accent-soft: var(--hub-accent-soft, rgba(0, 122, 255, 0.11));
-  --of-success: #15803d;
-  --of-success-bg: rgba(21, 128, 61, 0.11);
-  --of-warn: #b45309;
-  --of-warn-bg: rgba(217, 119, 6, 0.12);
-  --of-danger: #b91c1c;
-  --of-danger-bg: rgba(220, 38, 38, 0.11);
-}
-
-[data-theme="dark"] .of-settings-root {
-  --of-bg: var(--hub-bg-canvas, #131316);
-  --of-surface: var(--hub-bg-surface, #1b1b1f);
-  --of-surface-elevated: var(--hub-bg-surface-subtle, #222227);
-  --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.09));
-  --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.18));
-  --of-text: var(--hub-text-primary, #f5f5f7);
-  --of-text-muted: var(--hub-text-secondary, #a1a1aa);
-  --of-accent: var(--hub-accent, #0a84ff);
-  --of-accent-hover: var(--hub-accent-hover, #3399ff);
-  --of-accent-soft: var(--hub-accent-soft, rgba(10, 132, 255, 0.18));
-  --of-success: #4ade80;
-  --of-success-bg: rgba(34, 197, 94, 0.14);
-  --of-warn: #fbbf24;
-  --of-warn-bg: rgba(245, 158, 11, 0.14);
-  --of-danger: #f87171;
-  --of-danger-bg: rgba(239, 68, 68, 0.15);
 }
 
 .of-settings-root *,
@@ -2947,498 +3007,298 @@ const SETTINGS_STYLES = `
   box-sizing: border-box;
 }
 
-.of-settings-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 16px;
-  margin-bottom: 18px;
-}
-
-.of-settings-title {
-  margin: 0;
-  font-size: 19px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-
-.of-settings-subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--of-text-muted);
-  line-height: 1.45;
-}
-
-.of-header-status {
-  flex-shrink: 0;
-}
-
-.of-status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 5px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 550;
-  border: 1px solid var(--of-border);
-}
-
-.of-status-pill.is-dirty {
-  background: var(--of-warn-bg);
-  border-color: rgba(245, 158, 11, 0.35);
-  color: var(--of-warn);
-}
-
-.of-status-pill.is-success {
-  background: var(--of-success-bg);
-  border-color: rgba(34, 197, 94, 0.35);
-  color: var(--of-success);
-}
-
-.of-status-pill.is-error {
-  background: var(--of-danger-bg);
-  border-color: rgba(239, 68, 68, 0.35);
-  color: var(--of-danger);
-}
-
-.of-settings-sections {
+.of-settings-stack {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
 }
 
 .of-card {
+  position: relative;
   background: var(--of-surface);
   border: 1px solid var(--of-border);
-  border-radius: 14px;
-  padding: 20px;
-  box-shadow: var(--hub-shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.04));
+  border-radius: 18px;
+  padding: 24px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.035);
 }
 
-.of-card-header {
+.of-sr-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.of-card-head {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 16px;
+  align-items: center;
+  gap: 13px;
 }
 
 .of-card-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: var(--of-accent-soft);
-  color: var(--of-accent);
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--of-mint-soft);
+  border: 1px solid rgba(194, 234, 224, 0.26);
+  color: var(--of-mint);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.of-card-head-copy {
+  flex: 1;
+  min-width: 0;
 }
 
 .of-card-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 16.5px;
+  font-weight: 540;
+  letter-spacing: -0.02em;
+  color: var(--of-text);
 }
 
 .of-card-subtitle {
   margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-}
-
-.of-subsection {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--of-border);
-}
-
-.of-subsection-header {
-  margin-bottom: 12px;
-}
-
-.of-field-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 14px;
-  margin-top: 14px;
-}
-
-.of-field-block {
-  margin-top: 12px;
-}
-
-.of-field-grid .of-field-block {
-  margin-top: 0;
-}
-
-.of-chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.of-provider-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 12px;
-}
-
-.of-provider-card {
-  background: var(--of-surface-elevated);
-  border: 1px solid var(--of-border);
-  border-radius: 11px;
-  padding: 15px;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-}
-
-.of-provider-card.is-selected {
-  border-color: var(--of-accent);
-  background: var(--of-accent-soft);
-}
-
-.of-provider-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.of-provider-select {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  background: none;
-  border: none;
-  padding: 0;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-}
-
-.of-radio-dot {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 1.5px solid var(--of-border-strong);
-  position: relative;
-}
-
-.of-radio-dot.is-selected {
-  border-color: var(--of-accent);
-}
-
-.of-radio-dot.is-selected::after {
-  content: '';
-  position: absolute;
-  inset: 3px;
-  border-radius: 50%;
-  background: var(--of-accent);
-}
-
-.of-provider-name {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.of-badge {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--of-border);
-  color: var(--of-text-muted);
-}
-
-.of-active-tag {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--of-accent);
-}
-
-.of-provider-desc {
-  margin: 0 0 12px;
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-  line-height: 1.4;
-}
-
-.of-field-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 550;
-  color: var(--of-text-muted);
-  margin-bottom: 6px;
-}
-
-.of-input-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.of-input,
-.of-textarea {
-  width: 100%;
-  background: var(--of-surface);
-  color: var(--of-text);
-  border: 1px solid var(--of-border-strong);
-  border-radius: 8px;
-  padding: 8px 10px;
+  font-family: var(--hub-font-body, 'Inter', sans-serif);
   font-size: 13px;
-  font-family: var(--hub-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  outline: none;
-  transition: border-color 0.15s ease;
+  color: var(--of-muted);
 }
 
-.of-textarea {
-  font-family: inherit;
-  resize: vertical;
-  line-height: 1.45;
-}
-
-.of-input:focus,
-.of-textarea:focus {
-  border-color: var(--of-accent);
-}
-
-.of-icon-btn,
-.of-btn-secondary,
-.of-btn-primary,
-.of-btn-ghost,
-.of-mini-chip {
-  border-radius: 8px;
-  font-size: 12.5px;
+.of-pill-ok {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--of-go-soft);
+  color: var(--of-go);
+  font-size: 12px;
   font-weight: 550;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
-  font-family: inherit;
 }
 
-.of-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  background: var(--of-surface);
-  color: var(--of-text-muted);
-  border: 1px solid var(--of-border-strong);
-}
-
-.of-icon-btn:hover {
-  color: var(--of-text);
-}
-
-.of-btn-secondary {
-  height: 34px;
-  padding: 0 12px;
-  flex-shrink: 0;
-  background: var(--of-surface);
-  color: var(--of-text);
-  border: 1px solid var(--of-border-strong);
-}
-
-.of-btn-secondary:hover:not(:disabled) {
-  background: var(--of-surface-elevated);
-}
-
-.of-btn-secondary.is-recording {
-  border-color: var(--of-warn);
-  background: var(--of-warn-bg);
-  color: var(--of-warn);
-}
-
-.of-mini-chip {
-  height: 28px;
-  padding: 0 9px;
-  font-size: 12px;
-  background: var(--of-surface-elevated);
-  color: var(--of-text-muted);
-  border: 1px solid var(--of-border);
-}
-
-.of-mini-chip:hover {
-  color: var(--of-text);
-  border-color: var(--of-border-strong);
-}
-
-.of-mini-chip.is-selected {
-  border-color: var(--of-accent);
-  background: var(--of-accent-soft);
-  color: var(--of-accent);
-}
-
-.of-btn-primary {
-  height: 36px;
-  padding: 0 16px;
-  background: var(--of-accent);
-  color: var(--of-accent-fg);
-  border: 1px solid transparent;
-}
-
-.of-btn-primary:hover:not(:disabled) {
-  background: var(--of-accent-hover);
-}
-
-.of-btn-ghost {
-  height: 34px;
-  padding: 0 10px;
-  background: transparent;
-  color: var(--of-text-muted);
-  border: 1px solid transparent;
-}
-
-.of-btn-ghost:hover:not(:disabled) {
-  color: var(--of-text);
-  background: var(--of-surface-elevated);
-}
-
-.of-settings-root button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.of-settings-root button:focus-visible {
-  outline: 2px solid var(--of-accent);
-  outline-offset: 2px;
-}
-
-.of-hint {
-  margin: 7px 0 0;
-  font-size: 12px;
-  color: var(--of-text-muted);
-}
-
-.of-hint-warn {
-  color: var(--of-warn);
-}
-
-.of-hint-ok {
-  color: var(--of-success);
-}
-
-.of-hint-error {
-  color: var(--of-danger);
-}
-
-.of-callout-warn {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--of-warn-bg);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  color: var(--of-warn);
-  font-size: 12.5px;
-}
-
-.of-hotkey-bar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  background: var(--of-surface-elevated);
-  border: 1px solid var(--of-border);
-  border-radius: 10px;
-  margin-bottom: 14px;
-}
-
-.of-hotkey-current {
+/* Microphone Select + Live Green Level Meter */
+.of-mic-select-row {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
-.of-hotkey-current .of-field-label {
-  margin: 0;
+.of-select {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0 14px;
+  border-radius: 11px;
+  border: 1px solid var(--of-border-strong);
+  background: var(--hub-bg-input, #0b0b09);
+  color: var(--of-text);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.of-select:focus {
+  border-color: var(--of-mint);
+  box-shadow: 0 0 0 3px var(--of-mint-soft);
+}
+
+.of-select option {
+  background: var(--hub-bg-surface, #141413);
+  color: var(--hub-text-primary, #f4f4f2);
+}
+
+.of-select--compact {
+  flex: 0 0 auto;
+  min-width: 210px;
+  height: 38px;
+  font-size: 13.5px;
+}
+
+.of-meter-box {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+  border-radius: 13px;
+  background: var(--hub-bg-input, #0b0b09);
+  border: 1px solid var(--of-border);
+}
+
+.of-meter-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.of-meter-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--of-muted);
+}
+
+.of-meter-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.of-meter-dot.is-live {
+  background: var(--of-go);
+  box-shadow: 0 0 9px rgba(44, 232, 144, 0.65);
+}
+
+.of-meter-bars {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 4px;
+  height: 16px;
+  align-items: stretch;
+}
+
+.of-meter-seg {
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  transition: background-color 65ms ease, box-shadow 65ms ease;
+}
+
+.of-meter-seg.is-lit {
+  background: var(--of-go);
+  box-shadow: 0 0 8px rgba(44, 232, 144, 0.45);
+}
+
+/* Press-Any-Key / Click-Any-Mouse Boxes */
+.of-bind-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 15px 18px;
+  border-radius: 13px;
+  background: var(--of-surface-subtle);
+  border: 1px solid var(--of-border);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.of-bind-box.is-recording {
+  border-color: var(--of-mint);
+  box-shadow: 0 0 0 3px var(--of-mint-soft);
+}
+
+.of-bind-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.of-bind-label {
+  font-size: 13.5px;
+  font-weight: 520;
+  color: var(--of-muted);
+}
+
+.of-bind-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .of-kbd {
-  display: inline-block;
-  padding: 4px 10px;
-  border-radius: 7px;
-  background: var(--of-surface);
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: var(--hub-bg-input, #0b0b09);
   border: 1px solid var(--of-border-strong);
-  font-family: var(--hub-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
+  font-size: 13px;
+  font-weight: 550;
   color: var(--of-text);
 }
 
-.of-hotkey-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.of-secondary-hotkeys {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.of-hotkey-subrow {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
+/* Choice Tiles (Floating Pill) */
+.of-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
-.of-hotkey-subcopy {
-  min-width: 220px;
-  flex: 1 1 240px;
-}
-
-.of-preset-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 10px;
-  margin-bottom: 16px;
-}
-
-.of-preset-chip {
+.of-choice-tile {
   text-align: left;
-  padding: 10px 12px;
-  border-radius: 9px;
+  padding: 15px 17px;
+  border-radius: 13px;
   border: 1px solid var(--of-border);
-  background: var(--of-surface-elevated);
+  background: var(--of-surface-subtle);
   color: var(--of-text);
-  cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+  cursor: pointer;
   font-family: inherit;
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
 
-.of-preset-chip:hover {
+.of-choice-tile:hover {
   border-color: var(--of-border-strong);
 }
 
-.of-preset-chip.is-selected {
-  border-color: var(--of-accent);
-  background: var(--of-accent-soft);
+.of-choice-tile.is-selected {
+  border-color: var(--of-mint);
+  background: var(--of-mint-soft);
 }
 
-.of-preset-label {
-  font-size: 13px;
-  font-weight: 600;
+.of-choice-title {
+  font-size: 14.5px;
+  font-weight: 560;
+  color: var(--of-text);
 }
 
-.of-preset-hint {
-  font-size: 11.5px;
-  color: var(--of-text-muted);
+.of-choice-sub {
+  font-size: 12.5px;
+  color: var(--of-muted);
 }
 
-.of-segmented-row {
+/* Rows & Segmented Controls */
+.of-row-between {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
   align-items: center;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 14px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-row-between--top {
+  padding-top: 0;
+  border-top: none;
+}
+
+.of-divider-top {
   padding-top: 14px;
   border-top: 1px solid var(--of-border);
 }
@@ -3446,35 +3306,209 @@ const SETTINGS_STYLES = `
 .of-segmented {
   display: inline-flex;
   padding: 3px;
-  border-radius: 9px;
-  background: var(--of-surface-elevated);
+  border-radius: 10px;
+  background: var(--hub-bg-input, #0b0b09);
   border: 1px solid var(--of-border);
 }
 
 .of-seg-btn {
-  padding: 6px 12px;
+  padding: 7px 13px;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
-  color: var(--of-text-muted);
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: pointer;
+  color: var(--of-muted);
   font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.of-seg-btn:hover {
+  color: var(--of-text);
 }
 
 .of-seg-btn.is-selected {
-  background: var(--of-surface);
-  color: var(--of-text);
-  box-shadow: var(--hub-shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.08));
+  background: var(--of-mint);
+  color: var(--of-mint-fg);
+  font-weight: 600;
 }
 
-.of-toggle-stack {
+/* Voice Engine Status & Keys */
+.of-local-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 15px;
+  border-radius: 11px;
+  background: var(--of-go-soft);
+  border: 1px solid rgba(44, 232, 144, 0.28);
+  color: var(--of-go);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.of-keys-stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
+.of-key-row {
+  padding: 13px 15px;
+  border-radius: 12px;
+  background: var(--of-surface-subtle);
+  border: 1px solid var(--of-border);
+}
+
+.of-key-row.is-active {
+  border-color: rgba(194, 234, 224, 0.35);
+}
+
+.of-field-label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 520;
+  color: var(--of-muted);
+  margin-bottom: 7px;
+}
+
+.of-input-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.of-input,
+.of-textarea {
+  width: 100%;
+  background: var(--hub-bg-input, #0b0b09);
+  color: var(--of-text);
+  border: 1px solid var(--of-border-strong);
+  border-radius: 9px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.of-textarea {
+  font-family: inherit;
+  resize: vertical;
+  line-height: 1.48;
+}
+
+.of-input:focus,
+.of-textarea:focus {
+  border-color: var(--of-mint);
+  box-shadow: 0 0 0 3px var(--of-mint-soft);
+}
+
+/* Buttons */
+.of-btn-mint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid var(--of-mint);
+  background: var(--of-mint);
+  color: var(--of-mint-fg);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 150ms ease, transform 120ms ease;
+}
+
+.of-btn-mint:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.of-btn-mint:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.of-btn-mint.is-recording {
+  background: var(--of-mint-soft);
+  color: var(--of-mint);
+}
+
+.of-btn-secondary {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--of-border-strong);
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--of-text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 520;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.of-btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.of-btn-secondary.is-recording {
+  border-color: var(--of-mint);
+  background: var(--of-mint-soft);
+  color: var(--of-mint);
+}
+
+.of-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--of-border-strong);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--of-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.of-icon-btn:hover {
+  color: var(--of-text);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.of-btn-ghost {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--of-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.of-btn-ghost:hover:not(:disabled) {
+  color: var(--of-text);
+  background: var(--of-surface-hover);
+}
+
+.of-settings-root button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Switches */
 .of-toggle-row {
   display: flex;
   justify-content: space-between;
@@ -3483,165 +3517,179 @@ const SETTINGS_STYLES = `
 }
 
 .of-toggle-row.is-disabled {
-  opacity: 0.55;
+  opacity: 0.5;
+}
+
+.of-toggle-copy {
+  flex: 1;
+  min-width: 0;
 }
 
 .of-toggle-label {
   display: block;
-  font-size: 13.5px;
-  font-weight: 550;
+  font-size: 14px;
+  font-weight: 520;
+  color: var(--of-text);
   cursor: pointer;
 }
 
 .of-toggle-desc {
   margin: 3px 0 0;
+  font-family: var(--hub-font-body, 'Inter', sans-serif);
   font-size: 12.5px;
-  color: var(--of-text-muted);
-  line-height: 1.4;
+  color: var(--of-muted);
 }
 
 .of-switch {
+  position: relative;
   width: 42px;
   height: 24px;
   border-radius: 999px;
   border: 1px solid var(--of-border-strong);
-  background: var(--of-surface-elevated);
-  padding: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 0;
   cursor: pointer;
   flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 160ms ease, border-color 160ms ease;
 }
 
 .of-switch.is-checked {
-  background: var(--of-accent);
-  border-color: var(--of-accent);
+  background: var(--of-mint);
+  border-color: var(--of-mint);
 }
 
 .of-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  transform: translateX(0);
-  transition: transform 0.15s ease;
+  border-radius: 999px;
+  background: #f4f4f2;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
 }
 
 .of-switch.is-checked .of-switch-thumb {
   transform: translateX(18px);
+  background: #090802;
 }
 
-.of-tone-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 10px;
-}
-
-.of-tone-card {
-  text-align: left;
-  padding: 12px 13px;
-  border-radius: 10px;
+/* Collapsed Advanced Section */
+.of-advanced-details {
+  border-radius: 14px;
+  background: var(--of-surface);
   border: 1px solid var(--of-border);
-  background: var(--of-surface-elevated);
-  color: var(--of-text);
-  cursor: pointer;
-  font-family: inherit;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  padding: 14px 20px;
 }
 
-.of-tone-card:hover {
+.of-advanced-summary {
+  font-size: 13.5px;
+  font-weight: 520;
+  color: var(--of-muted);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.of-advanced-summary:hover {
+  color: var(--of-text);
+}
+
+.of-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-adv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.of-adv-field {
+  margin-top: 8px;
+}
+
+.of-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.of-mini-chip {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface-subtle);
+  color: var(--of-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.of-mini-chip:hover {
+  color: var(--of-text);
   border-color: var(--of-border-strong);
 }
 
-.of-tone-card.is-selected {
-  border-color: var(--of-accent);
-  background: var(--of-accent-soft);
+.of-mini-chip.is-selected {
+  border-color: var(--of-mint);
+  background: var(--of-mint-soft);
+  color: var(--of-mint);
 }
 
-.of-tone-card-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 5px;
-}
-
-.of-tone-name {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.of-tone-check {
-  color: var(--of-accent);
-  display: inline-flex;
-}
-
-.of-tone-desc {
-  margin: 0;
+.of-hint {
+  margin: 7px 0 0;
   font-size: 12px;
-  color: var(--of-text-muted);
-  line-height: 1.4;
+  color: var(--of-muted);
 }
 
-.of-custom-tone {
-  margin-top: 14px;
+.of-hint-ok {
+  color: var(--of-go);
 }
 
-.of-textarea-meta {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 6px;
-  font-size: 11.5px;
-  color: var(--of-text-muted);
+.of-hint-error {
+  color: var(--of-danger);
 }
 
-.of-preview-box {
-  margin-top: 14px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: var(--of-surface-elevated);
-  border: 1px solid var(--of-border);
-}
-
-.of-preview-label {
-  display: block;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--of-text-muted);
-  margin-bottom: 4px;
-}
-
-.of-preview-text {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--of-text);
-  white-space: pre-line;
-}
-
-.of-preview-text.is-raw {
-  color: var(--of-text-muted);
-}
-
+/* Footer */
 .of-settings-footer {
-  margin-top: 20px;
-  padding-top: 16px;
-  border-top: 1px solid var(--of-border);
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.of-footer-left {
+  display: flex;
   align-items: center;
   gap: 12px;
 }
 
-.of-footer-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.of-status-text {
+  font-size: 12.5px;
+  font-weight: 520;
+  color: var(--of-go);
+}
+
+.of-status-text.is-error {
+  color: var(--of-danger);
+}
+
+@media (max-width: 640px) {
+  .of-two-col {
+    grid-template-columns: 1fr;
+  }
+
+  .of-card {
+    padding: 20px;
+  }
 }
 `;

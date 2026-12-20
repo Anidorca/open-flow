@@ -192,11 +192,12 @@ const MODIFIER_ALIASES: Record<string, string> = {
 
 const MODIFIER_ORDER = ['CommandOrControl', 'Control', 'Alt', 'AltGr', 'Shift', 'Super', 'Fn'];
 
-const CANONICAL_MODIFIER_SET = new Set<string>(MODIFIER_ORDER);
+const CANONICAL_MODIFIER_SET = new Set<string>(['Command', ...MODIFIER_ORDER]);
 
 /**
  * Triggers that require the native macOS input helper (`openflow-input-helper`) because
- * Electron's `globalShortcut` rejects mouse buttons, side-specific modifiers, `Fn`, and `CapsLock`.
+ * Electron's `globalShortcut` rejects standalone modifiers, mouse buttons, side-specific
+ * modifiers, `Fn`, and `CapsLock`.
  */
 const NATIVE_TRIGGER_KEY_ALIASES: Record<string, string> = {
   rightalt: 'RightAlt',
@@ -204,27 +205,37 @@ const NATIVE_TRIGGER_KEY_ALIASES: Record<string, string> = {
   rightoption: 'RightAlt',
   ralt: 'RightAlt',
   ropt: 'RightAlt',
+  altright: 'RightAlt',
   leftalt: 'LeftAlt',
   leftopt: 'LeftAlt',
   leftoption: 'LeftAlt',
   lalt: 'LeftAlt',
   lopt: 'LeftAlt',
-  rightctrl: 'RightCtrl',
-  rightcontrol: 'RightCtrl',
-  rctrl: 'RightCtrl',
-  leftctrl: 'LeftCtrl',
-  leftcontrol: 'LeftCtrl',
-  lctrl: 'LeftCtrl',
-  rightcmd: 'RightCmd',
-  rightcommand: 'RightCmd',
-  rcmd: 'RightCmd',
-  leftcmd: 'LeftCmd',
-  leftcommand: 'LeftCmd',
-  lcmd: 'LeftCmd',
+  altleft: 'LeftAlt',
+  rightctrl: 'RightControl',
+  rightcontrol: 'RightControl',
+  rctrl: 'RightControl',
+  controlright: 'RightControl',
+  leftctrl: 'LeftControl',
+  leftcontrol: 'LeftControl',
+  lctrl: 'LeftControl',
+  controlleft: 'LeftControl',
+  rightcmd: 'RightCommand',
+  rightcommand: 'RightCommand',
+  rcmd: 'RightCommand',
+  metaright: 'RightCommand',
+  commandright: 'RightCommand',
+  leftcmd: 'LeftCommand',
+  leftcommand: 'LeftCommand',
+  lcmd: 'LeftCommand',
+  metaleft: 'LeftCommand',
+  commandleft: 'LeftCommand',
   rightshift: 'RightShift',
   rshift: 'RightShift',
+  shiftright: 'RightShift',
   leftshift: 'LeftShift',
   lshift: 'LeftShift',
+  shiftleft: 'LeftShift',
   capslock: 'CapsLock',
   mousemiddle: 'MouseMiddle',
   mouse3: 'MouseMiddle',
@@ -341,8 +352,13 @@ export function normalizeAccelerator(rawAccelerator: string): string {
   }
 
   if (keys.length === 0) {
-    // Allow standalone 'Fn' and multi-modifier chords (e.g. 'Ctrl+Alt' / 'Control+Alt') as native triggers.
-    if (modifiers.size >= 2 || (modifiers.size === 1 && modifiers.has('Fn'))) {
+    // Allow any standalone modifier ('Control', 'Alt', 'Command', 'Shift', 'Fn', etc.)
+    // and multi-modifier chords (e.g. 'Ctrl+Alt' / 'Control+Alt') as native triggers.
+    if (modifiers.size === 1) {
+      const only = Array.from(modifiers)[0]!;
+      return only === 'CommandOrControl' ? 'Command' : only;
+    }
+    if (modifiers.size >= 2) {
       return MODIFIER_ORDER.filter((mod) => modifiers.has(mod)).join('+');
     }
     throw new Error(`Invalid accelerator "${rawAccelerator}": must include a non-modifier key.`);

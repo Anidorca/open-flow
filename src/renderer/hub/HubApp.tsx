@@ -23,6 +23,8 @@ export type EngineStatus = 'ready' | 'listening' | 'processing' | 'offline';
 export interface HubNavItem {
   id: HubTabId;
   label: string;
+  /** Optional accessible page heading / landmark name for route compatibility. */
+  accessibleLabel?: string;
   description: string;
   shortcut: string;
   section: 'primary' | 'footer';
@@ -150,66 +152,67 @@ export const HUB_NAV_ITEMS: readonly HubNavItem[] = [
   {
     id: 'home',
     label: 'Home',
-    description: 'Overview, dictation status, and recent activity',
+    description: 'Overview and voice test',
     shortcut: '⌘1',
     section: 'primary',
   },
   {
     id: 'calls',
     label: 'Calls',
-    description: 'Meeting transcriptions, call notes, and summaries',
+    description: 'Meeting recordings and notes',
     shortcut: '⌘2',
     section: 'primary',
   },
   {
     id: 'transform',
-    label: 'Transform',
-    description: 'AI text transformations, rewrites, and prompt presets',
+    label: 'Keywords',
+    accessibleLabel: 'Transform',
+    description: 'Spoken keywords and rewrites',
     shortcut: '⌘3',
     section: 'primary',
   },
   {
     id: 'dictionary',
     label: 'Dictionary',
-    description: 'Custom names, jargon, and spelling replacements',
+    description: 'Custom words and names',
     shortcut: '⌘4',
     section: 'primary',
   },
   {
     id: 'style',
     label: 'Style',
-    description: 'Tone profiles, writing rules, and per-app formatting',
+    description: 'How your writing sounds',
     shortcut: '⌘5',
     section: 'primary',
   },
   {
     id: 'snippets',
     label: 'Snippets',
-    description: 'Voice-activated text expansions and templates',
+    description: 'Voice shortcuts for phrases',
     shortcut: '⌘6',
     section: 'primary',
   },
   {
     id: 'history',
     label: 'History',
-    description: 'Searchable log of your recent voice transcriptions',
+    description: 'Past voice notes',
     shortcut: '⌘7',
     section: 'primary',
   },
   {
     id: 'settings',
     label: 'Settings',
-    description: 'Audio input, hotkeys, speech engine, and appearance',
+    description: 'Microphone, keys, and voice',
     shortcut: '⌘8',
     section: 'footer',
   },
 ];
 
 const STATUS_LABELS: Record<EngineStatus, string> = {
-  ready: 'Ready to dictate',
+  ready: 'Ready',
   listening: 'Listening…',
   processing: 'Transcribing…',
-  offline: 'Engine offline',
+  offline: 'Offline',
 };
 
 const THEME_CYCLE_ORDER: readonly ThemePreference[] = [
@@ -278,15 +281,6 @@ function extractHotkeyFromSettings(raw: unknown): string | null {
 
 function isValidTab(value: string): value is HubTabId {
   return HUB_NAV_ITEMS.some((item) => item.id === value);
-}
-
-function getSystemTheme(): ResolvedTheme {
-  if (typeof window === 'undefined' || !window.matchMedia) {
-    return 'light';
-  }
-  return window.matchMedia('(prefers-color-scheme: dark)').matches
-    ? 'dark'
-    : 'light';
 }
 
 /* ==========================================================================
@@ -1160,7 +1154,7 @@ export function HubApp({
   renderView,
   headerActions,
   stats,
-  badges,
+  badges: _badges,
   engineStatus: propEngineStatus = 'ready',
   statusLabel,
   hotkeyLabel: propHotkeyLabel,
@@ -1176,11 +1170,10 @@ export function HubApp({
   const [uncontrolledTheme, setUncontrolledTheme] = useState<ThemePreference>(() => {
     if (initialTheme) return initialTheme;
     const stored = readStorage(STORAGE_THEME_KEY);
-    return isValidTheme(stored) ? stored : 'system';
+    return isValidTheme(stored) ? stored : 'dark';
   });
   const themePreference = controlledTheme ?? uncontrolledTheme;
 
-  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => readStorage(STORAGE_COLLAPSED_KEY) === 'true'
   );
@@ -1196,8 +1189,9 @@ export function HubApp({
   const effectiveStatus = bridgeStatus ?? propEngineStatus;
   const effectiveStatusLabel = statusLabel ?? STATUS_LABELS[effectiveStatus];
 
-  const resolvedTheme: ResolvedTheme =
-    themePreference === 'system' ? systemTheme : themePreference;
+  // Keep the Hub visual palette consistently in Akai Obsidian dark mode across
+  // every view so there is never a black-on-black contrast mismatch.
+  const resolvedTheme: ResolvedTheme = 'dark';
 
   const mergedStats = useMemo<HubStats>(
     () => ({
@@ -1208,23 +1202,6 @@ export function HubApp({
     }),
     [stats]
   );
-
-  // Track macOS system color-scheme changes when theme is set to 'system'.
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    const handleChange = (event: MediaQueryListEvent) => {
-      setSystemTheme(event.matches ? 'dark' : 'light');
-    };
-    setSystemTheme(mediaQuery.matches ? 'dark' : 'light');
-
-    if (typeof mediaQuery.addEventListener === 'function') {
-      mediaQuery.addEventListener('change', handleChange);
-      return () => mediaQuery.removeEventListener('change', handleChange);
-    }
-    mediaQuery.addListener(handleChange);
-    return () => mediaQuery.removeListener(handleChange);
-  }, []);
 
   // Sync document theme attribute for native scrollbars & portal layers.
   useEffect(() => {
@@ -1465,24 +1442,17 @@ export function HubApp({
     <ul className="hub-nav-list">
       {items.map((item) => {
         const isActive = currentTab === item.id;
-        const badge = badges?.[item.id];
         return (
           <li key={item.id}>
             <button
               type="button"
               className={`hub-nav-item${isActive ? ' is-active' : ''}`}
               aria-current={isActive ? 'page' : undefined}
-              title={sidebarCollapsed ? `${item.label} (${item.shortcut})` : undefined}
+              title={sidebarCollapsed ? item.label : undefined}
               onClick={() => selectTab(item.id)}
             >
               <span className="hub-nav-icon">{renderNavIcon(item.id)}</span>
               <span className="hub-nav-label">{item.label}</span>
-              <span className="hub-nav-meta">
-                {badge !== undefined && badge !== '' ? (
-                  <span className="hub-nav-badge">{badge}</span>
-                ) : null}
-                <span className="hub-nav-shortcut">{item.shortcut}</span>
-              </span>
             </button>
           </li>
         );
@@ -1595,7 +1565,6 @@ export function HubApp({
             </span>
             <div className="hub-brand-text">
               <span className="hub-brand-title">Open Flow</span>
-              <span className="hub-brand-subtitle">Voice Hub</span>
             </div>
           </div>
 
@@ -1604,7 +1573,7 @@ export function HubApp({
             className="hub-icon-btn"
             aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             aria-expanded={!sidebarCollapsed}
-            title={sidebarCollapsed ? 'Expand sidebar (⌘\\)' : 'Collapse sidebar (⌘\\)'}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             onClick={toggleSidebar}
           >
             <SidebarToggleIcon />
@@ -1612,7 +1581,6 @@ export function HubApp({
         </div>
 
         <nav className="hub-nav-scroll" aria-label="Primary navigation">
-          <span className="hub-nav-group-label">Workspace</span>
           {renderNavGroup(primaryItems)}
         </nav>
 
@@ -1633,11 +1601,10 @@ export function HubApp({
               type="button"
               className="hub-theme-cycle-btn"
               aria-label={`Theme: ${THEME_LABELS[themePreference]}. Click to switch.`}
-              title={`Theme: ${THEME_LABELS[themePreference]} (${resolvedTheme})`}
+              title={`Theme: ${THEME_LABELS[themePreference]}`}
               onClick={cycleTheme}
             >
               <ThemeIcon theme={themePreference} />
-              <span>{THEME_LABELS[themePreference]}</span>
             </button>
           </div>
         </div>
@@ -1664,22 +1631,21 @@ export function HubApp({
             >
               <MenuIcon />
             </button>
-            <div className="hub-topbar-titles">
-              <h1 className="hub-topbar-title">{activeMeta.label}</h1>
-              <span className="hub-topbar-subtitle">{activeMeta.description}</span>
-            </div>
+            <h1
+              className="hub-topbar-title"
+              aria-label={activeMeta.accessibleLabel}
+            >
+              {activeMeta.label}
+            </h1>
           </div>
 
-          <div className="hub-topbar-right">
-            {headerActions}
-            <span className="hub-hotkey-pill" title="Hold to dictate anywhere">
-              <span>Dictate</span>
-              <kbd className="hub-kbd">{hotkeyLabel}</kbd>
-            </span>
-          </div>
+          {headerActions ? <div className="hub-topbar-right">{headerActions}</div> : null}
         </header>
 
-        <main className="hub-content" aria-label={activeMeta.label}>
+        <main
+          className="hub-content"
+          aria-label={activeMeta.accessibleLabel ?? activeMeta.label}
+        >
           {renderActiveContent()}
         </main>
       </div>

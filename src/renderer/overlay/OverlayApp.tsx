@@ -11,7 +11,9 @@ import { buildMilestoneSummary } from '../../shared/milestones';
 import {
   computeWaveformFromAnalyser,
   computeWaveformFromTimeDomain,
+  encodeWavBuffer,
   isAudioRecordingSupported,
+  mergeFloat32Chunks,
   resamplePcm,
 } from '../shared/audioRecorder';
 import './overlay.css';
@@ -101,6 +103,16 @@ interface OverlayPreloadBridge {
     sendChunk?: (chunk: AudioChunk) => void;
     listDevices?: () => Promise<unknown>;
   };
+  calls?: {
+    list?: (filter?: unknown) => Promise<unknown>;
+    transcribeChunk?: (input: {
+      callId: string;
+      audioBase64: string;
+      mimeType?: string;
+      speaker?: string;
+      durationMs?: number;
+    }) => Promise<unknown>;
+  };
   settings?: {
     get?: () => Promise<unknown>;
   };
@@ -114,6 +126,7 @@ interface OverlayPreloadBridge {
     onError?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onRecordingStart?: (cb: (payload: unknown) => void) => Unsubscribe | void;
     onRecordingStop?: (cb: (payload: unknown) => void) => Unsubscribe | void;
+    onCallUpdated?: (cb: (payload: unknown) => void) => Unsubscribe | void;
   };
   overlay?: {
     onStateChange?: (cb: (payload: unknown) => void) => Unsubscribe | void;
@@ -148,6 +161,7 @@ interface HydratedVisualSettings {
 
 interface HydratedAudioSettings {
   inputDeviceId?: string;
+  inputDeviceLabel?: string;
   noiseSuppression?: boolean;
   echoCancellation?: boolean;
   autoGainControl?: boolean;
@@ -169,6 +183,9 @@ const COPIED_FEEDBACK_MS = 1800;
 const DEFAULT_STATE: OverlayState = { status: 'listening' };
 const CAPTURE_SAMPLE_RATE = 16_000;
 const CAPTURE_SILENCE_RMS_THRESHOLD = 0.015;
+const CALL_CHUNK_INTERVAL_MS = 8_000;
+const CALL_SILENCE_PEAK_THRESHOLD = 0.004;
+const CALL_SILENCE_RMS_THRESHOLD = 0.0012;
 const OVERLAY_WORKLET_PROCESSOR_NAME = 'open-flow-overlay-pcm-capture';
 
 const OVERLAY_PCM_WORKLET_SOURCE = `
@@ -179,12 +196,22 @@ class OpenFlowOverlayPcmProcessor extends AudioWorkletProcessor {
     this._batchFrames = Math.max(128, opts.batchFrames || 1024);
     this._buffer = new Float32Array(this._batchFrames);
     this._offset = 0;
+    this.port.onmessage = (event) => {
+      if (event.data && event.data.type === 'flush') {
+        this._flush(true);
+      }
+    };
   }
 
-  _flush() {
-    if (this._offset === 0) return;
+  _flush(isFinal = false) {
+    if (this._offset === 0) {
+      if (isFinal) {
+        this.port.postMessage({ type: 'flushed' });
+      }
+      return;
+    }
     const chunk = this._buffer.slice(0, this._offset);
-    this.port.postMessage({ type: 'samples', samples: chunk }, [chunk.buffer]);
+    this.port.postMessage({ type: 'samples', samples: chunk, isFinal: Boolean(isFinal) }, [chunk.buffer]);
     this._offset = 0;
   }
 
@@ -215,7 +242,7 @@ class OpenFlowOverlayPcmProcessor extends AudioWorkletProcessor {
       this._offset += toCopy;
       readIdx += toCopy;
       if (this._offset >= this._batchFrames) {
-        this._flush();
+        this._flush(false);
       }
     }
     return true;
@@ -223,6 +250,16 @@ class OpenFlowOverlayPcmProcessor extends AudioWorkletProcessor {
 }
 registerProcessor('${OVERLAY_WORKLET_PROCESSOR_NAME}', OpenFlowOverlayPcmProcessor);
 `;
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const sliceSize = 8192;
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + sliceSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return typeof btoa === 'function' ? btoa(binary) : '';
+}
 
 function getAudioContextConstructor(): typeof AudioContext | undefined {
   const g = globalThis as typeof globalThis & {
@@ -249,7 +286,10 @@ function parseAudioSettingsPayload(raw: unknown): HydratedAudioSettings | null {
   if (!isRecord(raw) || !isRecord(raw.audio)) return null;
   const audio = raw.audio;
   const parsed: HydratedAudioSettings = {};
-  if (typeof audio.inputDeviceId === 'string') parsed.inputDeviceId = audio.inputDeviceId;
+  if (typeof audio.inputDeviceId === 'string') parsed.inputDeviceId = audio.inputDeviceId.trim();
+  if (typeof audio.inputDeviceLabel === 'string') {
+    parsed.inputDeviceLabel = audio.inputDeviceLabel.trim();
+  }
   if (typeof audio.noiseSuppression === 'boolean') parsed.noiseSuppression = audio.noiseSuppression;
   if (typeof audio.echoCancellation === 'boolean') parsed.echoCancellation = audio.echoCancellation;
   if (typeof audio.autoGainControl === 'boolean') parsed.autoGainControl = audio.autoGainControl;
@@ -831,7 +871,12 @@ export function OverlayApp({
   } | null>(null);
   const seenOutcomeKeyRef = useRef<string | null>(null);
   const seenTranscriptKeyRef = useRef<string | null>(null);
+  const selectedInputDeviceIdRef = useRef<string>('');
+  const selectedInputDeviceLabelRef = useRef<string>('');
+  const activeCallCaptureIdRef = useRef<string | null>(null);
   const audioSettingsRef = useRef<HydratedAudioSettings>({});
+  const audioSettingsHydratedRef = useRef<boolean>(false);
+  const initialSettingsHydrationRef = useRef<Promise<void> | null>(null);
   const barCountRef = useRef<number>(barCount);
   barCountRef.current = barCount;
 
@@ -1090,29 +1135,38 @@ export function OverlayApp({
     });
   }, []);
 
-  // Auto-hydrate overlay position & notch style from settings when uncontrolled.
+  // Auto-hydrate overlay visual & audio input device settings on mount and stay synced via onSettingsChanged.
   useEffect(() => {
     if (typeof window === 'undefined') {
-      return undefined;
-    }
-    if (
-      controlledPosition !== undefined &&
-      controlledNotchStyle !== undefined &&
-      controlledShowIdle !== undefined
-    ) {
       return undefined;
     }
 
     const win = window as unknown as WindowWithBridges;
     const cleanups: Unsubscribe[] = [];
+    const hydrationPromises: Promise<void>[] = [];
     let isMounted = true;
+    let receivedLiveSettingsUpdate = false;
 
-    const handleSettingsPayload = (payload: unknown) => {
+    const applySettingsPayload = (payload: unknown, isLiveUpdate: boolean) => {
       if (!isMounted) return;
+      if (isLiveUpdate) {
+        receivedLiveSettingsUpdate = true;
+      } else if (receivedLiveSettingsUpdate) {
+        return;
+      }
+
       const audioParsed = parseAudioSettingsPayload(payload);
       if (audioParsed) {
         audioSettingsRef.current = { ...audioSettingsRef.current, ...audioParsed };
+        if (typeof audioParsed.inputDeviceId === 'string') {
+          selectedInputDeviceIdRef.current = audioParsed.inputDeviceId;
+        }
+        if (typeof audioParsed.inputDeviceLabel === 'string') {
+          selectedInputDeviceLabelRef.current = audioParsed.inputDeviceLabel;
+        }
+        audioSettingsHydratedRef.current = true;
       }
+
       const parsed = parseSettingsPayload(payload);
       if (!parsed) return;
       if (parsed.position !== undefined) {
@@ -1126,32 +1180,51 @@ export function OverlayApp({
       }
     };
 
+    const handleLiveSettingsPayload = (payload: unknown) => {
+      applySettingsPayload(payload, true);
+    };
+
     const registerSettingsBridge = (bridge: OverlayPreloadBridge | undefined) => {
       if (!bridge) return;
 
-      const unsubDirect = bridge.onSettingsChanged?.(handleSettingsPayload);
+      const unsubDirect = bridge.onSettingsChanged?.(handleLiveSettingsPayload);
       if (typeof unsubDirect === 'function') cleanups.push(unsubDirect);
 
-      if (typeof bridge.on === 'function') {
+      let subscribedViaEvents = false;
+      if (typeof bridge.events?.onSettingsChanged === 'function') {
         try {
-          const unsubEvt = bridge.on('event:settings-changed', handleSettingsPayload);
+          const unsubEvt = bridge.events.onSettingsChanged(handleLiveSettingsPayload);
+          if (typeof unsubEvt === 'function') cleanups.push(unsubEvt);
+          subscribedViaEvents = true;
+        } catch {
+          // Fall back to raw bridge.on below.
+        }
+      }
+      if (!subscribedViaEvents && typeof bridge.on === 'function') {
+        try {
+          const unsubEvt = bridge.on(IPC_CHANNELS.EVENT_SETTINGS_CHANGED, handleLiveSettingsPayload);
           if (typeof unsubEvt === 'function') cleanups.push(unsubEvt);
         } catch {
           // Ignore unauthorized channel errors in partial mocks.
         }
-      } else if (bridge.events?.onSettingsChanged) {
-        const unsubEvt = bridge.events.onSettingsChanged(handleSettingsPayload);
-        if (typeof unsubEvt === 'function') cleanups.push(unsubEvt);
       }
 
       if (typeof bridge.settings?.get === 'function') {
-        void Promise.resolve(bridge.settings.get())
-          .then(handleSettingsPayload)
+        const p = Promise.resolve(bridge.settings.get())
+          .then((settings) => {
+            applySettingsPayload(settings, false);
+            audioSettingsHydratedRef.current = true;
+          })
           .catch(() => undefined);
+        hydrationPromises.push(p);
       } else if (typeof bridge.invoke === 'function') {
-        void Promise.resolve(bridge.invoke('settings:get'))
-          .then(handleSettingsPayload)
+        const p = Promise.resolve(bridge.invoke(IPC_CHANNELS.SETTINGS_GET))
+          .then((settings) => {
+            applySettingsPayload(settings, false);
+            audioSettingsHydratedRef.current = true;
+          })
           .catch(() => undefined);
+        hydrationPromises.push(p);
       }
     };
 
@@ -1160,15 +1233,18 @@ export function OverlayApp({
     registerSettingsBridge(win.openFlowOverlay);
     registerSettingsBridge(win.electronAPI);
 
+    initialSettingsHydrationRef.current =
+      hydrationPromises.length > 0 ? Promise.all(hydrationPromises).then(() => undefined) : null;
+
     const onCustomSettingsEvent = (event: Event) => {
       if (event instanceof CustomEvent) {
-        handleSettingsPayload(event.detail);
+        handleLiveSettingsPayload(event.detail);
       }
     };
     const onWindowSettingsMessage = (event: MessageEvent<unknown>) => {
       if (!isRecord(event.data)) return;
       if (event.data.type === 'open-flow:settings-changed') {
-        handleSettingsPayload(event.data.payload ?? event.data);
+        handleLiveSettingsPayload(event.data.payload ?? event.data);
       }
     };
 
@@ -1177,11 +1253,12 @@ export function OverlayApp({
 
     return () => {
       isMounted = false;
+      initialSettingsHydrationRef.current = null;
       cleanups.forEach((fn) => fn());
       window.removeEventListener('open-flow:settings-changed', onCustomSettingsEvent);
       window.removeEventListener('message', onWindowSettingsMessage);
     };
-  }, [controlledNotchStyle, controlledPosition, controlledShowIdle]);
+  }, []);
 
   // Subscribe to Electron preload bridges (`window.openflow`, etc.) and DOM events when uncontrolled.
   useEffect(() => {
@@ -1501,6 +1578,98 @@ export function OverlayApp({
     };
   }, [applyPatch, clearDoneTimer, clearOutcomeCard, controlledState, openOutcomeCard]);
 
+  // Shared microphone acquisition helper: tries exact saved deviceId first, falls back to
+  // label-matching via enumerateDevices() (handles file:// cross-origin Chromium deviceId
+  // hashing & USB replug for external mics like RODE NT-USB), then falls back to system default.
+  const acquireMicStream = useCallback(async (): Promise<MediaStream> => {
+    if (!audioSettingsHydratedRef.current && initialSettingsHydrationRef.current) {
+      await initialSettingsHydrationRef.current;
+    }
+
+    const audioPrefs = audioSettingsRef.current;
+    const rawSelectedDeviceId = selectedInputDeviceIdRef.current.trim();
+    const selectedDeviceId =
+      rawSelectedDeviceId.length > 0 && rawSelectedDeviceId !== 'default'
+        ? rawSelectedDeviceId
+        : '';
+    const selectedDeviceLabel = selectedInputDeviceLabelRef.current.trim();
+
+    const defaultAudioConstraints: MediaTrackConstraints = {
+      channelCount: 1,
+      echoCancellation: audioPrefs.echoCancellation ?? true,
+      noiseSuppression: audioPrefs.noiseSuppression ?? true,
+      autoGainControl: audioPrefs.autoGainControl ?? true,
+    };
+
+    if (!selectedDeviceId) {
+      return navigator.mediaDevices.getUserMedia({
+        audio: defaultAudioConstraints,
+        video: false,
+      });
+    }
+
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: { exact: selectedDeviceId },
+          ...defaultAudioConstraints,
+        },
+        video: false,
+      });
+    } catch (firstErr) {
+      const firstErrName =
+        firstErr && typeof firstErr === 'object' && 'name' in firstErr
+          ? String((firstErr as { name?: unknown }).name ?? '')
+          : '';
+      const isDeviceMismatch =
+        firstErrName === 'OverconstrainedError' ||
+        firstErrName === 'NotFoundError' ||
+        firstErrName === 'ConstraintNotSatisfiedError';
+
+      if (!isDeviceMismatch) {
+        throw firstErr;
+      }
+
+      if (
+        selectedDeviceLabel &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.mediaDevices?.enumerateDevices === 'function'
+      ) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const targetLower = selectedDeviceLabel.toLowerCase();
+          const audioInputs = devices.filter(
+            (d) => d.kind === 'audioinput' && typeof d.deviceId === 'string' && d.deviceId.length > 0,
+          );
+          const matched =
+            audioInputs.find((d) => d.label.trim().toLowerCase() === targetLower) ??
+            audioInputs.find(
+              (d) =>
+                d.label.trim().length > 0 &&
+                (d.label.toLowerCase().includes(targetLower) ||
+                  targetLower.includes(d.label.trim().toLowerCase())),
+            );
+          if (matched && matched.deviceId !== selectedDeviceId) {
+            return await navigator.mediaDevices.getUserMedia({
+              audio: {
+                deviceId: { exact: matched.deviceId },
+                ...defaultAudioConstraints,
+              },
+              video: false,
+            });
+          }
+        } catch {
+          // Fall through cleanly to system default mic below.
+        }
+      }
+
+      return navigator.mediaDevices.getUserMedia({
+        audio: defaultAudioConstraints,
+        video: false,
+      });
+    }
+  }, []);
+
   // Electron global audio capture: the Overlay window stays alive in the background,
   // so it captures 16kHz mono PCM on `event:recording-start`, streams chunks to main
   // via `audio:chunk`, drives the live 10-bar notch waveform, and releases the mic
@@ -1530,6 +1699,8 @@ export function OverlayApp({
     let isMounted = true;
     let captureSessionId = 0;
     let captureActive = false;
+    let flushingStop = false;
+    let flushStopTimer: number | null = null;
     let activeStream: MediaStream | null = null;
     let activeContext: AudioContext | null = null;
     let activeSource: MediaStreamAudioSourceNode | null = null;
@@ -1539,7 +1710,17 @@ export function OverlayApp({
     let activeSilentGain: GainNode | null = null;
     let activeWorkletBlobUrl: string | null = null;
 
+    const clearFlushStopTimer = () => {
+      if (flushStopTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(flushStopTimer);
+        flushStopTimer = null;
+      }
+    };
+
     const releaseAudioResources = () => {
+      clearFlushStopTimer();
+      flushingStop = false;
+
       if (activeWorklet) {
         try {
           activeWorklet.port.onmessage = null;
@@ -1616,7 +1797,29 @@ export function OverlayApp({
       }
     };
 
-    const stopCapture = () => {
+    const stopCapture = (flushWorklet = false) => {
+      if (flushWorklet && flushingStop) {
+        return;
+      }
+      if (flushWorklet && activeWorklet && captureActive && typeof window !== 'undefined') {
+        flushingStop = true;
+        captureActive = false;
+        const stopSession = captureSessionId;
+        clearFlushStopTimer();
+        flushStopTimer = window.setTimeout(() => {
+          flushStopTimer = null;
+          if (stopSession === captureSessionId) {
+            captureSessionId += 1;
+            releaseAudioResources();
+          }
+        }, 80);
+        try {
+          activeWorklet.port.postMessage({ type: 'flush' });
+          return;
+        } catch {
+          // Fall through to immediate release below.
+        }
+      }
       captureSessionId += 1;
       captureActive = false;
       releaseAudioResources();
@@ -1627,7 +1830,7 @@ export function OverlayApp({
         return;
       }
 
-      stopCapture();
+      stopCapture(false);
       captureActive = true;
       const sessionId = captureSessionId;
 
@@ -1637,51 +1840,16 @@ export function OverlayApp({
         return;
       }
 
-      const audioPrefs = audioSettingsRef.current;
-      const preferredDeviceId =
-        audioPrefs.inputDeviceId && audioPrefs.inputDeviceId !== 'default'
-          ? audioPrefs.inputDeviceId
-          : undefined;
-
-      const baseConstraints: MediaTrackConstraints = {
-        channelCount: 1,
-        echoCancellation: audioPrefs.echoCancellation ?? true,
-        noiseSuppression: audioPrefs.noiseSuppression ?? true,
-        autoGainControl: audioPrefs.autoGainControl ?? true,
-        ...(preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : {}),
-      };
-
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: baseConstraints,
-          video: false,
-        });
-      } catch (firstErr) {
-        if (preferredDeviceId) {
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: { channelCount: 1 },
-              video: false,
-            });
-          } catch (fallbackErr) {
-            if (isMounted && sessionId === captureSessionId) {
-              const message =
-                fallbackErr instanceof Error
-                  ? fallbackErr.message
-                  : 'Microphone access failed.';
-              applyPatch({ status: 'error', errorMessage: message });
-            }
-            return;
-          }
-        } else {
-          if (isMounted && sessionId === captureSessionId) {
-            const message =
-              firstErr instanceof Error ? firstErr.message : 'Microphone access failed.';
-            applyPatch({ status: 'error', errorMessage: message });
-          }
-          return;
+        stream = await acquireMicStream();
+      } catch (err) {
+        captureActive = false;
+        if (isMounted && sessionId === captureSessionId) {
+          const message = err instanceof Error ? err.message : 'Microphone access failed.';
+          applyPatch({ status: 'error', errorMessage: message });
         }
+        return;
       }
 
       if (!isMounted || sessionId !== captureSessionId) {
@@ -1714,7 +1882,18 @@ export function OverlayApp({
       }
 
       if (!isMounted || sessionId !== captureSessionId) {
-        releaseAudioResources();
+        if (activeContext === ctx) activeContext = null;
+        if (activeStream === stream) activeStream = null;
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => undefined);
+        }
         return;
       }
 
@@ -1737,7 +1916,7 @@ export function OverlayApp({
         const scratchFreq = new Uint8Array(analyser.frequencyBinCount);
         let sequence = 0;
 
-        const handleMonoSamples = (monoSamples: Float32Array) => {
+        const handleMonoSamples = (monoSamples: Float32Array, isFinal = false) => {
           if (!isMounted || sessionId !== captureSessionId || monoSamples.length === 0) {
             return;
           }
@@ -1773,7 +1952,7 @@ export function OverlayApp({
             durationMs: Math.max(1, Math.round((resampled.length / CAPTURE_SAMPLE_RATE) * 1000)),
             rmsLevel,
             isSpeech: rmsLevel >= CAPTURE_SILENCE_RMS_THRESHOLD,
-            isFinal: false,
+            isFinal,
           };
 
           try {
@@ -1782,11 +1961,13 @@ export function OverlayApp({
             // Ignore IPC send errors if window is tearing down.
           }
 
-          setInternalState((prev) =>
-            prev.status === 'listening'
-              ? { ...prev, level: visualLevel, levels: bars }
-              : prev,
-          );
+          if (!isFinal) {
+            setInternalState((prev) =>
+              prev.status === 'listening'
+                ? { ...prev, level: visualLevel, levels: bars }
+                : prev,
+            );
+          }
         };
 
         let attachedWorklet = false;
@@ -1804,7 +1985,33 @@ export function OverlayApp({
             await ctx.audioWorklet.addModule(workletUrl);
 
             if (!isMounted || sessionId !== captureSessionId) {
-              releaseAudioResources();
+              try {
+                URL.revokeObjectURL(workletUrl);
+              } catch {
+                // Ignore cleanup error.
+              }
+              if (activeWorkletBlobUrl === workletUrl) activeWorkletBlobUrl = null;
+              if (activeContext === ctx) {
+                releaseAudioResources();
+              } else {
+                try {
+                  source.disconnect();
+                  analyser.disconnect();
+                  silentGain.disconnect();
+                } catch {
+                  // Ignore disconnect errors.
+                }
+                for (const track of stream.getTracks()) {
+                  try {
+                    track.stop();
+                  } catch {
+                    // Ignore track stop errors.
+                  }
+                }
+                if (ctx.state !== 'closed') {
+                  void ctx.close().catch(() => undefined);
+                }
+              }
               return;
             }
 
@@ -1817,10 +2024,18 @@ export function OverlayApp({
             });
             workletNode.port.onmessage = (event: MessageEvent) => {
               const payload = event.data as
-                | { type?: string; samples?: Float32Array }
+                | { type?: string; samples?: Float32Array; isFinal?: boolean }
                 | undefined;
               if (payload?.type === 'samples' && payload.samples instanceof Float32Array) {
-                handleMonoSamples(payload.samples);
+                const isFinal = Boolean(payload.isFinal);
+                handleMonoSamples(payload.samples, isFinal);
+                if (isFinal && sessionId === captureSessionId) {
+                  captureSessionId += 1;
+                  releaseAudioResources();
+                }
+              } else if (payload?.type === 'flushed' && sessionId === captureSessionId) {
+                captureSessionId += 1;
+                releaseAudioResources();
               }
             };
             source.connect(workletNode);
@@ -1844,7 +2059,7 @@ export function OverlayApp({
           processor.onaudioprocess = (event: AudioProcessingEvent) => {
             if (!isMounted || sessionId !== captureSessionId) return;
             const ch0 = event.inputBuffer.getChannelData(0);
-            handleMonoSamples(new Float32Array(ch0));
+            handleMonoSamples(new Float32Array(ch0), false);
           };
           source.connect(processor);
           processor.connect(silentGain);
@@ -1864,12 +2079,13 @@ export function OverlayApp({
     const onRecordingStart = () => {
       void startCapture();
     };
-    const onRecordingStop = () => {
-      stopCapture();
+    const onRecordingStop = (payload: unknown) => {
+      const reason = isRecord(payload) ? payload.reason : undefined;
+      stopCapture(reason !== 'cancelled');
     };
     const onStateChanged = (payload: unknown) => {
-      if (isRecord(payload) && payload.isRecording === false && captureActive) {
-        stopCapture();
+      if (isRecord(payload) && payload.isRecording === false && (captureActive || flushingStop)) {
+        stopCapture(true);
       }
     };
 
@@ -1896,9 +2112,468 @@ export function OverlayApp({
     return () => {
       isMounted = false;
       cleanups.forEach((fn) => fn());
-      stopCapture();
+      stopCapture(false);
     };
-  }, [applyPatch, controlledState]);
+  }, [acquireMicStream, applyPatch, controlledState]);
+
+  // Electron background auto-call mic capture: lives in the always-alive Overlay window so
+  // auto-detected calls record & transcribe 8-second 16kHz mono WAV chunks even when the Hub
+  // window is closed or on another tab. Guarded strictly to real Electron (not webShim/jsdom/controlled).
+  useEffect(() => {
+    if (controlledState !== undefined || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const win = window as unknown as WindowWithBridges;
+    const bridge = win.openflow;
+    if (!bridge || bridge.isWebShim === true) {
+      return undefined;
+    }
+
+    const transcribeCallChunk =
+      typeof bridge.calls?.transcribeChunk === 'function'
+        ? (input: {
+            callId: string;
+            audioBase64: string;
+            mimeType: string;
+            speaker: string;
+            durationMs: number;
+          }) => bridge.calls!.transcribeChunk!(input)
+        : typeof bridge.invoke === 'function'
+          ? (input: {
+              callId: string;
+              audioBase64: string;
+              mimeType: string;
+              speaker: string;
+              durationMs: number;
+            }) => bridge.invoke!(IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK, input)
+          : null;
+
+    if (!transcribeCallChunk) {
+      return undefined;
+    }
+
+    let isMounted = true;
+    let callCaptureSessionSeq = 0;
+    let callStream: MediaStream | null = null;
+    let callContext: AudioContext | null = null;
+    let callSource: MediaStreamAudioSourceNode | null = null;
+    let callWorklet: AudioWorkletNode | null = null;
+    let callProcessor: ScriptProcessorNode | null = null;
+    let callSilentGain: GainNode | null = null;
+    let callWorkletBlobUrl: string | null = null;
+    let callChunkInterval: number | null = null;
+    let callSampleRate = CAPTURE_SAMPLE_RATE;
+    let callPcmChunks: Float32Array[] = [];
+
+    const flushCallChunks = async (
+      callId: string,
+      captured: Float32Array[],
+      sourceSampleRate: number,
+      minDurationMs: number,
+    ): Promise<void> => {
+      if (captured.length === 0) return;
+      const merged = mergeFloat32Chunks(captured);
+      if (merged.length === 0) return;
+      const resampled =
+        sourceSampleRate === CAPTURE_SAMPLE_RATE
+          ? merged
+          : resamplePcm(merged, sourceSampleRate, CAPTURE_SAMPLE_RATE);
+      const durationMs = Math.round((resampled.length / CAPTURE_SAMPLE_RATE) * 1000);
+      if (durationMs < minDurationMs || resampled.length === 0) return;
+
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < resampled.length; i += 1) {
+        const sample = resampled[i] ?? 0;
+        const abs = Math.abs(sample);
+        if (abs > peak) peak = abs;
+        sumSq += sample * sample;
+      }
+      const rms = Math.sqrt(sumSq / resampled.length);
+      if (peak < CALL_SILENCE_PEAK_THRESHOLD && rms < CALL_SILENCE_RMS_THRESHOLD) {
+        return;
+      }
+
+      const wavBytes = new Uint8Array(encodeWavBuffer(resampled, CAPTURE_SAMPLE_RATE));
+      if (wavBytes.byteLength <= 44) return;
+      const audioBase64 = uint8ArrayToBase64(wavBytes);
+      if (!audioBase64) return;
+
+      try {
+        await transcribeCallChunk({
+          callId,
+          audioBase64,
+          mimeType: 'audio/wav',
+          speaker: 'You',
+          durationMs,
+        });
+      } catch {
+        // Non-fatal: continue capturing subsequent chunks cleanly.
+      }
+    };
+
+    const releaseCallAudioResources = () => {
+      if (callChunkInterval !== null && typeof window !== 'undefined') {
+        window.clearInterval(callChunkInterval);
+        callChunkInterval = null;
+      }
+
+      if (callWorklet) {
+        try {
+          callWorklet.port.onmessage = null;
+          callWorklet.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        callWorklet = null;
+      }
+
+      if (callWorkletBlobUrl) {
+        try {
+          URL.revokeObjectURL(callWorkletBlobUrl);
+        } catch {
+          // Ignore blob URL cleanup errors.
+        }
+        callWorkletBlobUrl = null;
+      }
+
+      if (callProcessor) {
+        try {
+          callProcessor.onaudioprocess = null;
+          callProcessor.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        callProcessor = null;
+      }
+
+      if (callSource) {
+        try {
+          callSource.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        callSource = null;
+      }
+
+      if (callSilentGain) {
+        try {
+          callSilentGain.disconnect();
+        } catch {
+          // Ignore disconnect errors during cleanup.
+        }
+        callSilentGain = null;
+      }
+
+      if (callStream) {
+        for (const track of callStream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        callStream = null;
+      }
+
+      if (callContext) {
+        const ctxToClose = callContext;
+        callContext = null;
+        if (ctxToClose.state !== 'closed') {
+          void ctxToClose.close().catch(() => undefined);
+        }
+      }
+    };
+
+    const stopCallCapture = (flushFinal: boolean) => {
+      const prevCallId = activeCallCaptureIdRef.current;
+      activeCallCaptureIdRef.current = null;
+      callCaptureSessionSeq += 1;
+
+      const remainingChunks = callPcmChunks;
+      const prevRate = callSampleRate;
+      callPcmChunks = [];
+
+      releaseCallAudioResources();
+
+      if (flushFinal && prevCallId && remainingChunks.length > 0) {
+        void flushCallChunks(prevCallId, remainingChunks, prevRate, 400);
+      }
+    };
+
+    const startCallCapture = async (callId: string) => {
+      if (!isMounted || !isAudioRecordingSupported()) {
+        return;
+      }
+      if (activeCallCaptureIdRef.current === callId) {
+        return;
+      }
+      if (activeCallCaptureIdRef.current !== null) {
+        stopCallCapture(false);
+      }
+
+      // Acquire synchronous lock BEFORE any await so concurrent call events never open duplicate streams.
+      activeCallCaptureIdRef.current = callId;
+      const mySession = ++callCaptureSessionSeq;
+      callPcmChunks = [];
+
+      const AudioCtx = getAudioContextConstructor();
+      if (!AudioCtx) {
+        if (activeCallCaptureIdRef.current === callId) {
+          activeCallCaptureIdRef.current = null;
+        }
+        return;
+      }
+
+      let stream: MediaStream;
+      try {
+        stream = await acquireMicStream();
+      } catch {
+        if (mySession === callCaptureSessionSeq && activeCallCaptureIdRef.current === callId) {
+          activeCallCaptureIdRef.current = null;
+        }
+        return;
+      }
+
+      if (
+        !isMounted ||
+        mySession !== callCaptureSessionSeq ||
+        activeCallCaptureIdRef.current !== callId
+      ) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        return;
+      }
+
+      callStream = stream;
+
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: CAPTURE_SAMPLE_RATE });
+      } catch {
+        ctx = new AudioCtx();
+      }
+      callContext = ctx;
+      callSampleRate = ctx.sampleRate || CAPTURE_SAMPLE_RATE;
+
+      try {
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+      } catch {
+        // Proceed if resume rejects; audio graph setup below catches unusable contexts.
+      }
+
+      if (
+        !isMounted ||
+        mySession !== callCaptureSessionSeq ||
+        activeCallCaptureIdRef.current !== callId
+      ) {
+        if (callContext === ctx) callContext = null;
+        if (callStream === stream) callStream = null;
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore track stop errors.
+          }
+        }
+        if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => undefined);
+        }
+        return;
+      }
+
+      try {
+        const source = ctx.createMediaStreamSource(stream);
+        callSource = source;
+
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        silentGain.connect(ctx.destination);
+        callSilentGain = silentGain;
+
+        let attachedWorklet = false;
+        if (
+          typeof AudioWorkletNode !== 'undefined' &&
+          ctx.audioWorklet &&
+          typeof URL?.createObjectURL === 'function'
+        ) {
+          try {
+            const workletBlob = new Blob([OVERLAY_PCM_WORKLET_SOURCE], {
+              type: 'application/javascript',
+            });
+            const workletUrl = URL.createObjectURL(workletBlob);
+            callWorkletBlobUrl = workletUrl;
+            await ctx.audioWorklet.addModule(workletUrl);
+
+            if (
+              !isMounted ||
+              mySession !== callCaptureSessionSeq ||
+              activeCallCaptureIdRef.current !== callId
+            ) {
+              try {
+                URL.revokeObjectURL(workletUrl);
+              } catch {
+                // Ignore cleanup error.
+              }
+              if (callWorkletBlobUrl === workletUrl) callWorkletBlobUrl = null;
+              if (callContext === ctx) {
+                releaseCallAudioResources();
+              } else {
+                try {
+                  source.disconnect();
+                  silentGain.disconnect();
+                } catch {
+                  // Ignore disconnect errors.
+                }
+                for (const track of stream.getTracks()) {
+                  try {
+                    track.stop();
+                  } catch {
+                    // Ignore track stop errors.
+                  }
+                }
+                if (ctx.state !== 'closed') {
+                  void ctx.close().catch(() => undefined);
+                }
+              }
+              return;
+            }
+
+            const batchFrames = ctx.sampleRate > 24_000 ? 4096 : 2048;
+            const workletNode = new AudioWorkletNode(ctx, OVERLAY_WORKLET_PROCESSOR_NAME, {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+              processorOptions: { batchFrames },
+            });
+            workletNode.port.onmessage = (event: MessageEvent) => {
+              if (
+                !isMounted ||
+                mySession !== callCaptureSessionSeq ||
+                activeCallCaptureIdRef.current !== callId
+              ) {
+                return;
+              }
+              const payload = event.data as
+                | { type?: string; samples?: Float32Array }
+                | undefined;
+              if (payload?.type === 'samples' && payload.samples instanceof Float32Array) {
+                callPcmChunks.push(payload.samples);
+              }
+            };
+            source.connect(workletNode);
+            workletNode.connect(silentGain);
+            callWorklet = workletNode;
+            attachedWorklet = true;
+          } catch {
+            if (callWorkletBlobUrl) {
+              try {
+                URL.revokeObjectURL(callWorkletBlobUrl);
+              } catch {
+                // Ignore cleanup error.
+              }
+              callWorkletBlobUrl = null;
+            }
+          }
+        }
+
+        if (!attachedWorklet) {
+          const processor = ctx.createScriptProcessor(4096, 1, 1);
+          processor.onaudioprocess = (event: AudioProcessingEvent) => {
+            if (
+              !isMounted ||
+              mySession !== callCaptureSessionSeq ||
+              activeCallCaptureIdRef.current !== callId
+            ) {
+              return;
+            }
+            const ch0 = event.inputBuffer.getChannelData(0);
+            callPcmChunks.push(new Float32Array(ch0));
+          };
+          source.connect(processor);
+          processor.connect(silentGain);
+          callProcessor = processor;
+        }
+
+        callChunkInterval = window.setInterval(() => {
+          if (
+            !isMounted ||
+            mySession !== callCaptureSessionSeq ||
+            activeCallCaptureIdRef.current !== callId
+          ) {
+            return;
+          }
+          const batch = callPcmChunks;
+          if (batch.length === 0) return;
+          callPcmChunks = [];
+          void flushCallChunks(callId, batch, callSampleRate, 600);
+        }, CALL_CHUNK_INTERVAL_MS);
+      } catch {
+        releaseCallAudioResources();
+        if (mySession === callCaptureSessionSeq && activeCallCaptureIdRef.current === callId) {
+          activeCallCaptureIdRef.current = null;
+        }
+      }
+    };
+
+    const handleCallUpdated = (payload: unknown) => {
+      if (!isMounted || !isRecord(payload)) return;
+      const callId = typeof payload.id === 'string' ? payload.id.trim() : '';
+      const callStatus = typeof payload.status === 'string' ? payload.status : '';
+      if (!callId) return;
+
+      if (callStatus === 'recording') {
+        if (activeCallCaptureIdRef.current !== callId) {
+          void startCallCapture(callId);
+        }
+      } else if (activeCallCaptureIdRef.current === callId) {
+        const shouldFlush =
+          callStatus === 'completed' || callStatus === 'processing' || callStatus === 'paused';
+        stopCallCapture(shouldFlush);
+      }
+    };
+
+    const cleanups: Unsubscribe[] = [];
+    if (typeof bridge.events?.onCallUpdated === 'function') {
+      const unsub = bridge.events.onCallUpdated(handleCallUpdated);
+      if (typeof unsub === 'function') cleanups.push(unsub);
+    } else if (typeof bridge.on === 'function') {
+      try {
+        const unsub = bridge.on(IPC_CHANNELS.EVENT_CALL_UPDATED, handleCallUpdated);
+        if (typeof unsub === 'function') cleanups.push(unsub);
+      } catch {
+        // Ignore unauthorized channel errors in partial mocks.
+      }
+    }
+
+    if (isAudioRecordingSupported() && typeof bridge.calls?.list === 'function') {
+      void Promise.resolve(bridge.calls.list({ status: 'recording', limit: 1 }))
+        .then((items) => {
+          if (!isMounted || !Array.isArray(items)) return;
+          for (const item of items) {
+            if (isRecord(item) && item.status === 'recording') {
+              handleCallUpdated(item);
+              break;
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      isMounted = false;
+      cleanups.forEach((fn) => fn());
+      stopCallCapture(false);
+    };
+  }, [acquireMicStream, controlledState]);
 
   // Auto-morph from "done" ("Checked ✓") back to resting "idle" after a brief moment in uncontrolled mode.
   useEffect(() => {

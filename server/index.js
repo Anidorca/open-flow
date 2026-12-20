@@ -12,7 +12,7 @@ const path = require('path');
 const express = require('express');
 
 const SERVICE_NAME = 'open-flow-server';
-const SERVICE_VERSION = '0.3.0';
+const SERVICE_VERSION = '0.4.0';
 
 const DEFAULT_PORT = 3001;
 const DEFAULT_HOST = '0.0.0.0';
@@ -1910,14 +1910,14 @@ function resolveMacInstallerInfo(
   const filePath = findLatestMacDmg(releaseDir, explicitDmgPath);
   if (!filePath) {
     if (fallbackUrl) {
-      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.3.0-arm64.dmg');
+      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.4.0-arm64.dmg');
       const versionMatch = urlFilename.match(/(\d+\.\d+\.\d+)/);
       const archMatch = urlFilename.match(/(arm64|x64|universal)/i);
       return {
         available: true,
         filename: urlFilename,
         downloadFilename: urlFilename.replace(/[^A-Za-z0-9._-]+/g, '-'),
-        version: versionMatch ? versionMatch[1] : '0.3.0',
+        version: versionMatch ? versionMatch[1] : '0.4.0',
         arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
         platform: 'darwin',
         sizeBytes: fallbackSizeBytes,
@@ -1931,8 +1931,8 @@ function resolveMacInstallerInfo(
     }
     return {
       available: false,
-      filename: 'Open-Flow-0.3.0-arm64.dmg',
-      version: '0.3.0',
+      filename: 'Open-Flow-0.4.0-arm64.dmg',
+      version: '0.4.0',
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
@@ -1949,8 +1949,8 @@ function resolveMacInstallerInfo(
   } catch {
     return {
       available: false,
-      filename: 'Open-Flow-0.3.0-arm64.dmg',
-      version: '0.3.0',
+      filename: 'Open-Flow-0.4.0-arm64.dmg',
+      version: '0.4.0',
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
@@ -1970,7 +1970,7 @@ function resolveMacInstallerInfo(
     available: true,
     filename: rawName,
     downloadFilename: rawName.replace(/[^A-Za-z0-9._-]+/g, '-'),
-    version: versionMatch ? versionMatch[1] : '0.3.0',
+    version: versionMatch ? versionMatch[1] : '0.4.0',
     arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
     platform: 'darwin',
     sizeBytes: stat.size,
@@ -2302,7 +2302,7 @@ function createApp(overrides = {}) {
       // refresh timer is unloaded instead of re-triggering downloads in a loop.
       if (!wantsRaw && acceptHeader.includes('text/html')) {
         const safeUrl = info.remoteUrl.replace(/["'<>]/g, '');
-        const safeName = String(info.downloadFilename || 'Open-Flow-0.3.0-arm64.dmg').replace(/["'<>]/g, '');
+        const safeName = String(info.downloadFilename || 'Open-Flow-0.4.0-arm64.dmg').replace(/["'<>]/g, '');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.status(200).send(`<!doctype html>
 <html lang="en">

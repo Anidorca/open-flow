@@ -6,6 +6,8 @@ import {
   type AudioChunk,
   type AudioDevice,
   type CallRecording,
+  type CallTranscript,
+  type CallTranscriptSegment,
   type CreateDictionaryEntryInput,
   type CreateSnippetEntryInput,
   type DeepPartial,
@@ -57,7 +59,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -104,6 +106,7 @@ const VALID_INVOKE_CHANNELS = new Set<string>([
   IPC_CHANNELS.CALLS_EXPORT,
   IPC_CHANNELS.CALLS_GET_TRANSCRIPT,
   IPC_CHANNELS.CALLS_SUMMARIZE,
+  IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK,
   IPC_CHANNELS.STYLE_LIST,
   IPC_CHANNELS.STYLE_GET,
   IPC_CHANNELS.STYLE_UPDATE,
@@ -1266,6 +1269,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
   const fetchImpl = options.fetchFn ?? globalThis.fetch.bind(globalThis);
 
   const eventListeners = new Map<IpcEventChannel, Set<(payload: unknown) => void>>();
+  const webCalls = new Map<string, CallRecording>();
   let micPermissionCache: PermissionStatus | null = null;
   let overlayVisible = true;
   let disposed = false;
@@ -2517,9 +2521,11 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         return { active: false, helperAvailable: false } as IpcInvokeMap[C]['result'];
 
       case IPC_CHANNELS.CALLS_LIST:
-        return [] as CallRecording[] as IpcInvokeMap[C]['result'];
-      case IPC_CHANNELS.CALLS_GET:
-        return null as IpcInvokeMap[C]['result'];
+        return Array.from(webCalls.values()) as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.CALLS_GET: {
+        const [id] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_GET]['args'];
+        return (webCalls.get(id) ?? null) as IpcInvokeMap[C]['result'];
+      }
       case IPC_CHANNELS.CALLS_START: {
         const [opts] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_START]['args'];
         const now = Date.now();
@@ -2540,20 +2546,171 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
           createdAt: now,
           updatedAt: now,
         };
+        webCalls.set(call.id, call);
+        emitLocalEvent(IPC_CHANNELS.EVENT_CALL_UPDATED, call);
         return call as IpcInvokeMap[C]['result'];
       }
-      case IPC_CHANNELS.CALLS_STOP:
-        return null as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.CALLS_STOP: {
+        const [id] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_STOP]['args'];
+        const target =
+          (typeof id === 'string' && id ? webCalls.get(id) : undefined) ??
+          Array.from(webCalls.values()).find((c) => c.status === 'recording') ??
+          null;
+        if (!target) {
+          return null as IpcInvokeMap[C]['result'];
+        }
+        const now = Date.now();
+        const stopped: CallRecording = {
+          ...target,
+          status: 'completed',
+          endedAt: now,
+          durationMs: Math.max(target.durationMs, now - target.startedAt),
+          updatedAt: now,
+        };
+        webCalls.set(stopped.id, stopped);
+        emitLocalEvent(IPC_CHANNELS.EVENT_CALL_UPDATED, stopped);
+        return stopped as IpcInvokeMap[C]['result'];
+      }
       case IPC_CHANNELS.CALLS_UPDATE:
         throw new Error('Call updates are managed locally by CallsView in web mode.');
-      case IPC_CHANNELS.CALLS_DELETE:
-        return false as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.CALLS_DELETE: {
+        const [id] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_DELETE]['args'];
+        return webCalls.delete(id) as IpcInvokeMap[C]['result'];
+      }
       case IPC_CHANNELS.CALLS_EXPORT:
         return '' as IpcInvokeMap[C]['result'];
-      case IPC_CHANNELS.CALLS_GET_TRANSCRIPT:
-        return null as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.CALLS_GET_TRANSCRIPT: {
+        const [callId] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_GET_TRANSCRIPT]['args'];
+        return (webCalls.get(callId)?.transcript ?? null) as IpcInvokeMap[C]['result'];
+      }
       case IPC_CHANNELS.CALLS_SUMMARIZE:
         return null as IpcInvokeMap[C]['result'];
+      case IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK: {
+        const [input] = args as IpcInvokeMap[typeof IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK]['args'];
+        const callId = typeof input?.callId === 'string' ? input.callId.trim() : '';
+        const audioBase64 = typeof input?.audioBase64 === 'string' ? input.audioBase64.trim() : '';
+        const mimeType =
+          typeof input?.mimeType === 'string' && input.mimeType.trim()
+            ? input.mimeType.trim()
+            : 'audio/wav';
+        const speakerLabel =
+          typeof input?.speaker === 'string' && input.speaker.trim()
+            ? input.speaker.trim()
+            : 'Speaker 1';
+        const chunkDurationMs =
+          typeof input?.durationMs === 'number' &&
+          Number.isFinite(input.durationMs) &&
+          input.durationMs > 0
+            ? Math.round(input.durationMs)
+            : 0;
+
+        const settings = loadSettings();
+        const sttProvider = resolveBackendSttProvider(settings);
+        const sttModel = resolveBackendSttModel(settings, sttProvider);
+        let transcribedText = '';
+
+        if (audioBase64 && typeof fetchImpl === 'function') {
+          try {
+            const headers = buildAuthHeaders({ 'Content-Type': 'application/json' });
+            if (settings.transcription.openaiApiKey.trim()) {
+              headers['X-OpenAI-API-Key'] = settings.transcription.openaiApiKey.trim();
+            }
+            if (settings.transcription.groqApiKey.trim()) {
+              headers['X-Groq-API-Key'] = settings.transcription.groqApiKey.trim();
+            }
+            if (settings.transcription.deepgramApiKey.trim()) {
+              headers['X-Deepgram-API-Key'] = settings.transcription.deepgramApiKey.trim();
+            }
+
+            const res = await fetchImpl(`${apiBaseUrl}/api/transcribe`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                audioBase64,
+                mimeType,
+                provider: sttProvider || undefined,
+                model: sttModel || undefined,
+                language:
+                  settings.transcription.language && settings.transcription.language !== 'auto'
+                    ? settings.transcription.language
+                    : undefined,
+              }),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { text?: string };
+              if (typeof data?.text === 'string') {
+                transcribedText = data.text.trim();
+              }
+            }
+          } catch {
+            // Fall through cleanly if /api/transcribe is unreachable in web mode.
+          }
+        }
+
+        const now = Date.now();
+        const existing = callId ? webCalls.get(callId) ?? null : null;
+        if (!existing) {
+          return { text: transcribedText, call: null } as IpcInvokeMap[C]['result'];
+        }
+
+        const prevTranscript = existing.transcript ?? null;
+        const prevSegments = prevTranscript?.segments ?? [];
+        const lastEndMs =
+          prevSegments.length > 0 ? prevSegments[prevSegments.length - 1]!.endMs : existing.durationMs;
+        const nextEndMs = Math.max(lastEndMs + chunkDurationMs, now - existing.startedAt, lastEndMs);
+
+        const nextSegments: CallTranscriptSegment[] = transcribedText
+          ? [
+              ...prevSegments,
+              {
+                id: generateId('seg'),
+                speakerLabel,
+                text: transcribedText,
+                rawText: transcribedText,
+                startMs: lastEndMs,
+                endMs: nextEndMs,
+                language: settings.transcription.language || 'en',
+                isFinal: true,
+              },
+            ]
+          : prevSegments;
+
+        const fullText = nextSegments.map((s) => `${s.speakerLabel}: ${s.text}`).join('\n');
+        const updatedTranscript: CallTranscript = {
+          id: prevTranscript?.id ?? generateId('ctr'),
+          recordingId: existing.id,
+          title: existing.title,
+          summary: prevTranscript?.summary ?? null,
+          keyPoints: prevTranscript?.keyPoints,
+          actionItems: prevTranscript?.actionItems,
+          decisions: prevTranscript?.decisions,
+          participants: existing.participants,
+          segments: nextSegments,
+          fullText,
+          rawText: fullText,
+          language: settings.transcription.language || 'en',
+          wordCount: countWords(nextSegments.map((s) => s.text).join(' ')),
+          durationMs: nextEndMs,
+          sttProvider: sttProvider ?? settings.transcription.sttProvider,
+          sttModel: sttModel ?? prevTranscript?.sttModel,
+          llmProvider: prevTranscript?.llmProvider ?? null,
+          llmModel: prevTranscript?.llmModel ?? null,
+          createdAt: prevTranscript?.createdAt ?? now,
+          updatedAt: now,
+        };
+
+        const updatedCall: CallRecording = {
+          ...existing,
+          durationMs: Math.max(existing.durationMs, nextEndMs),
+          transcriptId: updatedTranscript.id,
+          transcript: updatedTranscript,
+          updatedAt: now,
+        };
+
+        webCalls.set(existing.id, updatedCall);
+        emitLocalEvent(IPC_CHANNELS.EVENT_CALL_UPDATED, updatedCall);
+        return { text: transcribedText, call: updatedCall } as IpcInvokeMap[C]['result'];
+      }
 
       case IPC_CHANNELS.STYLE_LIST: {
         const settings = loadSettings();
@@ -2835,6 +2992,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       export: (id, format) => invoke(IPC_CHANNELS.CALLS_EXPORT, id, format),
       getTranscript: (callId) => invoke(IPC_CHANNELS.CALLS_GET_TRANSCRIPT, callId),
       summarize: (callId) => invoke(IPC_CHANNELS.CALLS_SUMMARIZE, callId),
+      transcribeChunk: (input) => invoke(IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK, input),
     },
 
     styles: {

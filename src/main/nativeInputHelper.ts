@@ -12,7 +12,7 @@ export type NativeTriggerRole = 'dictate' | 'send';
 
 export interface NativeTriggerEvent {
   trigger: string;
-  action: 'down' | 'up';
+  action: 'down' | 'up' | 'cancel';
   role: NativeTriggerRole;
   timestamp: number;
 }
@@ -47,6 +47,7 @@ export interface NativeInputHelperOptions {
 export interface NativeInputHelperEvents {
   'trigger-down': [event: NativeTriggerEvent];
   'trigger-up': [event: NativeTriggerEvent];
+  'trigger-cancel': [event: NativeTriggerEvent];
   'send-trigger': [event: NativeTriggerEvent];
   input: [event: NativeInputEvent];
   status: [status: NativeInputHelperStatus];
@@ -553,7 +554,11 @@ export class NativeInputHelper extends EventEmitter {
       case 'trigger': {
         const action = parsed.action;
         const trigger = parsed.trigger;
-        if ((action !== 'down' && action !== 'up') || typeof trigger !== 'string' || !trigger) {
+        if (
+          (action !== 'down' && action !== 'up' && action !== 'cancel') ||
+          typeof trigger !== 'string' ||
+          !trigger
+        ) {
           return;
         }
         const role: NativeTriggerRole = parsed.role === 'send' ? 'send' : 'dictate';
@@ -573,6 +578,8 @@ export class NativeInputHelper extends EventEmitter {
 
         if (action === 'down') {
           this.emit('trigger-down', event);
+        } else if (action === 'cancel') {
+          this.emit('trigger-cancel', event);
         } else {
           this.emit('trigger-up', event);
         }

@@ -249,6 +249,12 @@ export interface TranscriberConfig {
   provider?: ProviderPreference;
   /** Allow fallback to local/mock when the primary provider fails or lacks credentials. Default: true in 'auto', false when a specific cloud provider is requested. */
   allowFallback?: boolean;
+  /**
+   * When true, a configured cloud provider ('openai' / 'groq') only falls back to local offline
+   * Whisper on network/timeout errors (never silently swallowing auth/quota/model HTTP errors or
+   * falling back to synthetic mock transcripts).
+   */
+  offlineFallbackOnly?: boolean;
 
   openaiApiKey?: string;
   openaiBaseUrl?: string;
@@ -298,6 +304,7 @@ export interface TranscriberConfig {
 export interface TranscribeOptions {
   provider?: ProviderPreference;
   allowFallback?: boolean;
+  offlineFallbackOnly?: boolean;
   language?: string;
   prompt?: string;
   cleanupMode?: CleanupMode;
@@ -1582,6 +1589,284 @@ const WHISPER_ALLCAPS_TOKEN_REGEX = /\[\s*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*\]/g;
 const WHISPER_NON_SPEECH_ARTIFACT_REGEX =
   /[\[(]\s*(?:blank[_\s]+audio|silence|no[_\s]+(?:audio|speech|sound)|inaudible|unintelligible|music(?:\s+(?:playing|fades?|fading|starts?|stops?|continues?))?|(?:upbeat|soft|gentle|calm|dramatic|background|piano|guitar|electronic|instrumental|loud|quiet|faint)\s+music|(?:mouse\s+|keyboard\s+)?clicking|clicks?|typing|tapping|applause|clapping|laughter|laughs?|laughing|chuckles?|chuckling|cough(?:s|ing)?|sigh(?:s|ing)?|breath(?:ing|es?)?|inhales?|exhales?|sniffs?|sniffling|throat\s+clearing|clears?\s+throat|static(?:\s+noise)?|(?:background|ambient|mic|microphone|white|wind)\s+noise|noise|sound(?:\s+effect)?|beep(?:s|ing)?|buzz(?:es|ing)?|ring(?:s|ing)?|phone\s+ringing|bell\s+ringing|whistl(?:es?|ing)|humm?ing|cheering|cheers|footsteps|door\s+(?:slams?|closing|opening)|wind\s+blowing|water\s+running|(?:speaking\s+(?:in\s+)?)?foreign\s+language|mumbling|whispering|yawning|gasps?|groaning|grunting|snoring|panting|popping|rustling|thud|bang|knocking|birds?\s+chirping|dogs?\s+barking|sirens?)\s*[\])]/gi;
 
+const LOCAL_WHISPER_MODEL_NAMES = new Set([
+  'tiny',
+  'tiny.en',
+  'base',
+  'base.en',
+  'small',
+  'small.en',
+  'medium',
+  'medium.en',
+  'large',
+  'large-v1',
+  'large-v2',
+  'large-v3',
+  'large-v3-turbo',
+]);
+
+/**
+ * Returns true if a model identifier belongs to a local whisper.cpp / GGML file
+ * (e.g. `'base.en'`, `'ggml-base.bin'`) rather than a cloud API model name.
+ */
+export function isLocalWhisperModelName(model: string | undefined | null): boolean {
+  const trimmed = (model ?? '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (LOCAL_WHISPER_MODEL_NAMES.has(lower)) return true;
+  if (lower.startsWith('ggml-') || lower.endsWith('.bin') || lower.endsWith('.gguf')) return true;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return true;
+  return false;
+}
+
+/**
+ * Resolves a safe cloud STT model name for OpenAI or Groq, preventing local
+ * whisper.cpp model names (such as `'base.en'`) from triggering HTTP 400/404 errors.
+ */
+export function resolveCloudWhisperModel(
+  provider: 'openai' | 'groq',
+  configuredModel: string | undefined | null,
+): string {
+  const trimmed = (configuredModel ?? '').trim();
+  if (!trimmed || isLocalWhisperModelName(trimmed)) {
+    return provider === 'openai' ? DEFAULT_OPENAI_WHISPER_MODEL : DEFAULT_GROQ_WHISPER_MODEL;
+  }
+  const lower = trimmed.toLowerCase();
+  if (provider === 'openai') {
+    if (lower.startsWith('whisper-large') || lower.startsWith('distil-whisper')) {
+      return DEFAULT_OPENAI_WHISPER_MODEL;
+    }
+    return trimmed;
+  }
+  if (lower === 'whisper-1' || lower.startsWith('gpt-4o')) {
+    return DEFAULT_GROQ_WHISPER_MODEL;
+  }
+  return trimmed;
+}
+
+export const SILENCE_PEAK_THRESHOLD = 0.004;
+export const SILENCE_RMS_THRESHOLD = 0.0012;
+export const LOW_AUDIO_HALLUCINATION_RMS_THRESHOLD = 0.004;
+export const LOW_AUDIO_HALLUCINATION_PEAK_THRESHOLD = 0.025;
+
+export interface WavAudioEnergyStats {
+  rms: number;
+  peak: number;
+  sampleCount: number;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  durationMs: number;
+}
+
+/**
+ * Computes actual PCM RMS & peak amplitude from a RIFF/WAVE buffer (16-bit PCM or 32-bit float).
+ * Returns `null` when the buffer is not a valid WAV container (e.g. WebM/OGG/MP3 or synthetic test bytes).
+ */
+export function analyzeWavAudioEnergy(
+  input: Buffer | Uint8Array | ArrayBuffer,
+): WavAudioEnergyStats | null {
+  const bytes =
+    input instanceof Uint8Array
+      ? input
+      : new Uint8Array(input);
+
+  if (bytes.byteLength < 12) {
+    return null;
+  }
+  // Check RIFF....WAVE magic
+  if (
+    bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 || bytes[9] !== 0x41 || bytes[10] !== 0x56 || bytes[11] !== 0x45
+  ) {
+    return null;
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let audioFormat = 1; // PCM default
+  let channels = 1;
+  let sampleRate = 16000;
+  let bitsPerSample = 16;
+  let hasFmt = false;
+  let dataStart = -1;
+  let dataLength = 0;
+
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const chunkId = String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3],
+    );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const chunkBody = offset + 8;
+
+    if (chunkId === 'fmt ' && chunkSize >= 16 && chunkBody + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(chunkBody, true);
+      channels = Math.max(1, view.getUint16(chunkBody + 2, true));
+      sampleRate = Math.max(1, view.getUint32(chunkBody + 4, true));
+      bitsPerSample = view.getUint16(chunkBody + 14, true);
+      hasFmt = true;
+    } else if (chunkId === 'data') {
+      dataStart = chunkBody;
+      dataLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - chunkBody));
+      break;
+    }
+
+    const paddedSize = chunkSize + (chunkSize % 2);
+    if (paddedSize <= 0 && chunkSize !== 0) {
+      break;
+    }
+    offset = chunkBody + paddedSize;
+  }
+
+  if (dataStart < 0) {
+    return null;
+  }
+  if (hasFmt && !((audioFormat === 1 && bitsPerSample === 16) || (audioFormat === 3 && bitsPerSample === 32))) {
+    return null;
+  }
+
+  const bytesPerSample = bitsPerSample === 32 ? 4 : 2;
+  const sampleCount = Math.floor(dataLength / bytesPerSample);
+  if (sampleCount === 0) {
+    return {
+      rms: 0,
+      peak: 0,
+      sampleCount: 0,
+      sampleRate,
+      channels,
+      bitsPerSample,
+      durationMs: 0,
+    };
+  }
+
+  let sumSq = 0;
+  let peak = 0;
+
+  if (audioFormat === 3 && bitsPerSample === 32) {
+    for (let i = 0; i < sampleCount; i += 1) {
+      const raw = view.getFloat32(dataStart + i * 4, true);
+      const sample = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+      const abs = Math.abs(sample);
+      if (abs > peak) peak = abs;
+      sumSq += sample * sample;
+    }
+  } else {
+    for (let i = 0; i < sampleCount; i += 1) {
+      const sample = view.getInt16(dataStart + i * 2, true) / 32768;
+      const abs = Math.abs(sample);
+      if (abs > peak) peak = abs;
+      sumSq += sample * sample;
+    }
+  }
+
+  const rms = Math.sqrt(sumSq / sampleCount);
+  const frameCount = sampleCount / Math.max(1, channels);
+  const durationMs = Math.round((frameCount / Math.max(1, sampleRate)) * 1000);
+
+  return {
+    rms,
+    peak,
+    sampleCount,
+    sampleRate,
+    channels,
+    bitsPerSample,
+    durationMs,
+  };
+}
+
+/**
+ * Returns `true` when WAV PCM stats represent dead silence (wrong/muted microphone).
+ */
+export function isSilentAudioStats(stats: WavAudioEnergyStats | null | undefined): boolean {
+  if (!stats) return false;
+  if (stats.sampleCount === 0) return true;
+  return stats.peak < SILENCE_PEAK_THRESHOLD && stats.rms < SILENCE_RMS_THRESHOLD;
+}
+
+const WHISPER_SILENCE_HALLUCINATIONS = new Set([
+  'you',
+  'thank you',
+  'thank you very much',
+  'thank you so much',
+  'thanks',
+  'thanks for watching',
+  'thank you for watching',
+  'thanks for listening',
+  'thank you for listening',
+  'bye',
+  'bye bye',
+  'bye-bye',
+  'goodbye',
+  'see you next time',
+  'please subscribe',
+  'subscribe',
+  'subtitles by the amara org community',
+  'amara org',
+  'mbc',
+  "you're welcome",
+  'youre welcome',
+]);
+
+/**
+ * Checks whether a Whisper transcript matches a well-known silence/ambient hallucination
+ * (such as `"you"`, `"Thank you."`, `"Thanks for watching."`, `"Bye."`, or `"..."`).
+ */
+export function isWhisperSilenceHallucination(text: string): boolean {
+  const artifactCleaned = cleanLocalWhisperArtifacts(text);
+  if (!artifactCleaned) {
+    return true;
+  }
+  const normalized = artifactCleaned
+    .toLowerCase()
+    .replace(/[.!?,;:\-–—…'"`~_*()[\]♪♫♩♬]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) {
+    return true;
+  }
+  return WHISPER_SILENCE_HALLUCINATIONS.has(normalized);
+}
+
+/**
+ * Strips known Whisper silence hallucinations only when the underlying WAV audio energy
+ * is ultra-low (`rms < 0.004 && peak < 0.025`). Soft real speech with a real voice peak
+ * (`peak >= 0.025`) or normal RMS (`rms >= 0.004`) is never stripped.
+ */
+export function stripWhisperSilenceHallucination(
+  text: string,
+  audioStatsOrRms?: Pick<WavAudioEnergyStats, 'rms' | 'peak'> | number | null,
+): string {
+  if (!text || !text.trim()) {
+    return '';
+  }
+  let rms: number | undefined;
+  let peak: number | undefined;
+  if (typeof audioStatsOrRms === 'number') {
+    rms = audioStatsOrRms;
+  } else if (audioStatsOrRms && typeof audioStatsOrRms === 'object') {
+    rms = audioStatsOrRms.rms;
+    peak = audioStatsOrRms.peak;
+  }
+
+  const isLowRms =
+    typeof rms === 'number' &&
+    Number.isFinite(rms) &&
+    rms < LOW_AUDIO_HALLUCINATION_RMS_THRESHOLD;
+  const isLowPeak =
+    peak === undefined ||
+    (typeof peak === 'number' &&
+      Number.isFinite(peak) &&
+      peak < LOW_AUDIO_HALLUCINATION_PEAK_THRESHOLD);
+
+  if (isLowRms && isLowPeak && isWhisperSilenceHallucination(text)) {
+    return '';
+  }
+  return text;
+}
+
 /**
  * Strip whisper.cpp non-speech/ambient artifacts (e.g. `[BLANK_AUDIO]`, `(music)`,
  * `(clicking)`, `[Music]`, musical note markers) so silent/ambient recordings do not
@@ -2607,6 +2892,7 @@ export class Transcriber {
 
     const mimeType = detectMimeType(bytes, audio.mimeType, audio.fileName);
     const fileName = resolveFileName(mimeType, audio.fileName);
+    const audioStats = analyzeWavAudioEnergy(bytes);
     const normalizedPreference = this.normalizeProviderPreference(
       options.provider ?? this.config.provider ?? 'auto',
     );
@@ -2614,6 +2900,8 @@ export class Transcriber {
       options.allowFallback ??
       this.config.allowFallback ??
       (normalizedPreference === 'auto' || normalizedPreference === 'local');
+    const offlineFallbackOnly =
+      options.offlineFallbackOnly ?? this.config.offlineFallbackOnly ?? false;
 
     const dictionary = options.dictionary ?? this.config.dictionary ?? [];
     const snippets = options.snippets ?? this.config.snippets ?? [];
@@ -2623,7 +2911,11 @@ export class Transcriber {
       dictionary,
     );
 
-    const providerChain = this.buildProviderChain(normalizedPreference, allowFallback);
+    const providerChain = this.buildProviderChain(
+      normalizedPreference,
+      allowFallback,
+      offlineFallbackOnly,
+    );
     const warnings: string[] = [];
 
     let sttOutput: {
@@ -2637,7 +2929,8 @@ export class Transcriber {
 
     let lastError: unknown;
 
-    for (const candidate of providerChain) {
+    for (let idx = 0; idx < providerChain.length; idx += 1) {
+      const candidate = providerChain[idx];
       if (options.signal?.aborted) {
         throw new TranscriberError('ABORTED', 'Transcription aborted', {
           cause: options.signal.reason,
@@ -2654,7 +2947,7 @@ export class Transcriber {
             {
               apiKey: this.config.openaiApiKey,
               baseUrl: this.config.openaiBaseUrl ?? DEFAULT_OPENAI_BASE_URL,
-              model: this.config.openaiWhisperModel ?? DEFAULT_OPENAI_WHISPER_MODEL,
+              model: resolveCloudWhisperModel('openai', this.config.openaiWhisperModel),
               language,
               prompt: whisperPrompt,
               signal: options.signal,
@@ -2672,7 +2965,7 @@ export class Transcriber {
             {
               apiKey: this.config.groqApiKey,
               baseUrl: this.config.groqBaseUrl ?? DEFAULT_GROQ_BASE_URL,
-              model: this.config.groqWhisperModel ?? DEFAULT_GROQ_WHISPER_MODEL,
+              model: resolveCloudWhisperModel('groq', this.config.groqWhisperModel),
               language,
               prompt: whisperPrompt,
               signal: options.signal,
@@ -2707,6 +3000,16 @@ export class Transcriber {
         if (!allowFallback) {
           throw err;
         }
+        if (offlineFallbackOnly && (candidate === 'openai' || candidate === 'groq')) {
+          const isNetworkFailure =
+            err instanceof TranscriberError &&
+            (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT');
+          const nextCandidate = providerChain[idx + 1];
+          const nextIsOffline = !nextCandidate || nextCandidate === 'local' || nextCandidate === 'mock';
+          if (!isNetworkFailure && nextIsOffline) {
+            throw err;
+          }
+        }
       }
     }
 
@@ -2718,6 +3021,17 @@ export class Transcriber {
         'PROVIDER_ERROR',
         'All configured transcription providers failed.',
       );
+    }
+
+    const guardedRawText = stripWhisperSilenceHallucination(sttOutput.rawText, audioStats);
+    if (guardedRawText !== sttOutput.rawText) {
+      warnings.push(
+        `Filtered low-energy Whisper silence hallucination (rms=${(audioStats?.rms ?? 0).toFixed(5)}, peak=${(audioStats?.peak ?? 0).toFixed(5)}).`,
+      );
+      sttOutput = {
+        ...sttOutput,
+        rawText: guardedRawText,
+      };
     }
 
     const cleanupResult = await this.cleanupText(sttOutput.rawText, {
@@ -2980,6 +3294,7 @@ export class Transcriber {
   private buildProviderChain(
     preference: TranscriptionProvider | 'auto',
     allowFallback: boolean,
+    offlineFallbackOnly = false,
   ): TranscriptionProvider[] {
     if (preference === 'auto') {
       const chain: TranscriptionProvider[] = [];
@@ -2991,7 +3306,7 @@ export class Transcriber {
       ) {
         chain.push('local');
       }
-      if (allowFallback || chain.length === 0) {
+      if (!offlineFallbackOnly && (allowFallback || chain.length === 0)) {
         chain.push('mock');
       }
       return chain;
@@ -3011,7 +3326,7 @@ export class Transcriber {
     ) {
       chain.push('local');
     }
-    if (preference !== 'mock') chain.push('mock');
+    if (!offlineFallbackOnly && preference !== 'mock') chain.push('mock');
     return chain;
   }
 
@@ -3589,12 +3904,12 @@ export function createTranscriberFromSettings(settings: {
     openaiApiKey: transcription.openaiApiKey,
     groqApiKey: transcription.groqApiKey,
     openaiWhisperModel:
-      transcription.sttProvider === 'openai' && transcription.sttModel
-        ? transcription.sttModel
+      transcription.sttProvider === 'openai'
+        ? resolveCloudWhisperModel('openai', transcription.sttModel)
         : undefined,
     groqWhisperModel:
-      transcription.sttProvider === 'groq' && transcription.sttModel
-        ? transcription.sttModel
+      transcription.sttProvider === 'groq'
+        ? resolveCloudWhisperModel('groq', transcription.sttModel)
         : undefined,
     openaiCleanupModel:
       formatting.llmProvider === 'openai' && formatting.llmModel ? formatting.llmModel : undefined,

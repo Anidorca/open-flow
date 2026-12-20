@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import fsp, { type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { App } from 'electron';
 import type {
   ActiveAppContext,
@@ -21,6 +23,7 @@ import type { AppSettings } from './store';
 import {
   cleanupTranscript,
   createTranscriberFromSettings,
+  resolveCloudWhisperModel,
   Transcriber,
   type AudioInput,
   type DictionaryEntry,
@@ -30,6 +33,8 @@ import {
   type TranscriberConfig,
   type TranscriptionResult,
 } from './transcriber';
+
+const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // Public Domain Types
@@ -177,6 +182,7 @@ export interface CallSession {
   notes: CallNote[];
   tags: string[];
   starred: boolean;
+  autoDetected?: boolean;
   audioMeta: CallAudioMeta;
   error: string | null;
   createdAt: number;
@@ -191,6 +197,7 @@ export interface StartCallOptions {
   language?: string;
   participants?: string[];
   tags?: string[];
+  autoDetected?: boolean;
   localSpeakerLabel?: string;
   remoteSpeakerLabel?: string;
   /** If true and another call is currently active, stops the existing call first. */
@@ -240,6 +247,12 @@ export interface AddSegmentInput {
   source?: CallAudioSource;
   /** Apply rule cleanup / dictionary / snippets before storing. Default: false. */
   applyCleanup?: boolean;
+}
+
+export interface AppendTranscriptSegmentInput extends Omit<AddSegmentInput, 'text'> {
+  speaker?: string;
+  text: string;
+  durationMs?: number;
 }
 
 export interface UpdateSegmentInput {
@@ -607,6 +620,9 @@ export function detectCallPlatform(context?: ActiveAppContext | null): string | 
   }
   if (combined.includes('com.hnc.discord') || combined.includes('discord')) {
     return 'Discord';
+  }
+  if (combined.includes('net.whatsapp.whatsapp') || combined.includes('whatsapp')) {
+    return 'WhatsApp';
   }
   if (combined.includes('webex')) {
     return 'Webex';
@@ -1942,6 +1958,7 @@ function sanitizeCallSession(raw: unknown): CallSession | null {
     notes,
     tags: normalizeStringArray(raw.tags),
     starred: Boolean(raw.starred),
+    ...(raw.autoDetected ? { autoDetected: true } : {}),
     audioMeta: {
       sampleRate: clampInt(audioMetaRaw.sampleRate, 16000, 8000, 192000),
       channels: clampInt(audioMetaRaw.channels, 1, 1, 8),
@@ -2244,7 +2261,12 @@ export class CallsManager {
 
   public syncFromSettings(
     settings: Settings | AppSettings,
-    extras?: { dictionary?: DictionaryEntry[]; snippets?: SnippetEntry[] },
+    extras?: {
+      dictionary?: DictionaryEntry[];
+      snippets?: SnippetEntry[];
+      /** When true, only syncs summarizer/vocabulary without mutating an externally owned Transcriber. */
+      skipTranscriberSync?: boolean;
+    },
   ): void {
     if (extras?.dictionary) {
       this.dictionary = [...extras.dictionary];
@@ -2254,12 +2276,14 @@ export class CallsManager {
     }
 
     if ('transcription' in settings) {
-      this.transcriber = createTranscriberFromSettings({
-        transcription: settings.transcription,
-        formatting: settings.formatting,
-        dictionary: this.dictionary,
-        snippets: this.snippets,
-      });
+      if (!extras?.skipTranscriberSync) {
+        this.transcriber = createTranscriberFromSettings({
+          transcription: settings.transcription,
+          formatting: settings.formatting,
+          dictionary: this.dictionary,
+          snippets: this.snippets,
+        });
+      }
 
       const llmProvider = settings.formatting.llmProvider;
       const summaryProvider: CallSummaryProvider =
@@ -2287,27 +2311,37 @@ export class CallsManager {
     }
 
     const apiKeys = settings.apiKeys ?? {};
-    const sttProvider: ProviderPreference =
-      settings.transcriptionProvider === 'local-whisper'
-        ? 'whisper-local'
-        : settings.transcriptionProvider === 'deepgram'
-          ? 'auto'
-          : settings.transcriptionProvider;
+    if (!extras?.skipTranscriberSync) {
+      const sttProvider: ProviderPreference =
+        settings.transcriptionProvider === 'local-whisper'
+          ? 'whisper-local'
+          : settings.transcriptionProvider === 'deepgram'
+            ? 'auto'
+            : settings.transcriptionProvider;
 
-    this.transcriber.updateConfig({
-      provider: sttProvider,
-      openaiApiKey: apiKeys.openai || undefined,
-      groqApiKey: apiKeys.groq || undefined,
-      localEndpoint: settings.customEndpointUrl || undefined,
-      language: settings.language || undefined,
-      cleanupMode: settings.postProcessingEnabled ? 'hybrid' : 'off',
-      removeFillers: settings.removeFillerWords,
-      fixPunctuation: settings.autoPunctuation,
-      autoCapitalization: settings.autoCapitalization,
-      customPrompt: settings.customPrompt || undefined,
-      dictionary: this.dictionary,
-      snippets: this.snippets,
-    });
+      this.transcriber.updateConfig({
+        provider: sttProvider,
+        openaiApiKey: apiKeys.openai || undefined,
+        groqApiKey: apiKeys.groq || undefined,
+        openaiWhisperModel:
+          settings.transcriptionProvider === 'openai'
+            ? resolveCloudWhisperModel('openai', settings.transcriptionModel)
+            : undefined,
+        groqWhisperModel:
+          settings.transcriptionProvider === 'groq'
+            ? resolveCloudWhisperModel('groq', settings.transcriptionModel)
+            : undefined,
+        localEndpoint: settings.customEndpointUrl || undefined,
+        language: settings.language || undefined,
+        cleanupMode: settings.postProcessingEnabled ? 'hybrid' : 'off',
+        removeFillers: settings.removeFillerWords,
+        fixPunctuation: settings.autoPunctuation,
+        autoCapitalization: settings.autoCapitalization,
+        customPrompt: settings.customPrompt || undefined,
+        dictionary: this.dictionary,
+        snippets: this.snippets,
+      });
+    }
 
     this.summarizerConfig = {
       ...this.summarizerConfig,
@@ -2444,6 +2478,7 @@ export class CallsManager {
       notes: [],
       tags: normalizeStringArray(options.tags),
       starred: false,
+      ...(options.autoDetected ? { autoDetected: true } : {}),
       audioMeta: {
         sampleRate: 16000,
         channels: 1,
@@ -3047,6 +3082,57 @@ export class CallsManager {
       call: cloneValue(call),
     });
     return segmentSnapshot;
+  }
+
+  /**
+   * Appends a transcribed audio chunk segment to a call recording and returns both
+   * the newly appended segment and the refreshed call session snapshot.
+   */
+  public async appendTranscriptSegment(
+    callId: string,
+    input: AppendTranscriptSegmentInput,
+  ): Promise<{ segment: CallSegment; call: CallSession }> {
+    await this.ensureInitialized();
+    const call = this.findCallOrThrow(callId);
+    const defaultStartMs =
+      call.segments.length > 0
+        ? call.segments[call.segments.length - 1].endMs
+        : call.status === 'recording' || call.status === 'paused'
+          ? this.getCallElapsedMs(call)
+          : call.durationMs;
+    const startMs =
+      typeof input.startMs === 'number' && Number.isFinite(input.startMs)
+        ? Math.max(0, Math.round(input.startMs))
+        : defaultStartMs;
+    const durationMs =
+      typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs > 0
+        ? Math.round(input.durationMs)
+        : 0;
+    const endMs =
+      typeof input.endMs === 'number' && Number.isFinite(input.endMs)
+        ? Math.max(startMs, Math.round(input.endMs))
+        : startMs + durationMs;
+
+    const speakerLabel =
+      normalizeOptionalString(input.speakerLabel) ??
+      normalizeOptionalString(input.speaker) ??
+      'You';
+
+    const segment = await this.addSegment(callId, {
+      ...input,
+      speakerLabel,
+      source: input.source ?? 'mic',
+      isLocalUser: input.isLocalUser ?? (input.source ?? 'mic') === 'mic',
+      startMs,
+      endMs,
+    });
+
+    const updatedCall = this.findCallOrThrow(callId);
+    const callSnapshot = cloneValue(updatedCall);
+    if (callSnapshot.status === 'recording') {
+      recomputeCallMetrics(callSnapshot);
+    }
+    return { segment, call: callSnapshot };
   }
 
   public async updateSegment(
@@ -3782,7 +3868,7 @@ export function toCallRecording(call: CallSession): CallRecording {
     .map((n) => (n.title ? `${n.title}: ${n.content}` : n.content))
     .join('\n');
 
-  return {
+  const recording: CallRecording & { autoDetected?: boolean } = {
     id: call.id,
     title: call.title,
     platform: mapPlatformToShared(call.platform),
@@ -3800,8 +3886,437 @@ export function toCallRecording(call: CallSession): CallRecording {
     notes: userNotes || undefined,
     tags: [...call.tags],
     starred: call.starred,
+    ...(call.autoDetected ? { autoDetected: true } : {}),
     error: call.error,
     createdAt: call.createdAt,
     updatedAt: call.updatedAt,
   };
+  return recording;
+}
+
+// ---------------------------------------------------------------------------
+// macOS Automatic Call Detection (CallAutoDetector)
+// ---------------------------------------------------------------------------
+
+export interface DetectedCallInfo {
+  platform: string;
+  appName: string;
+  windowTitle: string;
+}
+
+export interface MacWindowEntry {
+  appName: string;
+  windowTitle: string;
+}
+
+const MAC_CALL_DETECTION_APPLESCRIPT = `tell application "System Events"
+  set runningList to name of every application process whose background only is false
+  set output to {}
+  repeat with p in runningList
+    set pname to p as text
+    if pname is "zoom.us" or pname is "MSTeams" or pname is "Microsoft Teams" or pname is "FaceTime" or pname is "Slack" or pname is "Discord" or pname is "WhatsApp" or pname is "Google Chrome" or pname is "Firefox" or pname is "firefox" or pname is "Safari" or pname is "Arc" or pname is "Brave Browser" or pname is "Microsoft Edge" then
+      try
+        set wnames to name of every window of application process pname
+        if (count of wnames) is 0 then
+          set end of output to (pname & "||")
+        else
+          repeat with wn in wnames
+            set end of output to (pname & "||" & (wn as text))
+          end repeat
+        end if
+      on error
+        set end of output to (pname & "||")
+      end try
+    end if
+  end repeat
+  set AppleScript's text item delimiters to linefeed
+  return output as text
+end tell`;
+
+const BROWSER_APP_NAMES = new Set([
+  'google chrome',
+  'firefox',
+  'safari',
+  'arc',
+  'brave browser',
+  'microsoft edge',
+]);
+
+function stripBidiControls(value: string): string {
+  return value.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
+}
+
+export function parseMacWindowLines(stdout: string): MacWindowEntry[] {
+  const entries: MacWindowEntry[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sepIndex = line.indexOf('||');
+    if (sepIndex === -1) continue;
+    const appName = stripBidiControls(line.slice(0, sepIndex));
+    const windowTitle = stripBidiControls(line.slice(sepIndex + 2));
+    if (appName) {
+      entries.push({ appName, windowTitle });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Inspects open macOS windows to determine whether an active call/meeting is running
+ * in Zoom, Microsoft Teams, FaceTime, Slack Huddle, Discord, WhatsApp, or Google Meet.
+ */
+export function detectActiveCallFromWindows(
+  entries: ReadonlyArray<MacWindowEntry>,
+): DetectedCallInfo | null {
+  if (entries.length === 0) {
+    return null;
+  }
+
+  let faceTimeWindowCount = 0;
+  let whatsAppWindowCount = 0;
+  let firstFaceTimeEntry: MacWindowEntry | null = null;
+  let firstWhatsAppEntry: MacWindowEntry | null = null;
+
+  for (const entry of entries) {
+    const appLower = entry.appName.toLowerCase();
+    const title = entry.windowTitle;
+    const titleLower = title.toLowerCase();
+
+    // 1. Zoom (zoom.us)
+    if (appLower === 'zoom.us' || appLower === 'zoom') {
+      if (/\b(?:zoom\s+meeting|zoom\s+webinar|zoom\s+share|meeting\s+id)\b/i.test(title)) {
+        return { platform: 'Zoom', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 2. Microsoft Teams (MSTeams / Microsoft Teams)
+    if (appLower === 'msteams' || appLower === 'microsoft teams') {
+      if (/\b(?:meeting|call|huddle)\b/i.test(title) && !/\bcalendar\b/i.test(title)) {
+        return { platform: 'Microsoft Teams', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 3. FaceTime
+    if (appLower === 'facetime') {
+      if (/\b(?:settings|preferences)\b/i.test(title)) {
+        continue;
+      }
+      faceTimeWindowCount += 1;
+      if (!firstFaceTimeEntry) firstFaceTimeEntry = entry;
+      if (titleLower && titleLower !== 'facetime') {
+        return { platform: 'FaceTime', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 4. Slack Huddle
+    if (appLower === 'slack') {
+      if (/\bhuddle\b/i.test(title)) {
+        return { platform: 'Slack Huddle', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 5. Discord (active voice/call window)
+    if (appLower === 'discord') {
+      if (/\b(?:voice\s+connected|huddle|stage|call)\b/i.test(title) || /\|\s*voice\b/i.test(title)) {
+        return { platform: 'Discord', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 6. WhatsApp (call window or second popout call window)
+    if (appLower === 'whatsapp') {
+      if (/\b(?:settings|preferences)\b/i.test(title)) {
+        continue;
+      }
+      whatsAppWindowCount += 1;
+      if (!firstWhatsAppEntry) firstWhatsAppEntry = entry;
+      if (
+        titleLower &&
+        titleLower !== 'whatsapp' &&
+        /\b(?:call|calling|video|voice|anruf)\b/i.test(title)
+      ) {
+        return { platform: 'WhatsApp', appName: entry.appName, windowTitle: title };
+      }
+      continue;
+    }
+
+    // 7. Google Meet in Chrome / Firefox / Safari / Arc / Brave / Edge
+    if (BROWSER_APP_NAMES.has(appLower)) {
+      if (
+        /google\s+meet/i.test(title) ||
+        /\bmeet\s*[-–—]\s*[a-z]{3}-[a-z]{4}-[a-z]{3}\b/i.test(title)
+      ) {
+        return { platform: 'Google Meet', appName: entry.appName, windowTitle: title };
+      }
+    }
+  }
+
+  // FaceTime and WhatsApp open a dedicated second window during an active call.
+  if (faceTimeWindowCount >= 2 && firstFaceTimeEntry) {
+    return {
+      platform: 'FaceTime',
+      appName: firstFaceTimeEntry.appName,
+      windowTitle: firstFaceTimeEntry.windowTitle || 'FaceTime Call',
+    };
+  }
+  if (whatsAppWindowCount >= 2 && firstWhatsAppEntry) {
+    return {
+      platform: 'WhatsApp',
+      appName: firstWhatsAppEntry.appName,
+      windowTitle: firstWhatsAppEntry.windowTitle || 'WhatsApp Call',
+    };
+  }
+
+  return null;
+}
+
+export async function probeMacActiveCall(): Promise<DetectedCallInfo | null> {
+  if (process.platform !== 'darwin') {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      '/usr/bin/osascript',
+      ['-e', MAC_CALL_DETECTION_APPLESCRIPT],
+      { timeout: 3000, maxBuffer: 512 * 1024 },
+    );
+    return detectActiveCallFromWindows(parseMacWindowLines(stdout));
+  } catch {
+    return null;
+  }
+}
+
+export interface CallAutoDetectorOptions {
+  callsManager: CallsManager;
+  /** Enable automatic call detection. Default: true. */
+  enabled?: boolean;
+  /** Polling interval in milliseconds. Default: 5000ms. */
+  pollIntervalMs?: number;
+  /** Number of consecutive missed checks (~10s at 5s interval) before auto-stopping. Default: 2. */
+  disappearChecksRequired?: number;
+  platform?: NodeJS.Platform;
+  /** Optional custom detector hook (used for tests). */
+  detectFn?: () => Promise<DetectedCallInfo | null>;
+  logger?: Pick<Console, 'warn' | 'error'>;
+}
+
+function formatCallTimeLabel(date: Date): string {
+  try {
+    return date.toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return date.toISOString().slice(11, 16);
+  }
+}
+
+/**
+ * Lightweight macOS meeting/call auto-detector that polls every 5 seconds via safe
+ * `execFile('/usr/bin/osascript', ...)` to auto-start and auto-stop call recordings.
+ * Automatically skipped under `VITEST` unless driven directly via `pollOnce()` / custom `detectFn`.
+ */
+export class CallAutoDetector extends EventEmitter {
+  private readonly callsManager: CallsManager;
+  private readonly pollIntervalMs: number;
+  private readonly disappearChecksRequired: number;
+  private readonly platform: NodeJS.Platform;
+  private readonly detectFn: () => Promise<DetectedCallInfo | null>;
+  private readonly logger?: Pick<Console, 'warn' | 'error'>;
+
+  private enabled: boolean;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private polling = false;
+  private autoStartedCallId: string | null = null;
+  private missedChecks = 0;
+  private lastDetectedSignature: string | null = null;
+  private dismissedSignature: string | null = null;
+  private stoppingAutoCallId: string | null = null;
+  private readonly callsManagerUnsubs: Array<() => void> = [];
+
+  constructor(options: CallAutoDetectorOptions) {
+    super();
+    this.callsManager = options.callsManager;
+    this.enabled = options.enabled ?? true;
+    this.pollIntervalMs = Math.max(1000, Math.round(options.pollIntervalMs ?? 5000));
+    this.disappearChecksRequired = Math.max(1, Math.round(options.disappearChecksRequired ?? 2));
+    this.platform = options.platform ?? process.platform;
+    this.detectFn = options.detectFn ?? probeMacActiveCall;
+    this.logger = options.logger;
+
+    if (typeof this.callsManager?.on === 'function') {
+      const handleManualStop = ({ call }: { call?: { id?: string } } = {}): void => {
+        const stoppedId = call?.id ?? null;
+        if (stoppedId && this.stoppingAutoCallId === stoppedId) {
+          return;
+        }
+        if (this.lastDetectedSignature) {
+          this.dismissedSignature = this.lastDetectedSignature;
+        }
+        if (!stoppedId || this.autoStartedCallId === stoppedId) {
+          this.autoStartedCallId = null;
+          this.missedChecks = 0;
+        }
+      };
+      this.callsManagerUnsubs.push(
+        this.callsManager.on('call:stopped', handleManualStop),
+        this.callsManager.on('call:cancelled', handleManualStop),
+      );
+    }
+  }
+
+  public getDismissedSignature(): string | null {
+    return this.dismissedSignature;
+  }
+
+  public markCurrentCallDismissed(): void {
+    if (this.lastDetectedSignature) {
+      this.dismissedSignature = this.lastDetectedSignature;
+    }
+    this.autoStartedCallId = null;
+    this.missedChecks = 0;
+  }
+
+  public dispose(): void {
+    this.stop();
+    for (const unsub of this.callsManagerUnsubs) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe errors during teardown.
+      }
+    }
+    this.callsManagerUnsubs.length = 0;
+  }
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  public isRunning(): boolean {
+    return this.timer !== null;
+  }
+
+  public setEnabled(enabled: boolean): void {
+    this.enabled = Boolean(enabled);
+    if (!this.enabled) {
+      this.stop();
+    } else if (!this.timer && this.platform === 'darwin' && !process.env.VITEST) {
+      this.start();
+    }
+  }
+
+  public start(): void {
+    if (!this.enabled || this.timer !== null) {
+      return;
+    }
+    if (this.platform !== 'darwin') {
+      return;
+    }
+    if (process.env.VITEST && this.detectFn === probeMacActiveCall) {
+      return;
+    }
+
+    this.timer = setInterval(() => {
+      void this.pollOnce();
+    }, this.pollIntervalMs);
+    this.timer.unref?.();
+    void this.pollOnce();
+  }
+
+  public stop(): void {
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.missedChecks = 0;
+  }
+
+  public async pollOnce(): Promise<void> {
+    if (!this.enabled || this.polling) {
+      return;
+    }
+    this.polling = true;
+    try {
+      const detected = await this.detectFn();
+
+      if (detected) {
+        const signature = `${detected.platform}|${detected.windowTitle}`;
+        this.lastDetectedSignature = signature;
+        this.missedChecks = 0;
+        const active = this.callsManager.getActiveCall();
+        if (!active) {
+          if (this.autoStartedCallId !== null) {
+            // The previously auto-started call ended externally (e.g. manually stopped).
+            this.autoStartedCallId = null;
+            this.dismissedSignature = signature;
+            return;
+          }
+          if (this.dismissedSignature === signature) {
+            return;
+          }
+          this.dismissedSignature = null;
+          const timeLabel = formatCallTimeLabel(new Date());
+          const started = await this.callsManager.startCall({
+            platform: detected.platform,
+            title: `${detected.platform} Call — ${timeLabel}`,
+            autoDetected: true,
+            tags: ['auto-detected'],
+            appContext: {
+              appName: detected.appName,
+              bundleId: null,
+              processName: detected.appName,
+              windowTitle: detected.windowTitle || null,
+              url: null,
+            },
+          });
+          this.autoStartedCallId = started.id;
+          this.emit('call-updated', toCallRecording(started));
+        }
+        return;
+      }
+
+      this.lastDetectedSignature = null;
+      this.dismissedSignature = null;
+
+      if (!this.autoStartedCallId) {
+        return;
+      }
+
+      const active = this.callsManager.getActiveCall();
+      if (!active || active.id !== this.autoStartedCallId) {
+        // User manually stopped or replaced the auto-detected call.
+        this.autoStartedCallId = null;
+        this.missedChecks = 0;
+        return;
+      }
+
+      this.missedChecks += 1;
+      if (this.missedChecks >= this.disappearChecksRequired) {
+        const callIdToStop = this.autoStartedCallId;
+        this.stoppingAutoCallId = callIdToStop;
+        this.autoStartedCallId = null;
+        this.missedChecks = 0;
+        try {
+          const stopped = await this.callsManager.stopCall(callIdToStop, {
+            autoGenerateSummary: true,
+          });
+          this.emit('call-updated', toCallRecording(stopped));
+        } finally {
+          if (this.stoppingAutoCallId === callIdToStop) {
+            this.stoppingAutoCallId = null;
+          }
+        }
+      }
+    } catch (error) {
+      this.logger?.warn?.('[CallAutoDetector] Poll error:', error);
+    } finally {
+      this.polling = false;
+    }
+  }
 }

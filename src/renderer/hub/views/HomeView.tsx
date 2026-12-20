@@ -101,6 +101,11 @@ export interface HomeViewProps {
   className?: string;
 }
 
+interface MicOption {
+  deviceId: string;
+  label: string;
+}
+
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
 }
@@ -137,11 +142,8 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
 
-/**
- * Matches `window.openflow` from `src/preload/index.ts` as well as optional
- * fallback bridge shapes (`window.openFlow`, `window.electronAPI`).
- */
 interface PreloadBridgeLike {
+  isWebShim?: boolean;
   invoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
   on?: (channel: string, cb: (payload: unknown) => void) => (() => void) | void;
   app?: {
@@ -149,6 +151,9 @@ interface PreloadBridgeLike {
     checkPermissions?: () => Promise<unknown>;
     requestPermission?: (kind: 'microphone' | 'accessibility') => Promise<boolean>;
     openPermissionSettings?: (kind: 'microphone' | 'accessibility') => Promise<boolean>;
+  };
+  audio?: {
+    listDevices?: () => Promise<Array<{ deviceId: string; label: string; isDefault?: boolean }>>;
   };
   dictation?: {
     start?: (options?: { mode?: string }) => Promise<void>;
@@ -171,6 +176,7 @@ interface PreloadBridgeLike {
   };
   settings?: {
     get?: () => Promise<unknown>;
+    update?: (patch: Record<string, unknown>) => Promise<unknown>;
   };
   events?: {
     onStateChanged?: (cb: (state: unknown) => void) => (() => void) | void;
@@ -181,21 +187,11 @@ interface PreloadBridgeLike {
     onError?: (cb: (error: unknown) => void) => (() => void) | void;
   };
   getStats?: () => Promise<unknown>;
-  getPermissions?: () => Promise<unknown>;
-  requestPermission?: (kind: PermissionKind) => Promise<unknown>;
-  openPermissionSettings?: (kind: PermissionKind) => Promise<unknown>;
   startTestDictation?: () => Promise<void>;
   stopTestDictation?: () => Promise<void>;
   stats?: {
     get?: () => Promise<unknown>;
     onUpdate?: (cb: (stats: unknown) => void) => (() => void) | void;
-  };
-  permissions?: {
-    check?: () => Promise<unknown>;
-    get?: () => Promise<unknown>;
-    request?: (kind: PermissionKind) => Promise<unknown>;
-    openSettings?: (kind: PermissionKind) => Promise<unknown>;
-    onChange?: (cb: (perms: unknown) => void) => (() => void) | void;
   };
 }
 
@@ -207,55 +203,11 @@ interface BridgeWindowLike {
   webkitSpeechRecognition?: SpeechRecognitionConstructor;
 }
 
-interface EngineSummary {
-  providerLabel: string;
-  styleLabel: string | null;
-}
-
-interface QuickPromptPreset {
-  id: string;
-  label: string;
-  sample: string;
-}
-
 const DEFAULT_BASELINE_TYPING_WPM = AVERAGE_TYPING_WPM;
-const DEFAULT_SHORTCUT_LABEL = 'Fn';
-const DEFAULT_MAX_RECENT_ITEMS = 5;
-const RECENT_FETCH_LIMIT = 60;
-const WAVE_BAR_COUNT = 24;
+const DEFAULT_SHORTCUT_LABEL = 'Control';
+const DEFAULT_MAX_RECENT_ITEMS = 3;
+const RECENT_FETCH_LIMIT = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-const QUICK_TEST_PROMPTS: readonly QuickPromptPreset[] = [
-  {
-    id: 'slack',
-    label: 'Slack update',
-    sample: 'Hey team, um, let us push the release review to Thursday at 10 AM.',
-  },
-  {
-    id: 'email',
-    label: 'Email reply',
-    sample: 'Thanks for sending the proposal over. I will review the timeline this afternoon.',
-  },
-  {
-    id: 'cleanup',
-    label: 'Filler cleanup',
-    sample: 'So basically I wanted to, like, quickly test how cleanly Open Flow formats speech.',
-  },
-  {
-    id: 'notes',
-    label: 'Product note',
-    sample: 'Action items: finalize onboarding copy, verify microphone levels, and ship build.',
-  },
-];
-
-const PROVIDER_LABELS: Record<string, string> = {
-  'whisper-local': 'Local Whisper',
-  'local-whisper': 'Local Whisper',
-  openai: 'OpenAI Whisper',
-  groq: 'Groq Whisper',
-  deepgram: 'Deepgram',
-  custom: 'Custom STT',
-};
 
 const DEFAULT_STATS: HomeStats = {
   averageWpm: 0,
@@ -267,23 +219,14 @@ const DEFAULT_STATS: HomeStats = {
   baselineTypingWpm: DEFAULT_BASELINE_TYPING_WPM,
 };
 
-const DEFAULT_PERMISSIONS: PermissionStatusMap = {
-  microphone: 'unknown',
-  accessibility: 'unknown',
-};
-
 function getBridgeWindow(): BridgeWindowLike | undefined {
-  if (typeof window === 'undefined') {
-    return undefined;
-  }
+  if (typeof window === 'undefined') return undefined;
   return window as unknown as BridgeWindowLike;
 }
 
 function getBridge(): PreloadBridgeLike | undefined {
   const win = getBridgeWindow();
-  if (!win) {
-    return undefined;
-  }
+  if (!win) return undefined;
   return win.openflow ?? win.openFlow ?? win.electronAPI;
 }
 
@@ -299,6 +242,13 @@ function readFiniteNumber(value: unknown): number | undefined {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function cleanMicLabel(raw: string): string {
+  return raw
+    .replace(/^Default\s*-\s*/i, '')
+    .replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')
+    .trim();
 }
 
 function extractTranscriptText(record: Record<string, unknown>): {
@@ -318,22 +268,13 @@ function extractTranscriptText(record: Record<string, unknown>): {
 }
 
 export function normalizePermissionState(value: unknown): PermissionState {
-  if (typeof value === 'boolean') {
-    return value ? 'granted' : 'denied';
-  }
+  if (typeof value === 'boolean') return value ? 'granted' : 'denied';
   if (typeof value === 'string') {
     const lower = value.trim().toLowerCase();
-    if (
-      lower === 'granted' ||
-      lower === 'authorized' ||
-      lower === 'allowed' ||
-      lower === 'trusted'
-    ) {
+    if (lower === 'granted' || lower === 'authorized' || lower === 'allowed' || lower === 'trusted') {
       return 'granted';
     }
-    if (lower === 'denied' || lower === 'refused') {
-      return 'denied';
-    }
+    if (lower === 'denied' || lower === 'refused') return 'denied';
     if (
       lower === 'not-determined' ||
       lower === 'not_determined' ||
@@ -342,51 +283,20 @@ export function normalizePermissionState(value: unknown): PermissionState {
     ) {
       return 'not-determined';
     }
-    if (lower === 'restricted') {
-      return 'restricted';
-    }
+    if (lower === 'restricted') return 'restricted';
   }
   return 'unknown';
 }
 
-function normalizePermissionMap(raw: unknown): Partial<PermissionStatusMap> {
-  if (!isRecord(raw)) {
-    return {};
-  }
-  const next: Partial<PermissionStatusMap> = {};
-  if ('microphone' in raw) {
-    next.microphone = normalizePermissionState(raw.microphone);
-  }
-  if ('accessibility' in raw) {
-    next.accessibility = normalizePermissionState(raw.accessibility);
-  }
-  if ('inputMonitoring' in raw && raw.inputMonitoring !== undefined) {
-    next.inputMonitoring = normalizePermissionState(raw.inputMonitoring);
-  }
-  return next;
-}
-
-/**
- * Accepts both `HomeStats` and `TranscriptStats` (`totalWords`, `totalTranscripts`,
- * `averageWpm`, `estimatedTimeSavedMs`) or `HubStats` (`wordsToday`, `totalDictations`,
- * `timeSavedMinutes`).
- */
 function normalizeStats(raw: unknown): Partial<HomeStats> {
-  if (!isRecord(raw)) {
-    return {};
-  }
+  if (!isRecord(raw)) return {};
   const next: Partial<HomeStats> = {};
 
   const averageWpm = readFiniteNumber(raw.averageWpm);
-  if (averageWpm !== undefined) {
-    next.averageWpm = averageWpm;
-  }
+  if (averageWpm !== undefined) next.averageWpm = averageWpm;
 
-  const wordsDictated =
-    readFiniteNumber(raw.wordsDictated) ?? readFiniteNumber(raw.totalWords);
-  if (wordsDictated !== undefined) {
-    next.wordsDictated = wordsDictated;
-  }
+  const wordsDictated = readFiniteNumber(raw.wordsDictated) ?? readFiniteNumber(raw.totalWords);
+  if (wordsDictated !== undefined) next.wordsDictated = wordsDictated;
 
   const timeSavedSeconds = readFiniteNumber(raw.timeSavedSeconds);
   const estimatedTimeSavedMs = readFiniteNumber(raw.estimatedTimeSavedMs);
@@ -403,20 +313,13 @@ function normalizeStats(raw: unknown): Partial<HomeStats> {
     readFiniteNumber(raw.dictationCount) ??
     readFiniteNumber(raw.totalTranscripts) ??
     readFiniteNumber(raw.totalDictations);
-  if (dictationCount !== undefined) {
-    next.dictationCount = dictationCount;
-  }
+  if (dictationCount !== undefined) next.dictationCount = dictationCount;
 
-  const todayWords =
-    readFiniteNumber(raw.todayWords) ?? readFiniteNumber(raw.wordsToday);
-  if (todayWords !== undefined) {
-    next.todayWords = todayWords;
-  }
+  const todayWords = readFiniteNumber(raw.todayWords) ?? readFiniteNumber(raw.wordsToday);
+  if (todayWords !== undefined) next.todayWords = todayWords;
 
   const dailyStreakDays = readFiniteNumber(raw.dailyStreakDays);
-  if (dailyStreakDays !== undefined) {
-    next.dailyStreakDays = dailyStreakDays;
-  }
+  if (dailyStreakDays !== undefined) next.dailyStreakDays = dailyStreakDays;
 
   const baselineTypingWpm = readFiniteNumber(raw.baselineTypingWpm);
   if (baselineTypingWpm !== undefined && baselineTypingWpm > 0) {
@@ -427,14 +330,10 @@ function normalizeStats(raw: unknown): Partial<HomeStats> {
 }
 
 export function normalizeRecentItem(raw: unknown): RecentActivityItem | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
+  if (!isRecord(raw)) return null;
   const { formattedText, rawText } = extractTranscriptText(raw);
   const error = readNonEmptyString(raw.error);
-  if (!formattedText && !error) {
-    return null;
-  }
+  if (!formattedText && !error) return null;
 
   const createdAt = readFiniteNumber(raw.createdAt) ?? Date.now();
   const id =
@@ -451,9 +350,7 @@ export function normalizeRecentItem(raw: unknown): RecentActivityItem | null {
   const rawTrimmed = rawText.trim();
   const formattedTrimmed = formattedText.trim();
   const hasCleanupChanges =
-    Boolean(rawTrimmed) &&
-    Boolean(formattedTrimmed) &&
-    rawTrimmed !== formattedTrimmed;
+    Boolean(rawTrimmed) && Boolean(formattedTrimmed) && rawTrimmed !== formattedTrimmed;
 
   return {
     id,
@@ -482,9 +379,7 @@ function normalizeRecentList(raw: unknown): RecentActivityItem[] {
   const normalized: RecentActivityItem[] = [];
   for (const entry of list) {
     const item = normalizeRecentItem(entry);
-    if (!item || seen.has(item.id)) {
-      continue;
-    }
+    if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
     normalized.push(item);
   }
@@ -496,17 +391,28 @@ interface InputAndNotchSummary {
   mouseButton: string | null;
   mouseSendButton: string | null;
   overlayPosition: 'top' | 'bottom' | 'cursor';
-  notchStyle: 'notch' | 'pill';
+  inputDeviceId: string | null;
+  inputDeviceLabel: string | null;
 }
 
 function formatShortcutPill(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   const lower = trimmed.toLowerCase().replace(/\s+/g, '');
-  if (lower === 'control+alt' || lower === 'ctrl+alt' || lower === 'control+option' || lower === 'ctrl+option') {
+  if (
+    lower === 'control+alt' ||
+    lower === 'ctrl+alt' ||
+    lower === 'control+option' ||
+    lower === 'ctrl+option'
+  ) {
     return 'Ctrl + Option';
   }
   if (lower === 'rightalt' || lower === 'rightoption') return 'Right Option';
+  if (lower === 'leftalt' || lower === 'leftoption') return 'Left Option';
+  if (lower === 'control' || lower === 'ctrl') return 'Control';
+  if (lower === 'leftcontrol' || lower === 'leftctrl') return 'Left Control';
+  if (lower === 'rightcontrol' || lower === 'rightctrl') return 'Right Control';
+  if (lower === 'capslock') return 'Caps Lock';
   if (lower === 'fn' || lower === 'globe') return 'Fn';
   if (lower === 'alt+space' || lower === 'option+space') return 'Option + Space';
   if (lower === 'mouse4' || lower === 'mouseback') return 'Mouse 4 (Back)';
@@ -526,30 +432,17 @@ function formatNotchPlacementLabel(position: 'top' | 'bottom' | 'cursor'): strin
   return 'Top Notch';
 }
 
-function extractShortcutFromSettings(raw: unknown): string | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  if (isRecord(raw.hotkeys)) {
-    const candidate = raw.hotkeys.pushToTalk ?? raw.hotkeys.toggleDictation;
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      return candidate.trim();
-    }
-  }
-  if (typeof raw.pushToTalkHotkey === 'string' && raw.pushToTalkHotkey.trim().length > 0) {
-    return raw.pushToTalkHotkey.trim();
-  }
-  return null;
-}
-
 function extractInputAndNotchFromSettings(raw: unknown): InputAndNotchSummary | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
+  if (!isRecord(raw)) return null;
   const hotkeys = isRecord(raw.hotkeys) ? raw.hotkeys : undefined;
   const general = isRecord(raw.general) ? raw.general : undefined;
+  const audio = isRecord(raw.audio) ? raw.audio : undefined;
 
-  const shortcut = extractShortcutFromSettings(raw);
+  const rawShortcut =
+    readNonEmptyString(hotkeys?.pushToTalk) ??
+    readNonEmptyString(hotkeys?.toggleDictation) ??
+    readNonEmptyString(raw.pushToTalkHotkey);
+
   const mouseButton =
     readNonEmptyString(hotkeys?.mouseButton) ?? readNonEmptyString(raw.mouseButton);
   const mouseSendButton =
@@ -559,55 +452,33 @@ function extractInputAndNotchFromSettings(raw: unknown): InputAndNotchSummary | 
   const overlayPosition: 'top' | 'bottom' | 'cursor' =
     rawPos === 'top' || rawPos === 'bottom' || rawPos === 'cursor' ? rawPos : 'bottom';
 
-  const rawStyle = general?.notchStyle ?? raw.notchStyle;
-  const notchStyle: 'notch' | 'pill' = rawStyle === 'notch' ? 'notch' : 'pill';
+  const inputDeviceId =
+    typeof audio?.inputDeviceId === 'string'
+      ? audio.inputDeviceId
+      : typeof raw.microphoneId === 'string'
+        ? raw.microphoneId
+        : null;
+
+  const inputDeviceLabel =
+    typeof audio?.inputDeviceLabel === 'string' && audio.inputDeviceLabel.trim()
+      ? audio.inputDeviceLabel.trim()
+      : typeof raw.inputDeviceLabel === 'string' && raw.inputDeviceLabel.trim()
+        ? raw.inputDeviceLabel.trim()
+        : null;
 
   return {
-    shortcut,
+    shortcut: rawShortcut,
     mouseButton,
     mouseSendButton,
     overlayPosition,
-    notchStyle,
+    inputDeviceId,
+    inputDeviceLabel,
   };
-}
-
-function extractEngineSummary(raw: unknown): EngineSummary | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  let providerRaw: string | null = null;
-  let styleRaw: string | null = null;
-
-  if (isRecord(raw.transcription)) {
-    providerRaw = readNonEmptyString(raw.transcription.sttProvider);
-  } else {
-    providerRaw = readNonEmptyString(raw.transcriptionProvider);
-  }
-
-  if (isRecord(raw.formatting)) {
-    styleRaw = readNonEmptyString(raw.formatting.defaultStyle);
-  } else {
-    styleRaw = readNonEmptyString(raw.tone);
-  }
-
-  if (!providerRaw && !styleRaw) {
-    return null;
-  }
-
-  const providerLabel = providerRaw
-    ? PROVIDER_LABELS[providerRaw] ?? providerRaw
-    : 'Voice Engine';
-  const styleLabel = styleRaw
-    ? `${styleRaw.charAt(0).toUpperCase()}${styleRaw.slice(1)}`
-    : null;
-  return { providerLabel, styleLabel };
 }
 
 export function countWords(text: string): number {
   const trimmed = text.trim();
-  if (!trimmed) {
-    return 0;
-  }
+  if (!trimmed) return 0;
   return trimmed.split(/\s+/).length;
 }
 
@@ -616,9 +487,7 @@ export function computeTimeSavedSeconds(
   averageWpm: number,
   baselineTypingWpm = DEFAULT_BASELINE_TYPING_WPM
 ): number {
-  if (wordsDictated <= 0 || averageWpm <= 0 || baselineTypingWpm <= 0) {
-    return 0;
-  }
+  if (wordsDictated <= 0 || averageWpm <= 0 || baselineTypingWpm <= 0) return 0;
   const typingSeconds = (wordsDictated / baselineTypingWpm) * 60;
   const dictationSeconds = (wordsDictated / averageWpm) * 60;
   return Math.max(0, Math.round(typingSeconds - dictationSeconds));
@@ -632,21 +501,13 @@ export function formatNumber(value: number): string {
 
 export function formatTimeSaved(totalSeconds: number): string {
   const seconds = Math.max(0, Math.round(totalSeconds));
-  if (seconds === 0) {
-    return '0m';
-  }
-  if (seconds < 60) {
-    return '< 1m';
-  }
+  if (seconds === 0) return '0m';
+  if (seconds < 60) return '< 1m';
   const totalMinutes = Math.round(seconds / 60);
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
-  if (hours === 0) {
-    return `${minutes}m`;
-  }
-  if (minutes === 0) {
-    return `${hours}h`;
-  }
+  if (hours === 0) return `${minutes}m`;
+  if (minutes === 0) return `${hours}h`;
   return `${hours}h ${minutes}m`;
 }
 
@@ -654,43 +515,6 @@ export function formatTimer(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return `${mins}:${secs.toString().padStart(2, '0')}`;
-}
-
-export function formatRelativeTime(timestamp: number, now = Date.now()): string {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) {
-    return '';
-  }
-  const diffMs = Math.max(0, now - timestamp);
-  const diffMin = Math.floor(diffMs / 60_000);
-  if (diffMin < 1) {
-    return 'Just now';
-  }
-  if (diffMin < 60) {
-    return `${diffMin}m ago`;
-  }
-  const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24 && getDayKey(timestamp) === getDayKey(now)) {
-    return `${diffHours}h ago`;
-  }
-  const yesterdayKey = getDayKey(now - MS_PER_DAY);
-  if (getDayKey(timestamp) === yesterdayKey) {
-    return 'Yesterday';
-  }
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-  }).format(new Date(timestamp));
-}
-
-function formatDurationCompact(durationMs: number): string | null {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) {
-    return null;
-  }
-  const seconds = Math.max(1, Math.round(durationMs / 1000));
-  if (seconds < 60) {
-    return `${seconds}s`;
-  }
-  return formatTimer(seconds);
 }
 
 function getDayKey(timestamp: number): string {
@@ -706,6 +530,21 @@ function startOfLocalDay(timestamp: number): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
+export function formatRelativeTime(timestamp: number, now = Date.now()): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
+  const diffMs = Math.max(0, now - timestamp);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24 && getDayKey(timestamp) === getDayKey(now)) return `${diffHours}h ago`;
+  const yesterdayKey = getDayKey(now - MS_PER_DAY);
+  if (getDayKey(timestamp) === yesterdayKey) return 'Yesterday';
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(
+    new Date(timestamp)
+  );
+}
+
 export function computeActivitySummary(
   items: ReadonlyArray<RecentActivityItem>,
   now = Date.now()
@@ -714,9 +553,7 @@ export function computeActivitySummary(
   const appCounts = new Map<string, number>();
 
   for (const item of items) {
-    if (!Number.isFinite(item.createdAt) || item.createdAt <= 0) {
-      continue;
-    }
+    if (!Number.isFinite(item.createdAt) || item.createdAt <= 0) continue;
     const key = getDayKey(item.createdAt);
     const prev = dayTotals.get(key) ?? { words: 0, count: 0 };
     dayTotals.set(key, {
@@ -781,15 +618,13 @@ export function computeActivitySummary(
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) {
-    return false;
-  }
+  if (!text) return false;
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall through to execCommand copy fallback.
+      // Fall through to execCommand fallback.
     }
   }
   if (typeof document !== 'undefined') {
@@ -812,65 +647,11 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
-function buildWaveBars(level: number, bands: number[] | undefined, tick: number, active: boolean): number[] {
-  const result: number[] = [];
-  for (let i = 0; i < WAVE_BAR_COUNT; i += 1) {
-    if (!active) {
-      const center = (WAVE_BAR_COUNT - 1) / 2;
-      const dist = Math.abs(i - center) / center;
-      result.push(0.14 + (1 - dist) * 0.08);
-      continue;
-    }
-    const bandVal =
-      bands && bands.length > 0
-        ? bands[Math.floor((i / WAVE_BAR_COUNT) * bands.length)] ?? level
-        : level;
-    const clampedLevel = Math.max(0.08, Math.min(1, Number.isFinite(bandVal) ? bandVal : 0.15));
-    const wave =
-      0.55 +
-      0.45 * Math.sin(tick * 0.45 + i * 0.58) * Math.cos(tick * 0.23 - i * 0.27);
-    const center = (WAVE_BAR_COUNT - 1) / 2;
-    const envelope = 1 - Math.abs(i - center) / (center * 1.45);
-    const height = Math.max(0.16, Math.min(1, clampedLevel * (0.45 + 0.55 * wave) * envelope + 0.16));
-    result.push(height);
-  }
-  return result;
-}
-
 async function fetchStatsFromBridge(bridge: PreloadBridgeLike): Promise<Partial<HomeStats> | null> {
-  if (bridge.transcripts?.stats) {
-    return normalizeStats(await bridge.transcripts.stats());
-  }
-  if (bridge.stats?.get) {
-    return normalizeStats(await bridge.stats.get());
-  }
-  if (bridge.getStats) {
-    return normalizeStats(await bridge.getStats());
-  }
-  if (bridge.invoke) {
-    return normalizeStats(await bridge.invoke('transcripts:stats'));
-  }
-  return null;
-}
-
-async function fetchPermissionsFromBridge(
-  bridge: PreloadBridgeLike
-): Promise<Partial<PermissionStatusMap> | null> {
-  if (bridge.app?.checkPermissions) {
-    return normalizePermissionMap(await bridge.app.checkPermissions());
-  }
-  if (bridge.permissions?.check) {
-    return normalizePermissionMap(await bridge.permissions.check());
-  }
-  if (bridge.permissions?.get) {
-    return normalizePermissionMap(await bridge.permissions.get());
-  }
-  if (bridge.getPermissions) {
-    return normalizePermissionMap(await bridge.getPermissions());
-  }
-  if (bridge.invoke) {
-    return normalizePermissionMap(await bridge.invoke('app:check-permissions'));
-  }
+  if (bridge.transcripts?.stats) return normalizeStats(await bridge.transcripts.stats());
+  if (bridge.stats?.get) return normalizeStats(await bridge.stats.get());
+  if (bridge.getStats) return normalizeStats(await bridge.getStats());
+  if (bridge.invoke) return normalizeStats(await bridge.invoke('transcripts:stats'));
   return null;
 }
 
@@ -887,57 +668,64 @@ async function fetchRecentFromBridge(bridge: PreloadBridgeLike): Promise<RecentA
   return null;
 }
 
-interface PermissionMeta {
-  kind: PermissionKind;
-  title: string;
-  description: string;
-  required: boolean;
-}
+async function enumerateMicrophones(): Promise<{ defaultLabel: string; devices: MicOption[] }> {
+  const devices: MicOption[] = [];
+  const seen = new Set<string>();
+  let defaultLabel = 'Mac Default Microphone';
 
-const PERMISSION_CATALOG: readonly PermissionMeta[] = [
-  {
-    kind: 'microphone',
-    title: 'Microphone',
-    description: 'Captures your voice locally for live speech-to-text transcription.',
-    required: true,
-  },
-  {
-    kind: 'accessibility',
-    title: 'Accessibility',
-    description: 'Inserts dictated text directly into whichever app you are focused on.',
-    required: true,
-  },
-  {
-    kind: 'inputMonitoring',
-    title: 'Input Monitoring',
-    description: 'Listens for your push-to-talk hotkey globally across all apps.',
-    required: false,
-  },
-];
+  const addDevice = (deviceId: string, rawLabel: string) => {
+    const id = deviceId.trim();
+    if (!id) return;
+    if (id === 'default') {
+      const cleaned = cleanMicLabel(rawLabel);
+      if (cleaned) defaultLabel = `Mac Default (${cleaned})`;
+      return;
+    }
+    if (id === 'communications') return;
+    if (seen.has(id)) return;
+    seen.add(id);
+    const cleaned = cleanMicLabel(rawLabel);
+    devices.push({
+      deviceId: id,
+      label: cleaned || `Microphone ${devices.length + 1}`,
+    });
+  };
 
-function getPermissionBadge(state: PermissionState): {
-  label: string;
-  tone: 'success' | 'warning' | 'danger' | 'neutral';
-} {
-  switch (state) {
-    case 'granted':
-      return { label: 'Granted', tone: 'success' };
-    case 'denied':
-      return { label: 'Denied', tone: 'danger' };
-    case 'restricted':
-      return { label: 'Restricted', tone: 'danger' };
-    case 'not-determined':
-      return { label: 'Not granted', tone: 'warning' };
-    default:
-      return { label: 'Check needed', tone: 'neutral' };
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      for (const dev of list) {
+        if (dev.kind === 'audioinput') {
+          addDevice(dev.deviceId, dev.label);
+        }
+      }
+    } catch {
+      // Ignore permission / sandbox errors.
+    }
   }
+
+  const bridge = getBridge();
+  if (devices.length === 0 && bridge?.audio?.listDevices) {
+    try {
+      const bridgeList = await bridge.audio.listDevices();
+      if (Array.isArray(bridgeList)) {
+        for (const dev of bridgeList) {
+          addDevice(dev.deviceId, dev.label);
+        }
+      }
+    } catch {
+      // Ignore bridge errors.
+    }
+  }
+
+  return { defaultLabel, devices };
 }
 
 /* ==========================================================================
-   Inline Icons
+   Minimal Inline Icons
    ========================================================================== */
 
-const MicIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
+const MicIcon: React.FC<{ size?: number }> = ({ size = 15 }) => (
   <svg
     width={size}
     height={size}
@@ -956,130 +744,13 @@ const MicIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
   </svg>
 );
 
-const StopIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
+const StopIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
     <rect x="6" y="6" width="12" height="12" rx="2.5" />
   </svg>
 );
 
-const BoltIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-  </svg>
-);
-
-const ClockIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <circle cx="12" cy="12" r="9" />
-    <polyline points="12 7 12 12 15.5 14" />
-  </svg>
-);
-
-const TextIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M4 6h16" />
-    <path d="M4 12h12" />
-    <path d="M4 18h8" />
-  </svg>
-);
-
-const FlameIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M12 2c1 3 4 5.2 4 9a4 4 0 1 1-8 0c0-1.9.8-3.6 2-5-.2 1.6.7 2.8 2 3-1-2.5-.5-4.8 0-7z" />
-  </svg>
-);
-
-const ActivityIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-  </svg>
-);
-
-const ShieldCheckIcon: React.FC<{ size?: number }> = ({ size = 16 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M12 2l7 3.5v6c0 4.8-3 8.8-7 10.5-4-1.7-7-5.7-7-10.5v-6L12 2z" />
-    <polyline points="9 12 11.2 14.2 15.5 9.8" />
-  </svg>
-);
-
-const RefreshIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <polyline points="23 4 23 10 17 10" />
-    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-  </svg>
-);
-
-const CopyIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+const CopyIcon: React.FC<{ size?: number }> = ({ size = 13 }) => (
   <svg
     width={size}
     height={size}
@@ -1096,14 +767,14 @@ const CopyIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
   </svg>
 );
 
-const CheckIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+const CheckIcon: React.FC<{ size?: number }> = ({ size = 13 }) => (
   <svg
     width={size}
     height={size}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth="2.2"
+    strokeWidth="2.4"
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
@@ -1112,963 +783,376 @@ const CheckIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
   </svg>
 );
 
-const SparkleIcon: React.FC<{ size?: number }> = ({ size = 13 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
-  </svg>
-);
-
-const ArrowRightIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <line x1="5" y1="12" x2="19" y2="12" />
-    <polyline points="12 5 19 12 12 19" />
-  </svg>
-);
-
 /* ==========================================================================
-   Subcomponents
-   ========================================================================== */
-
-interface StatCardProps {
-  label: string;
-  value: string;
-  detail: string;
-  badge?: string;
-  badgeTone?: 'brand' | 'success' | 'warm';
-  icon: React.ReactNode;
-  footerExtra?: React.ReactNode;
-}
-
-const StatCard: React.FC<StatCardProps> = ({
-  label,
-  value,
-  detail,
-  badge,
-  badgeTone = 'brand',
-  icon,
-  footerExtra,
-}) => (
-  <article className="of-home-stat-card">
-    <div className="of-home-stat-top">
-      <span className="of-home-stat-label">{label}</span>
-      <span className="of-home-stat-icon">{icon}</span>
-    </div>
-    <div className="of-home-stat-value-row">
-      <span className="of-home-stat-value">{value}</span>
-      {badge ? (
-        <span className={`of-home-stat-badge of-home-stat-badge--${badgeTone}`}>
-          {badge}
-        </span>
-      ) : null}
-    </div>
-    <p className="of-home-stat-detail">{detail}</p>
-    {footerExtra}
-  </article>
-);
-
-/* ==========================================================================
-   Scoped Wispr-Inspired Styles
+   Calm Akai Styles (Obsidian #090802 + Clean #141413 Cards + Mint #c2eae0)
    ========================================================================== */
 
 const SCOPED_STYLES = `
 .of-home-root {
-  --of-bg: var(--hub-bg-canvas, #f7f7fa);
-  --of-surface: var(--hub-bg-surface, #ffffff);
-  --of-surface-muted: var(--hub-bg-surface-subtle, #f2f2f6);
-  --of-surface-hover: var(--hub-bg-surface-hover, rgba(20, 20, 24, 0.04));
-  --of-border: var(--hub-border-subtle, rgba(20, 20, 24, 0.085));
-  --of-border-strong: var(--hub-border-strong, rgba(20, 20, 24, 0.16));
-  --of-text: var(--hub-text-primary, #141418);
-  --of-text-muted: var(--hub-text-secondary, #5c5c66);
-  --of-text-tertiary: var(--hub-text-tertiary, #8a8a94);
-  --of-accent: var(--hub-text-primary, #141418);
-  --of-accent-fg: var(--hub-bg-surface, #ffffff);
-  --of-brand: var(--hub-accent, #007aff);
-  --of-brand-soft: var(--hub-accent-soft, rgba(0, 122, 255, 0.12));
-  --of-success: var(--hub-status-ready, #15803d);
-  --of-success-bg: rgba(40, 205, 65, 0.13);
-  --of-warning: #b45309;
-  --of-warning-bg: rgba(255, 159, 10, 0.14);
-  --of-danger: var(--hub-danger, #dc2626);
-  --of-danger-bg: var(--hub-danger-soft, rgba(255, 59, 48, 0.12));
-  --of-neutral-bg: rgba(128, 128, 140, 0.12);
-  --of-shadow: var(--hub-shadow-sm, 0 1px 3px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03));
+  --of-surface: var(--hub-bg-surface, #141413);
+  --of-surface-subtle: var(--hub-bg-surface-subtle, #1b1a16);
+  --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.055));
+  --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.08));
+  --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
+  --of-text: var(--hub-text-primary, #f4f4f2);
+  --of-muted: var(--hub-text-secondary, rgba(244, 244, 242, 0.62));
+  --of-subtle: var(--hub-text-tertiary, rgba(244, 244, 242, 0.38));
+  --of-mint: var(--hub-accent, #c2eae0);
+  --of-mint-hover: var(--hub-accent-hover, #d4f3eb);
+  --of-mint-soft: var(--hub-accent-soft, rgba(194, 234, 224, 0.12));
+  --of-mint-fg: var(--hub-accent-fg, #090802);
+  --of-go: var(--hub-status-ready, #2ce890);
+  --of-go-soft: rgba(44, 232, 144, 0.14);
+  --of-danger: var(--hub-danger, #f87171);
+  --of-danger-soft: var(--hub-danger-soft, rgba(248, 113, 113, 0.14));
+
   color: var(--of-text);
-  background: var(--of-bg);
-  font-family: var(--hub-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif);
+  font-family: var(--hub-font-sans, 'Geist', 'Inter', -apple-system, sans-serif);
   width: 100%;
-  padding: 24px 28px 36px;
   box-sizing: border-box;
 }
 
-.hub-shell .of-home-root {
-  background: transparent;
-  padding: 0;
+.of-home-root *,
+.of-home-root *::before,
+.of-home-root *::after {
+  box-sizing: border-box;
 }
 
-@media (prefers-color-scheme: dark) {
-  .of-home-root {
-    --of-bg: var(--hub-bg-canvas, #131316);
-    --of-surface: var(--hub-bg-surface, #1b1b1f);
-    --of-surface-muted: var(--hub-bg-surface-subtle, #222227);
-    --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.06));
-    --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.085));
-    --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
-    --of-text: var(--hub-text-primary, #f5f5f7);
-    --of-text-muted: var(--hub-text-secondary, #a1a1aa);
-    --of-text-tertiary: var(--hub-text-tertiary, #71717a);
-    --of-accent: var(--hub-text-primary, #f5f5f7);
-    --of-accent-fg: var(--hub-bg-canvas, #131316);
-    --of-brand: var(--hub-accent, #0a84ff);
-    --of-brand-soft: var(--hub-accent-soft, rgba(10, 132, 255, 0.18));
-    --of-success: var(--hub-status-ready, #30d158);
-    --of-success-bg: rgba(48, 209, 88, 0.15);
-    --of-warning: #fbbf24;
-    --of-warning-bg: rgba(251, 191, 36, 0.16);
-    --of-danger: var(--hub-danger, #ff453a);
-    --of-danger-bg: var(--hub-danger-soft, rgba(255, 69, 58, 0.16));
-    --of-neutral-bg: rgba(255, 255, 255, 0.1);
-    --of-shadow: var(--hub-shadow-sm, 0 1px 3px rgba(0, 0, 0, 0.32));
-  }
-}
-
-[data-theme="light"] .of-home-root {
-  --of-bg: var(--hub-bg-canvas, #f7f7fa);
-  --of-surface: var(--hub-bg-surface, #ffffff);
-  --of-surface-muted: var(--hub-bg-surface-subtle, #f2f2f6);
-  --of-surface-hover: var(--hub-bg-surface-hover, rgba(20, 20, 24, 0.04));
-  --of-border: var(--hub-border-subtle, rgba(20, 20, 24, 0.085));
-  --of-border-strong: var(--hub-border-strong, rgba(20, 20, 24, 0.16));
-  --of-text: var(--hub-text-primary, #141418);
-  --of-text-muted: var(--hub-text-secondary, #5c5c66);
-  --of-text-tertiary: var(--hub-text-tertiary, #8a8a94);
-  --of-accent: var(--hub-text-primary, #141418);
-  --of-accent-fg: var(--hub-bg-surface, #ffffff);
-  --of-brand: var(--hub-accent, #007aff);
-  --of-brand-soft: var(--hub-accent-soft, rgba(0, 122, 255, 0.12));
-  --of-success: var(--hub-status-ready, #15803d);
-  --of-success-bg: rgba(40, 205, 65, 0.13);
-  --of-warning: #b45309;
-  --of-warning-bg: rgba(255, 159, 10, 0.14);
-  --of-danger: var(--hub-danger, #dc2626);
-  --of-danger-bg: var(--hub-danger-soft, rgba(255, 59, 48, 0.12));
-  --of-neutral-bg: rgba(128, 128, 140, 0.12);
-  --of-shadow: var(--hub-shadow-sm, 0 1px 3px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03));
-}
-
-[data-theme="dark"] .of-home-root {
-  --of-bg: var(--hub-bg-canvas, #131316);
-  --of-surface: var(--hub-bg-surface, #1b1b1f);
-  --of-surface-muted: var(--hub-bg-surface-subtle, #222227);
-  --of-surface-hover: var(--hub-bg-surface-hover, rgba(255, 255, 255, 0.06));
-  --of-border: var(--hub-border-subtle, rgba(255, 255, 255, 0.085));
-  --of-border-strong: var(--hub-border-strong, rgba(255, 255, 255, 0.16));
-  --of-text: var(--hub-text-primary, #f5f5f7);
-  --of-text-muted: var(--hub-text-secondary, #a1a1aa);
-  --of-text-tertiary: var(--hub-text-tertiary, #71717a);
-  --of-accent: var(--hub-text-primary, #f5f5f7);
-  --of-accent-fg: var(--hub-bg-canvas, #131316);
-  --of-brand: var(--hub-accent, #0a84ff);
-  --of-brand-soft: var(--hub-accent-soft, rgba(10, 132, 255, 0.18));
-  --of-success: var(--hub-status-ready, #30d158);
-  --of-success-bg: rgba(48, 209, 88, 0.15);
-  --of-warning: #fbbf24;
-  --of-warning-bg: rgba(251, 191, 36, 0.16);
-  --of-danger: var(--hub-danger, #ff453a);
-  --of-danger-bg: var(--hub-danger-soft, rgba(255, 69, 58, 0.16));
-  --of-neutral-bg: rgba(255, 255, 255, 0.1);
-  --of-shadow: var(--hub-shadow-sm, 0 1px 3px rgba(0, 0, 0, 0.32));
-}
-
-.of-home-container {
-  max-width: 960px;
+.of-home-stack {
+  width: 100%;
+  max-width: 860px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-}
-
-.of-home-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 20px 22px;
-  border-radius: 18px;
-  background: linear-gradient(135deg, var(--of-surface) 0%, var(--of-surface-muted) 100%);
-  border: 1px solid var(--of-border);
-  box-shadow: var(--of-shadow);
-}
-
-.of-home-title {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 680;
-  letter-spacing: -0.028em;
-  line-height: 1.2;
-}
-
-.of-home-subtitle {
-  margin: 6px 0 0;
-  font-size: 13.5px;
-  color: var(--of-text-muted);
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.of-home-kbd {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-family: var(--hub-font-mono, ui-monospace, SFMono-Regular, monospace);
-  background: var(--of-surface);
-  border: 1px solid var(--of-border-strong);
-  color: var(--of-text);
-  box-shadow: 0 1px 0 var(--of-border);
-}
-
-.of-home-kbd--mouse {
-  background: var(--of-brand-soft);
-  border-color: transparent;
-  color: var(--of-brand);
-}
-
-.of-home-kbd--send {
-  background: var(--of-surface-muted);
-  border-color: var(--of-border);
-  color: var(--of-text-muted);
-}
-
-.of-home-notch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 560;
-  border: 1px solid var(--of-border);
-  background: var(--of-surface);
-  color: var(--of-text-muted);
-}
-
-.of-home-notch-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--of-brand);
-  flex-shrink: 0;
-}
-
-.of-home-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.of-home-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 560;
-  border: 1px solid var(--of-border);
-  background: var(--of-surface);
-}
-
-.of-home-status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.of-home-status-dot--ok {
-  background: var(--of-success);
-  box-shadow: 0 0 0 3px var(--of-success-bg);
-}
-
-.of-home-status-dot--warn {
-  background: var(--of-warning);
-  box-shadow: 0 0 0 3px var(--of-warning-bg);
-}
-
-.of-home-status-dot--live {
-  background: var(--of-brand);
-  box-shadow: 0 0 0 3px var(--of-brand-soft);
-  animation: of-home-pulse 1.2s ease-in-out infinite;
-}
-
-.of-home-stats-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.of-home-milestone-card {
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 18px 20px;
-  border-radius: 18px;
-  background: linear-gradient(135deg, var(--of-surface) 0%, var(--of-surface-muted) 100%);
-  border: 1px solid var(--of-border);
-  box-shadow: var(--of-shadow);
-}
-
-.of-home-milestone-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-.of-home-milestone-lead {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-  flex: 1 1 320px;
-}
-
-.of-home-milestone-emoji {
-  width: 48px;
-  height: 48px;
-  border-radius: 14px;
-  background: var(--of-brand-soft);
-  border: 1px solid var(--of-border);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 24px;
-  line-height: 1;
-  flex-shrink: 0;
-}
-
-.of-home-milestone-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.of-home-milestone-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.of-home-milestone-rank {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-  background: var(--of-brand-soft);
-  color: var(--of-brand);
-}
-
-.of-home-milestone-tagline {
-  font-size: 11.5px;
-  color: var(--of-text-tertiary);
-}
-
-.of-home-milestone-headline {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 680;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  color: var(--of-text);
-}
-
-.of-home-milestone-speed {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 560;
-  color: var(--of-text-muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.of-home-milestone-fact {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  border-radius: 12px;
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--of-text);
-  line-height: 1.35;
-  align-self: center;
-}
-
-.of-home-milestone-progress {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.of-home-milestone-progress-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--of-text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.of-home-milestone-progress-next {
-  font-weight: 560;
-  color: var(--of-text-muted);
-}
-
-.of-home-milestone-progress-pct {
-  font-weight: 650;
-  color: var(--of-text);
-}
-
-.of-home-milestone-track {
-  height: 7px;
-  width: 100%;
-  border-radius: 999px;
-  background: var(--of-surface-muted);
-  border: 1px solid var(--of-border);
-  overflow: hidden;
-}
-
-.of-home-milestone-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--of-brand), var(--of-success));
-  transition: width 280ms ease;
-}
-
-.of-home-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-
-@media (max-width: 900px) {
-  .of-home-stats-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 600px) {
-  .of-home-root {
-    padding: 16px;
-  }
-  .of-home-stats-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.of-home-stat-card {
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  border-radius: 15px;
-  padding: 16px 18px;
-  box-shadow: var(--of-shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.of-home-stat-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.of-home-stat-label {
-  font-size: 12px;
-  font-weight: 580;
-  color: var(--of-text-muted);
-}
-
-.of-home-stat-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-  background: var(--of-surface-muted);
-  color: var(--of-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.of-home-stat-value-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.of-home-stat-value {
-  font-size: 25px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-  user-select: text;
-}
-
-.of-home-stat-badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--of-brand-soft);
-  color: var(--of-brand);
-  white-space: nowrap;
-}
-
-.of-home-stat-badge--success {
-  background: var(--of-success-bg);
-  color: var(--of-success);
-}
-
-.of-home-stat-badge--warm {
-  background: var(--of-warning-bg);
-  color: var(--of-warning);
-}
-
-.of-home-stat-detail {
-  margin: 0;
-  font-size: 12px;
-  color: var(--of-text-muted);
-  line-height: 1.38;
-}
-
-.of-home-speed-meter {
-  margin-top: 2px;
-  height: 4px;
-  width: 100%;
-  border-radius: 999px;
-  background: var(--of-surface-muted);
-  overflow: hidden;
-}
-
-.of-home-speed-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--of-brand), var(--of-success));
-  transition: width 260ms ease;
-}
-
-.of-home-cadence-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 12px 18px;
-  border-radius: 14px;
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  box-shadow: var(--of-shadow);
-}
-
-.of-home-cadence-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.of-home-cadence-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--of-text);
-}
-
-.of-home-cadence-sub {
-  font-size: 12px;
-  color: var(--of-text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.of-home-sparkline {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-}
-
-.of-home-spark-day {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  min-width: 28px;
-}
-
-.of-home-spark-track {
-  width: 10px;
-  height: 30px;
-  border-radius: 999px;
-  background: var(--of-surface-muted);
-  display: flex;
-  align-items: flex-end;
-  overflow: hidden;
-}
-
-.of-home-spark-fill {
-  width: 100%;
-  border-radius: 999px;
-  background: var(--of-brand);
-  opacity: 0.6;
-  transition: height 220ms ease;
-}
-
-.of-home-spark-day.is-today .of-home-spark-fill {
-  opacity: 1;
-  background: linear-gradient(180deg, var(--of-brand), var(--of-success));
-}
-
-.of-home-spark-day.is-empty .of-home-spark-fill {
-  background: var(--of-border-strong);
-  opacity: 0.45;
-}
-
-.of-home-spark-label {
-  font-size: 10.5px;
-  font-weight: 550;
-  color: var(--of-text-tertiary);
-}
-
-.of-home-spark-day.is-today .of-home-spark-label {
-  color: var(--of-text);
-  font-weight: 650;
+  gap: 20px;
 }
 
 .of-home-card {
   background: var(--of-surface);
   border: 1px solid var(--of-border);
-  border-radius: 16px;
-  padding: 20px 22px;
-  box-shadow: var(--of-shadow);
+  border-radius: 18px;
+  padding: 24px 26px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.035);
 }
 
-.of-home-card-header {
+/* Card 1: Quick Controls Bar */
+.of-home-controls-bar {
+  background: var(--of-surface);
+  border: 1px solid var(--of-border);
+  border-radius: 16px;
+  padding: 14px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+.of-home-mic-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 250px;
+  min-width: 0;
+  padding: 6px 12px;
+  border-radius: 11px;
+  background: var(--of-surface-subtle);
+  border: 1px solid var(--of-border);
+  transition: border-color 150ms ease;
+}
+
+.of-home-mic-picker:focus-within {
+  border-color: var(--of-mint);
+}
+
+.of-home-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--of-go);
+  box-shadow: 0 0 8px rgba(44, 232, 144, 0.65);
+  flex-shrink: 0;
+}
+
+.of-home-mic-icon {
+  color: var(--of-mint);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.of-home-mic-select {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--of-text);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.of-home-mic-select option {
+  background: var(--hub-bg-surface, #141413);
+  color: var(--hub-text-primary, #f4f4f2);
+}
+
+.of-home-mic-saved {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--of-go);
+  white-space: nowrap;
+}
+
+.of-home-pills-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.of-home-shortcut-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface-subtle);
+  color: var(--of-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+.of-home-shortcut-pill:hover {
+  border-color: var(--of-border-strong);
+  background: var(--of-surface-hover);
+  color: var(--of-text);
+}
+
+.of-home-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
+  font-size: 11.5px;
+  font-weight: 550;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--of-border-strong);
+  color: var(--of-text);
+}
+
+.of-home-kbd--mint {
+  background: var(--of-mint-soft);
+  border-color: rgba(194, 234, 224, 0.32);
+  color: var(--of-mint);
+}
+
+.of-home-notch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--of-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease;
+}
+
+.of-home-notch-badge:hover {
+  border-color: var(--of-border-strong);
+  color: var(--of-text);
+}
+
+.of-home-notch-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--of-mint);
+}
+
+/* Card 2: Fun Milestone & Stats Card */
+.of-home-milestone-head {
   display: flex;
   align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.of-home-milestone-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.of-home-kicker {
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--of-mint);
+}
+
+.of-home-milestone-headline {
+  margin: 0;
+  font-size: 23px;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  line-height: 1.24;
+  color: var(--of-text);
+}
+
+.of-home-milestone-speed {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 450;
+  color: var(--of-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.of-home-fun-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px;
+  border-radius: 12px;
+  background: var(--of-surface-subtle);
+  border: 1px solid var(--of-border);
+  font-size: 12.5px;
+  font-weight: 480;
+  color: var(--of-text);
+  line-height: 1.35;
+}
+
+.of-home-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.of-home-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--of-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.of-home-progress-pct {
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--of-mint);
+}
+
+.of-home-progress-track {
+  height: 8px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--of-border);
+  overflow: hidden;
+}
+
+.of-home-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--of-mint) 0%, var(--of-go) 100%);
+  transition: width 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.of-home-stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding-top: 18px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-home-stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 13px;
+  background: var(--of-surface-subtle);
+  border: 1px solid var(--of-border);
+}
+
+.of-home-stat-label {
+  font-size: 12px;
+  font-weight: 480;
+  color: var(--of-muted);
+}
+
+.of-home-stat-value {
+  font-size: 24px;
+  font-weight: 550;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--of-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Card 3: Voice Test + Last 3 Notes */
+.of-home-test-head {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
 
-.of-home-card-title-row {
+.of-home-test-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .of-home-card-title {
   margin: 0;
-  font-size: 15.5px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.of-home-engine-chip {
-  font-size: 11px;
-  font-weight: 580;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--of-surface-muted);
-  border: 1px solid var(--of-border);
-  color: var(--of-text-muted);
-}
-
-.of-home-card-desc {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--of-text-muted);
-  line-height: 1.45;
-}
-
-.of-home-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 7px 13px;
-  border-radius: 9px;
-  font-size: 13px;
-  font-weight: 560;
-  font-family: inherit;
-  border: 1px solid var(--of-border-strong);
-  background: var(--of-surface);
+  font-size: 17px;
+  font-weight: 520;
+  letter-spacing: -0.02em;
   color: var(--of-text);
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
-}
-
-.of-home-btn:hover:not(:disabled) {
-  background: var(--of-surface-muted);
-}
-
-.of-home-btn:focus-visible,
-.of-home-textarea:focus-visible,
-.of-home-chip-btn:focus-visible {
-  outline: 2px solid var(--of-brand);
-  outline-offset: 2px;
-}
-
-.of-home-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.of-home-btn--primary {
-  background: var(--of-accent);
-  color: var(--of-accent-fg);
-  border-color: transparent;
-}
-
-.of-home-btn--primary:hover:not(:disabled) {
-  opacity: 0.9;
-  background: var(--of-accent);
-}
-
-.of-home-btn--recording {
-  background: var(--of-danger);
-  color: #ffffff;
-  border-color: transparent;
-}
-
-.of-home-btn--recording:hover:not(:disabled) {
-  opacity: 0.92;
-  background: var(--of-danger);
-}
-
-.of-home-btn--sm {
-  padding: 5px 10px;
-  font-size: 12px;
-  border-radius: 8px;
-}
-
-.of-home-voice-stage {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 13px;
-  background: var(--of-surface-muted);
-  border: 1px solid var(--of-border);
-  transition: border-color 160ms ease, box-shadow 160ms ease;
-}
-
-.of-home-voice-stage.is-listening {
-  border-color: var(--of-brand);
-  box-shadow: 0 0 0 3px var(--of-brand-soft);
-}
-
-.of-home-wave-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.of-home-waveform {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  height: 26px;
-  flex: 1;
-  min-width: 140px;
-}
-
-.of-home-wave-bar {
-  flex: 1;
-  max-width: 6px;
-  min-width: 3px;
-  border-radius: 999px;
-  background: var(--of-border-strong);
-  transition: height 90ms ease, background-color 150ms ease;
-}
-
-.of-home-voice-stage.is-listening .of-home-wave-bar {
-  background: var(--of-brand);
-}
-
-.of-home-prompts-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.of-home-prompts-label {
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--of-text-tertiary);
-  margin-right: 2px;
-}
-
-.of-home-chip-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--of-border);
-  background: var(--of-surface);
-  color: var(--of-text-muted);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 550;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.of-home-chip-btn:hover {
-  background: var(--of-surface-hover);
-  color: var(--of-text);
-}
-
-.of-home-chip-btn.is-selected {
-  background: var(--of-brand-soft);
-  border-color: transparent;
-  color: var(--of-brand);
-}
-
-.of-home-prompt-preview {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: var(--of-surface);
-  border: 1px dashed var(--of-border-strong);
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-}
-
-.of-home-prompt-quote {
-  color: var(--of-text);
-  font-style: italic;
-}
-
-.of-home-textarea {
-  width: 100%;
-  min-height: 112px;
-  resize: vertical;
-  box-sizing: border-box;
-  border-radius: 11px;
-  border: 1px solid var(--of-border-strong);
-  background: var(--of-surface);
-  color: var(--of-text);
-  font-family: inherit;
-  font-size: 14.5px;
-  line-height: 1.55;
-  padding: 12px 14px;
-  user-select: text;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.of-home-textarea--active {
-  border-color: var(--of-brand);
-}
-
-.of-home-textarea::placeholder {
-  color: var(--of-text-muted);
-}
-
-.of-home-test-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.of-home-test-metrics {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-  font-variant-numeric: tabular-nums;
-  flex-wrap: wrap;
 }
 
 .of-home-listening-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
+  gap: 7px;
+  padding: 4px 11px;
   border-radius: 999px;
-  background: var(--of-danger-bg);
-  color: var(--of-danger);
-  font-weight: 600;
+  background: var(--of-go-soft);
+  border: 1px solid rgba(44, 232, 144, 0.35);
+  color: var(--of-go);
+  font-family: var(--hub-font-mono, 'Geist Mono', monospace);
   font-size: 12px;
-}
-
-.of-home-idle-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  color: var(--of-text-muted);
   font-weight: 550;
-  font-size: 12px;
 }
 
 .of-home-pulse-dot {
@@ -2076,241 +1160,215 @@ const SCOPED_STYLES = `
   height: 7px;
   border-radius: 50%;
   background: currentColor;
-  animation: of-home-pulse 1.2s ease-in-out infinite;
+  animation: of-home-pulse 1.1s ease-in-out infinite;
 }
 
 @keyframes of-home-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.8); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.of-home-btn-mint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 10px;
+  border: 1px solid var(--of-mint);
+  background: var(--of-mint);
+  color: var(--of-mint-fg);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 150ms ease, transform 120ms ease;
+}
+
+.of-home-btn-mint:hover {
+  filter: brightness(1.06);
+}
+
+.of-home-btn-mint:active {
+  transform: scale(0.985);
+}
+
+.of-home-btn-mint.is-listening {
+  background: var(--of-danger-soft);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--of-danger);
+}
+
+.of-home-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--of-border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--of-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.of-home-btn-ghost:hover {
+  background: var(--of-surface-hover);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.of-home-textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  border-radius: 12px;
+  border: 1px solid var(--of-border);
+  background: var(--hub-bg-input, #0b0b09);
+  color: var(--of-text);
+  font-family: inherit;
+  font-size: 14.5px;
+  line-height: 1.55;
+  padding: 13px 15px;
+  user-select: text;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.of-home-textarea::placeholder {
+  color: var(--of-subtle);
+}
+
+.of-home-textarea:focus,
+.of-home-textarea.is-listening {
+  border-color: var(--of-mint);
+  box-shadow: 0 0 0 3px var(--of-mint-soft);
 }
 
 .of-home-test-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: -10px;
 }
 
-.of-home-feedback {
+.of-home-notice {
+  margin: 0;
   font-size: 12.5px;
-  color: var(--of-text-muted);
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  border-radius: 9px;
-  padding: 8px 12px;
-  line-height: 1.4;
+  color: var(--of-muted);
 }
 
-.of-home-activity-list {
+.of-home-notes-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 18px;
+  border-top: 1px solid var(--of-border);
+}
+
+.of-home-notes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.of-home-notes-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--of-muted);
+}
+
+.of-home-link-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--of-mint);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.of-home-link-btn:hover {
+  text-decoration: underline;
+}
+
+.of-home-notes-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.of-home-activity-item {
+.of-home-note-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 14px;
   padding: 12px 14px;
   border-radius: 12px;
-  background: var(--of-surface-muted);
+  background: var(--of-surface-subtle);
   border: 1px solid var(--of-border);
-  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.of-home-activity-item:hover {
-  border-color: var(--of-border-strong);
-}
-
-.of-home-activity-main {
+.of-home-note-body {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 3px;
   min-width: 0;
   flex: 1;
 }
 
-.of-home-activity-text {
+.of-home-note-text {
   margin: 0;
   font-size: 13.5px;
-  line-height: 1.48;
+  line-height: 1.45;
   color: var(--of-text);
-  user-select: text;
-  word-break: break-word;
+  overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  overflow: hidden;
+  user-select: text;
 }
 
-.of-home-activity-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.of-home-note-time {
   font-size: 11.5px;
-  color: var(--of-text-muted);
-  font-variant-numeric: tabular-nums;
+  color: var(--of-subtle);
 }
 
-.of-home-activity-app {
-  display: inline-flex;
-  align-items: center;
-  padding: 1.5px 7px;
-  border-radius: 6px;
-  background: var(--of-surface);
-  border: 1px solid var(--of-border);
-  color: var(--of-text);
-  font-weight: 560;
-}
-
-.of-home-activity-cleaned {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  background: var(--of-brand-soft);
-  color: var(--of-brand);
-  font-weight: 600;
-}
-
-.of-home-activity-error {
-  display: inline-flex;
-  align-items: center;
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  background: var(--of-danger-bg);
-  color: var(--of-danger);
-  font-weight: 600;
-}
-
-.of-home-empty {
-  padding: 22px 16px;
-  border-radius: 12px;
-  background: var(--of-surface-muted);
-  border: 1px dashed var(--of-border-strong);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.of-home-empty-title {
+.of-home-empty-notes {
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--of-text);
+  font-size: 13px;
+  color: var(--of-subtle);
+  padding: 8px 2px;
 }
 
-.of-home-empty-desc {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-}
+@media (max-width: 720px) {
+  .of-home-stats-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 
-.of-home-perm-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.of-home-perm-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--of-surface-muted);
-  border: 1px solid var(--of-border);
-  flex-wrap: wrap;
-}
-
-.of-home-perm-info {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 200px;
-  flex: 1;
-}
-
-.of-home-perm-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.of-home-perm-title {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.of-home-perm-optional {
-  font-size: 11px;
-  color: var(--of-text-muted);
-  font-weight: 500;
-}
-
-.of-home-perm-desc {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--of-text-muted);
-  line-height: 1.4;
-}
-
-.of-home-perm-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.of-home-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.of-home-badge--success {
-  color: var(--of-success);
-  background: var(--of-success-bg);
-}
-
-.of-home-badge--warning {
-  color: var(--of-warning);
-  background: var(--of-warning-bg);
-}
-
-.of-home-badge--danger {
-  color: var(--of-danger);
-  background: var(--of-danger-bg);
-}
-
-.of-home-badge--neutral {
-  color: var(--of-text-muted);
-  background: var(--of-neutral-bg);
+  .of-home-card {
+    padding: 20px;
+  }
 }
 `;
 
 export const HomeView: React.FC<HomeViewProps> = ({
-  userName,
   shortcutLabel: shortcutLabelProp,
   stats: statsProp,
-  permissions: permissionsProp,
   recentTranscripts: recentTranscriptsProp,
   maxRecentItems = DEFAULT_MAX_RECENT_ITEMS,
   isDictating: isDictatingProp,
   liveTranscript,
-  onRefreshStats,
-  onRefreshPermissions,
-  onRefreshActivity,
-  onRequestPermission,
-  onOpenPermissionSettings,
   onStartTestDictation,
   onStopTestDictation,
   onCopyTranscript,
@@ -2319,36 +1377,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
   className,
 }) => {
   const [bridgeStats, setBridgeStats] = useState<Partial<HomeStats>>({});
-  const [bridgePermissions, setBridgePermissions] = useState<Partial<PermissionStatusMap>>({});
   const [bridgeRecent, setBridgeRecent] = useState<RecentActivityItem[]>([]);
   const [bridgeShortcut, setBridgeShortcut] = useState<string | null>(null);
   const [bridgeMouseButton, setBridgeMouseButton] = useState<string | null>(null);
   const [bridgeMouseSendButton, setBridgeMouseSendButton] = useState<string | null>(null);
-  const [bridgeOverlayPosition, setBridgeOverlayPosition] = useState<'top' | 'bottom' | 'cursor'>('bottom');
-  const [engineSummary, setEngineSummary] = useState<EngineSummary | null>(null);
-  const [isRefreshingPerms, setIsRefreshingPerms] = useState(false);
-  const [isRefreshingActivity, setIsRefreshingActivity] = useState(false);
-  const [pendingPermKind, setPendingPermKind] = useState<PermissionKind | null>(null);
-  const [showPermDetails, setShowPermDetails] = useState(false);
+  const [bridgeOverlayPosition, setBridgeOverlayPosition] = useState<'top' | 'bottom' | 'cursor'>(
+    'bottom'
+  );
 
+  // Live Microphone Switcher state
+  const [micDevices, setMicDevices] = useState<MicOption[]>([]);
+  const [defaultMicLabel, setDefaultMicLabel] = useState('Mac Default Microphone');
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
+  const [selectedMicLabel, setSelectedMicLabel] = useState<string>('');
+  const [micSavedFlash, setMicSavedFlash] = useState(false);
+
+  // Simple voice test state
   const [testText, setTestText] = useState('');
   const [interimText, setInterimText] = useState('');
   const [isLocalTesting, setIsLocalTesting] = useState(false);
   const [isBridgeRecording, setIsBridgeRecording] = useState(false);
-  const [isBridgeProcessing, setIsBridgeProcessing] = useState(false);
   const [testElapsedSec, setTestElapsedSec] = useState(0);
   const [testNotice, setTestNotice] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedTest, setCopiedTest] = useState(false);
   const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
-  const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
-  const [audioLevel, setAudioLevel] = useState(0);
-  const [audioBands, setAudioBands] = useState<number[] | undefined>(undefined);
-  const [waveTick, setWaveTick] = useState(0);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const testStartMsRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const itemCopyTimerRef = useRef<number | null>(null);
+  const micSavedTimerRef = useRef<number | null>(null);
   const awaitingTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isBoxFocusedRef = useRef(false);
@@ -2356,7 +1414,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const awaitingTestResultRef = useRef(false);
   const isMountedRef = useRef(true);
   const lastAppendedTranscriptIdRef = useRef<string | null>(null);
-  const hasRealAudioLevelRef = useRef(false);
 
   useEffect(() => {
     isLocalTestingRef.current = isLocalTesting;
@@ -2365,32 +1422,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const shortcutLabel = shortcutLabelProp ?? bridgeShortcut ?? DEFAULT_SHORTCUT_LABEL;
   const formattedShortcutLabel = useMemo(
     () => (shortcutLabelProp ? shortcutLabelProp : formatShortcutPill(shortcutLabel)),
-    [shortcutLabel, shortcutLabelProp],
+    [shortcutLabel, shortcutLabelProp]
   );
   const formattedMouseButton = useMemo(
     () => (bridgeMouseButton ? formatShortcutPill(bridgeMouseButton) : null),
-    [bridgeMouseButton],
+    [bridgeMouseButton]
   );
   const formattedMouseSendButton = useMemo(
     () => (bridgeMouseSendButton ? formatShortcutPill(bridgeMouseSendButton) : null),
-    [bridgeMouseSendButton],
+    [bridgeMouseSendButton]
   );
   const notchPlacementLabel = useMemo(
     () => formatNotchPlacementLabel(bridgeOverlayPosition),
-    [bridgeOverlayPosition],
+    [bridgeOverlayPosition]
   );
 
   const recentItems: RecentActivityItem[] = useMemo(() => {
-    if (recentTranscriptsProp) {
-      return normalizeRecentList(recentTranscriptsProp);
-    }
+    if (recentTranscriptsProp) return normalizeRecentList(recentTranscriptsProp);
     return bridgeRecent;
   }, [bridgeRecent, recentTranscriptsProp]);
 
-  const activitySummary = useMemo(
-    () => computeActivitySummary(recentItems),
-    [recentItems]
-  );
+  const activitySummary = useMemo(() => computeActivitySummary(recentItems), [recentItems]);
 
   const stats: HomeStats = useMemo(() => {
     const merged: HomeStats = {
@@ -2398,9 +1450,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       ...bridgeStats,
       ...statsProp,
       todayWords:
-        statsProp?.todayWords ??
-        bridgeStats.todayWords ??
-        activitySummary.todayWords,
+        statsProp?.todayWords ?? bridgeStats.todayWords ?? activitySummary.todayWords,
       dailyStreakDays:
         statsProp?.dailyStreakDays ??
         bridgeStats.dailyStreakDays ??
@@ -2421,72 +1471,102 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [activitySummary.dailyStreakDays, activitySummary.todayWords, bridgeStats, statsProp]);
 
-  const permissions: PermissionStatusMap = useMemo(
-    () => ({
-      ...DEFAULT_PERMISSIONS,
-      ...bridgePermissions,
-      ...permissionsProp,
-    }),
-    [bridgePermissions, permissionsProp]
+  // Enumerate connected microphones & listen for USB plug/unplug events
+  const refreshMicrophones = useCallback(async () => {
+    const { defaultLabel, devices } = await enumerateMicrophones();
+    if (!isMountedRef.current) return;
+    setDefaultMicLabel(defaultLabel);
+    setMicDevices(devices);
+  }, []);
+
+  useEffect(() => {
+    void refreshMicrophones();
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!md?.addEventListener) return;
+    const handleDeviceChange = () => {
+      void refreshMicrophones();
+    };
+    md.addEventListener('devicechange', handleDeviceChange);
+    return () => {
+      md.removeEventListener('devicechange', handleDeviceChange);
+    };
+  }, [refreshMicrophones]);
+
+  const appendUniqueTestText = useCallback((incoming: string) => {
+    const cleaned = incoming.trim();
+    if (!cleaned) return;
+    const domVal = textareaRef.current?.value?.trimEnd() ?? '';
+    if (domVal && domVal.endsWith(cleaned)) return;
+    setTestText((prev) => {
+      const trimmedPrev = prev.trimEnd();
+      if (trimmedPrev.endsWith(cleaned)) return prev;
+      return trimmedPrev ? `${trimmedPrev} ${cleaned}` : cleaned;
+    });
+  }, []);
+
+  const handleSelectMic = useCallback(
+    async (nextDeviceId: string) => {
+      setSelectedMicId(nextDeviceId);
+      const selectedDevice = micDevices.find((dev) => dev.deviceId === nextDeviceId);
+      const nextLabel = nextDeviceId ? (selectedDevice?.label ?? '') : '';
+      setSelectedMicLabel(nextLabel);
+      const bridge = getBridge();
+      const audioPatch = {
+        audio: {
+          inputDeviceId: nextDeviceId,
+          inputDeviceLabel: nextLabel,
+        },
+      };
+      try {
+        if (bridge?.settings?.update) {
+          await bridge.settings.update(audioPatch);
+        } else if (bridge?.invoke) {
+          await bridge.invoke('settings:update', audioPatch);
+        }
+        if (isMountedRef.current) {
+          setMicSavedFlash(true);
+          if (micSavedTimerRef.current !== null) window.clearTimeout(micSavedTimerRef.current);
+          micSavedTimerRef.current = window.setTimeout(() => {
+            if (isMountedRef.current) setMicSavedFlash(false);
+          }, 1600);
+        }
+      } catch {
+        // Keep local selection active even if IPC bridge is unavailable.
+      }
+    },
+    [micDevices],
   );
 
   const loadInitialData = useCallback(async () => {
     const bridge = getBridge();
-    if (!bridge) {
-      return;
-    }
+    if (!bridge) return;
     try {
-      const [fetchedStats, fetchedPerms, fetchedState, fetchedSettings, fetchedRecent] =
-        await Promise.all([
-          fetchStatsFromBridge(bridge).catch(() => null),
-          fetchPermissionsFromBridge(bridge).catch(() => null),
-          bridge.app?.getState ? bridge.app.getState().catch(() => null) : Promise.resolve(null),
-          bridge.settings?.get ? bridge.settings.get().catch(() => null) : Promise.resolve(null),
-          fetchRecentFromBridge(bridge).catch(() => null),
-        ]);
+      const [fetchedStats, fetchedState, fetchedSettings, fetchedRecent] = await Promise.all([
+        fetchStatsFromBridge(bridge).catch(() => null),
+        bridge.app?.getState ? bridge.app.getState().catch(() => null) : Promise.resolve(null),
+        bridge.settings?.get ? bridge.settings.get().catch(() => null) : Promise.resolve(null),
+        fetchRecentFromBridge(bridge).catch(() => null),
+      ]);
 
-      if (!isMountedRef.current) {
-        return;
-      }
+      if (!isMountedRef.current) return;
 
-      if (fetchedStats) {
-        setBridgeStats((prev) => ({ ...prev, ...fetchedStats }));
-      }
-      if (fetchedPerms) {
-        setBridgePermissions((prev) => ({ ...prev, ...fetchedPerms }));
-      }
-      if (fetchedRecent) {
-        setBridgeRecent(fetchedRecent);
-      }
-      if (isRecord(fetchedState)) {
-        if (isRecord(fetchedState.permissions)) {
-          setBridgePermissions((prev) => ({
-            ...prev,
-            ...normalizePermissionMap(fetchedState.permissions),
-          }));
-        }
-        if (typeof fetchedState.isRecording === 'boolean') {
-          setIsBridgeRecording(fetchedState.isRecording);
-        }
-        if (typeof fetchedState.isProcessing === 'boolean') {
-          setIsBridgeProcessing(fetchedState.isProcessing);
-        }
-        if (typeof fetchedState.audioLevel === 'number') {
-          setAudioLevel(fetchedState.audioLevel);
-        }
+      if (fetchedStats) setBridgeStats((prev) => ({ ...prev, ...fetchedStats }));
+      if (fetchedRecent) setBridgeRecent(fetchedRecent);
+      if (isRecord(fetchedState) && typeof fetchedState.isRecording === 'boolean') {
+        setIsBridgeRecording(fetchedState.isRecording);
       }
       const inputAndNotch = extractInputAndNotchFromSettings(fetchedSettings);
       if (inputAndNotch) {
-        if (inputAndNotch.shortcut) {
-          setBridgeShortcut(inputAndNotch.shortcut);
-        }
+        if (inputAndNotch.shortcut) setBridgeShortcut(inputAndNotch.shortcut);
         setBridgeMouseButton(inputAndNotch.mouseButton);
         setBridgeMouseSendButton(inputAndNotch.mouseSendButton);
         setBridgeOverlayPosition(inputAndNotch.overlayPosition);
-      }
-      const summary = extractEngineSummary(fetchedSettings);
-      if (summary) {
-        setEngineSummary(summary);
+        if (inputAndNotch.inputDeviceId !== null) {
+          setSelectedMicId(inputAndNotch.inputDeviceId === 'default' ? '' : inputAndNotch.inputDeviceId);
+        }
+        if (inputAndNotch.inputDeviceLabel !== null) {
+          setSelectedMicLabel(inputAndNotch.inputDeviceLabel);
+        }
       }
     } catch {
       // Keep safe defaults when preload bridge calls are unavailable.
@@ -2497,56 +1577,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
     void loadInitialData();
 
     const bridge = getBridge();
-    if (!bridge) {
-      return;
-    }
+    if (!bridge) return;
 
     const cleanups: Array<() => void> = [];
     const registerCleanup = (maybeCleanup: (() => void) | void) => {
-      if (typeof maybeCleanup === 'function') {
-        cleanups.push(maybeCleanup);
-      }
+      if (typeof maybeCleanup === 'function') cleanups.push(maybeCleanup);
     };
 
     if (bridge.events?.onStateChanged) {
       registerCleanup(
         bridge.events.onStateChanged((nextState) => {
-          if (!isRecord(nextState)) {
-            return;
-          }
-          if (isRecord(nextState.permissions)) {
-            setBridgePermissions((prev) => ({
-              ...prev,
-              ...normalizePermissionMap(nextState.permissions),
-            }));
-          }
-          if (typeof nextState.isRecording === 'boolean') {
+          if (isRecord(nextState) && typeof nextState.isRecording === 'boolean') {
             setIsBridgeRecording(nextState.isRecording);
-          }
-          if (typeof nextState.isProcessing === 'boolean') {
-            setIsBridgeProcessing(nextState.isProcessing);
-          }
-          if (typeof nextState.audioLevel === 'number') {
-            setAudioLevel(nextState.audioLevel);
-          }
-        })
-      );
-    }
-
-    if (bridge.events?.onAudioLevel) {
-      registerCleanup(
-        bridge.events.onAudioLevel((update) => {
-          if (!isRecord(update)) {
-            return;
-          }
-          hasRealAudioLevelRef.current = true;
-          if (typeof update.level === 'number' && Number.isFinite(update.level)) {
-            setAudioLevel(Math.max(0, Math.min(1, update.level)));
-          }
-          if (Array.isArray(update.bands)) {
-            setAudioBands(
-              update.bands.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
-            );
           }
         })
       );
@@ -2562,13 +1604,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
           ) {
             return;
           }
-          if (!isRecord(update) || typeof update.text !== 'string') {
-            return;
-          }
+          if (!isRecord(update) || typeof update.text !== 'string') return;
+          const isElectronDesktop = !bridge.isWebShim;
           if (update.isFinal) {
             const finalText = update.text.trim();
-            if (finalText) {
-              setTestText((prev) => (prev ? `${prev.trimEnd()} ${finalText}` : finalText));
+            if (finalText && !(isElectronDesktop && isBoxFocusedRef.current)) {
+              appendUniqueTestText(finalText);
             }
             setInterimText('');
           } else {
@@ -2590,7 +1631,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
               });
             }
 
-            if (
+            const isElectronDesktop = !bridge.isWebShim;
+            const pastedByMainIntoFocusedBox =
+              isElectronDesktop && isBoxFocusedRef.current && item.injected !== false;
+
+            if (pastedByMainIntoFocusedBox) {
+              // In Electron desktop mode, main/index.ts already pasted via Cmd+V (injectText)
+              // into this focused textarea — skip appending a duplicate copy.
+              const itemId = typeof item.id === 'string' ? item.id : null;
+              if (itemId) lastAppendedTranscriptIdRef.current = itemId;
+              setInterimText('');
+              awaitingTestResultRef.current = false;
+              if (awaitingTimerRef.current !== null) {
+                window.clearTimeout(awaitingTimerRef.current);
+                awaitingTimerRef.current = null;
+              }
+            } else if (
               isBoxFocusedRef.current ||
               isLocalTestingRef.current ||
               awaitingTestResultRef.current
@@ -2602,12 +1658,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
               if (!alreadyAppended) {
                 const { formattedText } = extractTranscriptText(item);
                 if (formattedText) {
-                  if (itemId) {
-                    lastAppendedTranscriptIdRef.current = itemId;
-                  }
-                  setTestText((prev) =>
-                    prev ? `${prev.trimEnd()} ${formattedText}` : formattedText
-                  );
+                  if (itemId) lastAppendedTranscriptIdRef.current = itemId;
+                  appendUniqueTestText(formattedText);
                   setInterimText('');
                 }
               }
@@ -2635,16 +1687,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
         bridge.events.onSettingsChanged((nextSettings) => {
           const inputAndNotch = extractInputAndNotchFromSettings(nextSettings);
           if (inputAndNotch) {
-            if (inputAndNotch.shortcut) {
-              setBridgeShortcut(inputAndNotch.shortcut);
-            }
+            if (inputAndNotch.shortcut) setBridgeShortcut(inputAndNotch.shortcut);
             setBridgeMouseButton(inputAndNotch.mouseButton);
             setBridgeMouseSendButton(inputAndNotch.mouseSendButton);
             setBridgeOverlayPosition(inputAndNotch.overlayPosition);
-          }
-          const summary = extractEngineSummary(nextSettings);
-          if (summary) {
-            setEngineSummary(summary);
+            if (inputAndNotch.inputDeviceId !== null) {
+              setSelectedMicId(
+                inputAndNotch.inputDeviceId === 'default' ? '' : inputAndNotch.inputDeviceId
+              );
+            }
+            if (inputAndNotch.inputDeviceLabel !== null) {
+              setSelectedMicLabel(inputAndNotch.inputDeviceLabel);
+            }
           }
         })
       );
@@ -2675,14 +1729,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
       );
     }
 
-    if (bridge.permissions?.onChange) {
-      registerCleanup(
-        bridge.permissions.onChange((next) => {
-          setBridgePermissions((prev) => ({ ...prev, ...normalizePermissionMap(next) }));
-        })
-      );
-    }
-
     if (bridge.dictation?.onStatusChange) {
       registerCleanup(
         bridge.dictation.onStatusChange((active) => {
@@ -2700,9 +1746,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               : isRecord(payload) && typeof payload.text === 'string'
                 ? payload.text
                 : '';
-          if (!text) {
-            return;
-          }
+          if (!text) return;
           const isFinal =
             typeof payload === 'string' ? true : isRecord(payload) && payload.isFinal !== false;
           if (isFinal) {
@@ -2716,11 +1760,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
 
     return () => {
-      for (const cleanup of cleanups) {
-        cleanup();
-      }
+      for (const cleanup of cleanups) cleanup();
     };
-  }, [loadInitialData]);
+  }, [appendUniqueTestText, loadInitialData]);
 
   useEffect(() => {
     if (typeof liveTranscript === 'string' && liveTranscript.length > 0) {
@@ -2735,9 +1777,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   useEffect(() => {
     if (!isListening) {
       testStartMsRef.current = null;
-      hasRealAudioLevelRef.current = false;
-      setAudioLevel(0);
-      setAudioBands(undefined);
       return;
     }
     if (isBoxFocusedRef.current || isLocalTesting) {
@@ -2755,16 +1794,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
     }, 500);
 
-    const waveInterval = window.setInterval(() => {
-      setWaveTick((prev) => prev + 1);
-      if (!hasRealAudioLevelRef.current) {
-        setAudioLevel((prev) => (prev > 0.1 ? prev : 0.36));
-      }
-    }, 110);
-
     return () => {
       window.clearInterval(timerInterval);
-      window.clearInterval(waveInterval);
       testStartMsRef.current = null;
     };
   }, [isListening, isLocalTesting]);
@@ -2781,167 +1812,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
         }
         recognitionRef.current = null;
       }
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      if (itemCopyTimerRef.current !== null) {
-        window.clearTimeout(itemCopyTimerRef.current);
-      }
-      if (awaitingTimerRef.current !== null) {
-        window.clearTimeout(awaitingTimerRef.current);
-      }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (itemCopyTimerRef.current !== null) window.clearTimeout(itemCopyTimerRef.current);
+      if (micSavedTimerRef.current !== null) window.clearTimeout(micSavedTimerRef.current);
+      if (awaitingTimerRef.current !== null) window.clearTimeout(awaitingTimerRef.current);
     };
   }, []);
-
-  const handleRefreshPermissions = useCallback(async () => {
-    setIsRefreshingPerms(true);
-    try {
-      if (onRefreshPermissions) {
-        const result = await onRefreshPermissions();
-        if (isMountedRef.current && result) {
-          setBridgePermissions((prev) => ({ ...prev, ...normalizePermissionMap(result) }));
-        }
-      } else {
-        const bridge = getBridge();
-        if (bridge) {
-          const perms = await fetchPermissionsFromBridge(bridge);
-          if (isMountedRef.current && perms) {
-            setBridgePermissions((prev) => ({ ...prev, ...perms }));
-          }
-        }
-      }
-      if (onRefreshStats) {
-        const nextStats = await onRefreshStats();
-        if (isMountedRef.current && nextStats) {
-          setBridgeStats((prev) => ({ ...prev, ...normalizeStats(nextStats) }));
-        }
-      } else {
-        const bridge = getBridge();
-        if (bridge) {
-          const fetchedStats = await fetchStatsFromBridge(bridge).catch(() => null);
-          if (isMountedRef.current && fetchedStats) {
-            setBridgeStats((prev) => ({ ...prev, ...fetchedStats }));
-          }
-        }
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setIsRefreshingPerms(false);
-      }
-    }
-  }, [onRefreshPermissions, onRefreshStats]);
-
-  const handleRefreshActivity = useCallback(async () => {
-    setIsRefreshingActivity(true);
-    try {
-      if (onRefreshActivity) {
-        const items = await onRefreshActivity();
-        if (isMountedRef.current && items) {
-          setBridgeRecent(normalizeRecentList(items));
-        }
-        return;
-      }
-      const bridge = getBridge();
-      if (bridge) {
-        const [recent, fetchedStats] = await Promise.all([
-          fetchRecentFromBridge(bridge).catch(() => null),
-          fetchStatsFromBridge(bridge).catch(() => null),
-        ]);
-        if (isMountedRef.current) {
-          if (recent) {
-            setBridgeRecent(recent);
-          }
-          if (fetchedStats) {
-            setBridgeStats((prev) => ({ ...prev, ...fetchedStats }));
-          }
-        }
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setIsRefreshingActivity(false);
-      }
-    }
-  }, [onRefreshActivity]);
-
-  const handlePermissionAction = useCallback(
-    async (kind: PermissionKind, currentState: PermissionState) => {
-      setPendingPermKind(kind);
-      try {
-        const shouldOpenSettings =
-          currentState === 'denied' || currentState === 'restricted' || kind !== 'microphone';
-
-        if (shouldOpenSettings && onOpenPermissionSettings) {
-          await onOpenPermissionSettings(kind);
-          return;
-        }
-        if (onRequestPermission) {
-          const next = await onRequestPermission(kind);
-          if (next !== undefined) {
-            setBridgePermissions((prev) => ({ ...prev, [kind]: normalizePermissionState(next) }));
-          }
-          return;
-        }
-
-        const bridge = getBridge();
-        const coreKind = kind === 'microphone' || kind === 'accessibility' ? kind : null;
-
-        if (shouldOpenSettings) {
-          if (coreKind && bridge?.app?.openPermissionSettings) {
-            await bridge.app.openPermissionSettings(coreKind);
-          } else if (bridge?.permissions?.openSettings) {
-            await bridge.permissions.openSettings(kind);
-          } else if (bridge?.openPermissionSettings) {
-            await bridge.openPermissionSettings(kind);
-          }
-        } else if (coreKind && bridge?.app?.requestPermission) {
-          const granted = await bridge.app.requestPermission(coreKind);
-          setBridgePermissions((prev) => ({
-            ...prev,
-            [kind]: granted ? 'granted' : 'denied',
-          }));
-        } else if (bridge?.permissions?.request) {
-          const res = await bridge.permissions.request(kind);
-          if (res !== undefined) {
-            setBridgePermissions((prev) => ({ ...prev, [kind]: normalizePermissionState(res) }));
-          }
-        } else if (bridge?.requestPermission) {
-          const res = await bridge.requestPermission(kind);
-          if (res !== undefined) {
-            setBridgePermissions((prev) => ({ ...prev, [kind]: normalizePermissionState(res) }));
-          }
-        } else if (kind === 'microphone' && navigator.mediaDevices?.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          for (const track of stream.getTracks()) {
-            track.stop();
-          }
-          setBridgePermissions((prev) => ({ ...prev, microphone: 'granted' }));
-        }
-
-        if (isMountedRef.current && bridge) {
-          const refreshed = await fetchPermissionsFromBridge(bridge).catch(() => null);
-          if (isMountedRef.current && refreshed) {
-            setBridgePermissions((prev) => ({ ...prev, ...refreshed }));
-          }
-        }
-      } catch {
-        if (isMountedRef.current) {
-          setBridgePermissions((prev) => ({ ...prev, [kind]: 'denied' }));
-        }
-      } finally {
-        if (isMountedRef.current) {
-          setPendingPermKind(null);
-        }
-      }
-    },
-    [onOpenPermissionSettings, onRequestPermission]
-  );
 
   const stopTestDictation = useCallback(async () => {
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
       } catch {
-        // Ignore stop errors if recognition already ended.
+        // Ignore stop errors.
       }
       recognitionRef.current = null;
     }
@@ -2970,19 +1853,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
       const item = await bridge.dictation.stop().catch(() => null);
       if (isRecord(item)) {
         const itemId = typeof item.id === 'string' ? item.id : null;
-        if (itemId && lastAppendedTranscriptIdRef.current === itemId) {
+        if (itemId && lastAppendedTranscriptIdRef.current === itemId) return;
+        const isElectronDesktop = !bridge.isWebShim;
+        if (isElectronDesktop && isBoxFocusedRef.current && item.injected !== false) {
+          if (itemId) lastAppendedTranscriptIdRef.current = itemId;
           return;
         }
         const { formattedText } = extractTranscriptText(item);
         if (formattedText) {
-          if (itemId) {
-            lastAppendedTranscriptIdRef.current = itemId;
-          }
-          setTestText((prev) => (prev ? `${prev.trimEnd()} ${formattedText}` : formattedText));
+          if (itemId) lastAppendedTranscriptIdRef.current = itemId;
+          appendUniqueTestText(formattedText);
         }
       }
     }
-  }, [onStopTestDictation]);
+  }, [appendUniqueTestText, onStopTestDictation]);
 
   const startTestDictation = useCallback(async () => {
     setTestNotice(null);
@@ -3011,8 +1895,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
         awaitingTestResultRef.current = false;
         if (isMountedRef.current) {
           setIsLocalTesting(false);
-          const msg = err instanceof Error ? err.message : 'Unable to start dictation test';
-          setTestNotice(`${msg}. You can still type in the box to measure words and WPM.`);
+          const msg = err instanceof Error ? err.message : 'Unable to start voice test';
+          setTestNotice(msg);
         }
       }
       return;
@@ -3048,10 +1932,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
         };
 
         recognition.onerror = (event) => {
-          const reason = event.error || event.message || 'unknown error';
-          setTestNotice(
-            `Voice test stopped (${reason}). You can still test by holding ${shortcutLabel} or typing.`
-          );
+          const reason = event.error || event.message || 'error';
+          setTestNotice(`Voice test stopped (${reason}).`);
           setIsLocalTesting(false);
           setInterimText('');
         };
@@ -3071,10 +1953,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
     }
 
-    setTestNotice(
-      `Ready in sandbox mode — hold ${shortcutLabel} to dictate with Open Flow, or type here to measure words and WPM.`
-    );
-  }, [onStartTestDictation, shortcutLabel]);
+    setTestNotice(`Hold ${formattedShortcutLabel} to speak, or type here to try it out.`);
+  }, [formattedShortcutLabel, onStartTestDictation]);
 
   const handleToggleTest = useCallback(() => {
     if (isListening) {
@@ -3083,25 +1963,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
       void startTestDictation();
     }
   }, [isListening, startTestDictation, stopTestDictation]);
-
-  const handleTextareaChange = useCallback((event: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const value = event.target.value;
-    if (value.length > 0 && testStartMsRef.current === null) {
-      testStartMsRef.current = Date.now();
-    }
-    setTestText(value);
-    setInterimText('');
-  }, []);
-
-  const handleTextareaKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (event.key === 'Escape' && isListening) {
-        event.preventDefault();
-        void stopTestDictation();
-      }
-    },
-    [isListening, stopTestDictation]
-  );
 
   const handleClearTest = useCallback(() => {
     awaitingTestResultRef.current = false;
@@ -3113,23 +1974,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
     setInterimText('');
     setTestElapsedSec(0);
     setTestNotice(null);
-    testStartMsRef.current = isListening ? Date.now() : null;
-  }, [isListening]);
+  }, []);
 
   const handleCopyTest = useCallback(async () => {
     const content = [testText, interimText].filter(Boolean).join(' ').trim();
-    if (!content) {
-      return;
-    }
+    if (!content) return;
     const copiedOk = await copyTextToClipboard(content);
     if (copiedOk && isMountedRef.current) {
-      setCopied(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      setCopiedTest(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
-        if (isMountedRef.current) setCopied(false);
-      }, 1600);
+        if (isMountedRef.current) setCopiedTest(false);
+      }, 1500);
     }
   }, [interimText, testText]);
 
@@ -3150,12 +2006,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
       if (copiedOk && isMountedRef.current) {
         setCopiedItemId(item.id);
-        if (itemCopyTimerRef.current !== null) {
-          window.clearTimeout(itemCopyTimerRef.current);
-        }
+        if (itemCopyTimerRef.current !== null) window.clearTimeout(itemCopyTimerRef.current);
         itemCopyTimerRef.current = window.setTimeout(() => {
           if (isMountedRef.current) setCopiedItemId(null);
-        }, 1600);
+        }, 1500);
       }
     },
     [onCopyTranscript]
@@ -3167,83 +2021,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       : interimText
     : testText;
 
-  const sandboxWordCount = useMemo(() => countWords(displayedTestValue), [displayedTestValue]);
-
-  const sandboxWpm = useMemo(() => {
-    if (sandboxWordCount === 0 || testElapsedSec < 2) {
-      return null;
-    }
-    return Math.round((sandboxWordCount / testElapsedSec) * 60);
-  }, [sandboxWordCount, testElapsedSec]);
-
-  const waveBars = useMemo(
-    () => buildWaveBars(audioLevel, audioBands, waveTick, isListening),
-    [audioBands, audioLevel, isListening, waveTick]
-  );
-
-  const selectedPrompt = useMemo(
-    () => QUICK_TEST_PROMPTS.find((p) => p.id === selectedPromptId) ?? null,
-    [selectedPromptId]
-  );
-
-  const visiblePermissions = useMemo(
-    () =>
-      PERMISSION_CATALOG.filter(
-        (item) => item.required || permissions[item.kind] !== undefined
-      ),
-    [permissions]
-  );
-
-  const allRequiredGranted = useMemo(
-    () =>
-      PERMISSION_CATALOG.filter((item) => item.required).every(
-        (item) => permissions[item.kind] === 'granted'
-      ),
-    [permissions]
-  );
-
-  const baselineWpm = stats.baselineTypingWpm ?? DEFAULT_BASELINE_TYPING_WPM;
-
-  const speedBadge = useMemo(() => {
-    if (stats.averageWpm <= 0 || baselineWpm <= 0) {
-      return undefined;
-    }
-    const ratio = stats.averageWpm / baselineWpm;
-    if (ratio >= 1.2) {
-      return `${ratio.toFixed(1)}× faster`;
-    }
-    return undefined;
-  }, [baselineWpm, stats.averageWpm]);
-
-  const speedMeterPercent = useMemo(() => {
-    if (stats.averageWpm <= 0) {
-      return 0;
-    }
-    return Math.max(12, Math.min(100, Math.round((stats.averageWpm / (baselineWpm * 4)) * 100)));
-  }, [baselineWpm, stats.averageWpm]);
-
-  const wordsDetail = useMemo(() => {
-    const parts: string[] = [];
-    if (typeof stats.dictationCount === 'number' && stats.dictationCount > 0) {
-      parts.push(
-        `${formatNumber(stats.dictationCount)} ${
-          stats.dictationCount === 1 ? 'dictation' : 'dictations'
-        }`
-      );
-    }
-    if (activitySummary.topAppName) {
-      parts.push(`Top app: ${activitySummary.topAppName}`);
-    }
-    if (parts.length > 0) {
-      return parts.join(' • ');
-    }
-    return stats.wordsDictated > 0
-      ? 'Lifetime transcribed words'
-      : 'Dictate anywhere to start tracking';
-  }, [activitySummary.topAppName, stats.dictationCount, stats.wordsDictated]);
-
   const streakDays = stats.dailyStreakDays ?? 0;
-  const todayWords = stats.todayWords ?? 0;
 
   const milestone = useMemo(
     () =>
@@ -3255,18 +2033,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }),
     [stats.averageWpm, stats.dictationCount, stats.wordsDictated, streakDays]
   );
-  const maxWeeklyWords = useMemo(
-    () => Math.max(1, ...activitySummary.weeklyPoints.map((p) => p.words)),
-    [activitySummary.weeklyPoints]
-  );
 
   const visibleRecentItems = useMemo(
     () => recentItems.slice(0, Math.max(1, maxRecentItems)),
     [maxRecentItems, recentItems]
   );
 
-  const greeting = userName?.trim() ? `Welcome back, ${userName.trim()}` : 'Welcome back';
-  const showPermRows = !allRequiredGranted || showPermDetails;
+  // If the stored mic ID isn't currently plugged in, still show it so the dropdown reflects truth.
+  const hasSelectedInList =
+    selectedMicId === '' || micDevices.some((dev) => dev.deviceId === selectedMicId);
 
   return (
     <section
@@ -3274,552 +2049,266 @@ export const HomeView: React.FC<HomeViewProps> = ({
       aria-label="Open Flow Home"
     >
       <style>{SCOPED_STYLES}</style>
-      <div className="of-home-container">
-        <header className="of-home-hero">
-          <div>
-            <h1 className="of-home-title">{greeting}</h1>
-            <p className="of-home-subtitle">
-              <span>Hold</span>
+      <div className="of-home-stack">
+        {/* Card 1: Quick Controls Bar (Live Mic Dropdown + Active Shortcut + Pill Placement) */}
+        <section className="of-home-controls-bar" aria-label="Quick dictation controls">
+          <label className="of-home-mic-picker">
+            <span className="of-home-live-dot" aria-hidden="true" />
+            <span className="of-home-mic-icon">
+              <MicIcon size={15} />
+            </span>
+            <select
+              aria-label="Choose microphone"
+              className="of-home-mic-select"
+              value={selectedMicId}
+              onFocus={() => void refreshMicrophones()}
+              onChange={(event) => void handleSelectMic(event.target.value)}
+            >
+              <option value="">{defaultMicLabel}</option>
+              {!hasSelectedInList ? (
+                <option value={selectedMicId}>{selectedMicLabel || 'Saved Microphone'}</option>
+              ) : null}
+              {micDevices.map((dev) => (
+                <option key={dev.deviceId} value={dev.deviceId}>
+                  {dev.label}
+                </option>
+              ))}
+            </select>
+            {micSavedFlash ? <span className="of-home-mic-saved">Saved ✓</span> : null}
+          </label>
+
+          <div className="of-home-pills-row">
+            <button
+              type="button"
+              className="of-home-shortcut-pill"
+              onClick={onOpenSettings}
+              title="Change shortcut in Settings"
+            >
+              <span>Talk:</span>
               <kbd className="of-home-kbd" data-testid="home-keyboard-shortcut">
                 {formattedShortcutLabel}
               </kbd>
               {formattedMouseButton ? (
                 <>
-                  <span>or</span>
-                  <kbd className="of-home-kbd of-home-kbd--mouse" data-testid="home-mouse-shortcut">
+                  <span>Mouse:</span>
+                  <kbd className="of-home-kbd of-home-kbd--mint" data-testid="home-mouse-shortcut">
                     {formattedMouseButton}
                   </kbd>
                 </>
               ) : null}
               {formattedMouseSendButton ? (
-                <kbd className="of-home-kbd of-home-kbd--send" data-testid="home-mouse-send-shortcut">
+                <kbd className="of-home-kbd" data-testid="home-mouse-send-shortcut">
                   {formattedMouseSendButton} · Send
                 </kbd>
               ) : null}
-              <span>anywhere to dictate cleanly at speaking speed.</span>
-            </p>
-          </div>
-          <div className="of-home-header-actions">
-            <span
-              className="of-home-notch-pill"
+            </button>
+
+            <button
+              type="button"
+              className="of-home-notch-badge"
               data-testid="home-notch-badge"
-              title={`Transcription Notch: ${notchPlacementLabel}`}
+              onClick={onOpenSettings}
+              title="Change floating pill position in Settings"
             >
               <span className="of-home-notch-dot" aria-hidden="true" />
-              {notchPlacementLabel}
-            </span>
-            <span className="of-home-status-pill" role="status">
-              <span
-                className={`of-home-status-dot ${
-                  isListening
-                    ? 'of-home-status-dot--live'
-                    : allRequiredGranted
-                      ? 'of-home-status-dot--ok'
-                      : 'of-home-status-dot--warn'
-                }`}
-              />
-              {isListening
-                ? 'Listening now'
-                : allRequiredGranted
-                  ? 'Ready to dictate'
-                  : 'Setup incomplete'}
-            </span>
-            {onOpenHistory ? (
-              <button type="button" className="of-home-btn of-home-btn--sm" onClick={onOpenHistory}>
-                History
-              </button>
-            ) : null}
-            {onOpenSettings ? (
-              <button
-                type="button"
-                className="of-home-btn of-home-btn--sm"
-                onClick={onOpenSettings}
-              >
-                Settings
-              </button>
-            ) : null}
-          </div>
-        </header>
-
-        <section className="of-home-stats-section" aria-label="Dictation statistics">
-          <article
-            className="of-home-milestone-card"
-            data-testid="home-milestone-card"
-            aria-label="Voice milestone progress"
-          >
-            <div className="of-home-milestone-top">
-              <div className="of-home-milestone-lead">
-                <span className="of-home-milestone-emoji" aria-hidden="true">
-                  {milestone.current.emoji}
-                </span>
-                <div className="of-home-milestone-copy">
-                  <div className="of-home-milestone-eyebrow">
-                    <span className="of-home-milestone-rank">{milestone.current.title}</span>
-                    <span className="of-home-milestone-tagline">{milestone.current.tagline}</span>
-                  </div>
-                  <h2 className="of-home-milestone-headline">
-                    {milestone.current.emoji} {milestone.headline}
-                  </h2>
-                  <p className="of-home-milestone-speed">
-                    <span aria-hidden="true">⚡</span>
-                    <span>{milestone.speedLine}</span>
-                  </p>
-                </div>
-              </div>
-              <div className="of-home-milestone-fact" data-testid="home-milestone-fun-fact">
-                <span aria-hidden="true">{milestone.timeSavedMinutes >= 4 ? '☕' : '✨'}</span>
-                <span>{milestone.funFact}</span>
-              </div>
-            </div>
-
-            <div className="of-home-milestone-progress">
-              <div className="of-home-milestone-progress-meta">
-                <span className="of-home-milestone-progress-next">
-                  {milestone.next
-                    ? `Next: ${milestone.next.title} · ${formatNumber(milestone.wordsToNext)} words to go`
-                    : 'All voice milestones unlocked 🏆'}
-                </span>
-                <span className="of-home-milestone-progress-pct">{milestone.progressPct}%</span>
-              </div>
-              <div
-                className="of-home-milestone-track"
-                role="progressbar"
-                aria-label="Progress toward next voice milestone"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={milestone.progressPct}
-              >
-                <div
-                  className="of-home-milestone-fill"
-                  style={{ width: `${Math.max(milestone.totalWords > 0 ? 4 : 0, milestone.progressPct)}%` }}
-                />
-              </div>
-            </div>
-          </article>
-
-          <div className="of-home-stats-grid">
-            <StatCard
-              label="Total words"
-              value={formatNumber(stats.wordsDictated)}
-              badge={todayWords > 0 ? `+${formatNumber(todayWords)} today` : undefined}
-              badgeTone="success"
-              detail={wordsDetail}
-              icon={<TextIcon />}
-            />
-            <StatCard
-              label="Average speed"
-              value={stats.averageWpm > 0 ? `${Math.round(stats.averageWpm)} WPM` : '—'}
-              badge={speedBadge}
-              badgeTone="brand"
-              detail={`vs ${baselineWpm} WPM average typing`}
-              icon={<BoltIcon />}
-              footerExtra={
-                stats.averageWpm > 0 ? (
-                  <div className="of-home-speed-meter" aria-hidden="true">
-                    <div
-                      className="of-home-speed-fill"
-                      style={{ width: `${speedMeterPercent}%` }}
-                    />
-                  </div>
-                ) : null
-              }
-            />
-            <StatCard
-              label="Time saved"
-              value={formatTimeSaved(stats.timeSavedSeconds)}
-              badge={
-                milestone.timeSavedMinutes >= 4
-                  ? `☕ ${milestone.espressosSaved} ${milestone.espressosSaved === 1 ? 'espresso' : 'espressos'}`
-                  : stats.timeSavedSeconds >= 3600
-                    ? 'Hours saved'
-                    : undefined
-              }
-              badgeTone="brand"
-              detail="Estimated time saved over typing"
-              icon={<ClockIcon />}
-            />
-            <StatCard
-              label="Day streak"
-              value={streakDays > 0 ? `${streakDays}d` : '0d'}
-              badge={
-                typeof stats.dictationCount === 'number' && stats.dictationCount > 0
-                  ? `${formatNumber(stats.dictationCount)} ${stats.dictationCount === 1 ? 'session' : 'sessions'}`
-                  : todayWords > 0
-                    ? 'Active today'
-                    : undefined
-              }
-              badgeTone="warm"
-              detail={
-                streakDays > 0
-                  ? `${streakDays} consecutive ${streakDays === 1 ? 'day' : 'days'} in flow`
-                  : 'Dictate today to start your streak'
-              }
-              icon={<FlameIcon />}
-            />
-          </div>
-
-          <div className="of-home-cadence-bar" aria-label="7-day dictation activity">
-            <div className="of-home-cadence-copy">
-              <span className="of-home-cadence-title">Last 7 days</span>
-              <span className="of-home-cadence-sub">
-                {activitySummary.weeklyWords > 0
-                  ? `${formatNumber(activitySummary.weeklyWords)} words across the past week`
-                  : 'Your daily dictation rhythm appears here as you speak'}
-              </span>
-            </div>
-            <div className="of-home-sparkline">
-              {activitySummary.weeklyPoints.map((point) => {
-                const pct =
-                  point.words > 0
-                    ? Math.max(20, Math.round((point.words / maxWeeklyWords) * 100))
-                    : 12;
-                return (
-                  <div
-                    key={point.dayKey}
-                    className={`of-home-spark-day${point.isToday ? ' is-today' : ''}${
-                      point.words === 0 ? ' is-empty' : ''
-                    }`}
-                    title={`${point.label}: ${formatNumber(point.words)} words (${point.count} ${
-                      point.count === 1 ? 'dictation' : 'dictations'
-                    })`}
-                  >
-                    <div className="of-home-spark-track">
-                      <div className="of-home-spark-fill" style={{ height: `${pct}%` }} />
-                    </div>
-                    <span className="of-home-spark-label">{point.label}</span>
-                  </div>
-                );
-              })}
-            </div>
+              <span>{notchPlacementLabel}</span>
+            </button>
           </div>
         </section>
 
-        <section className="of-home-card" aria-label="Quick test dictation">
-          <div className="of-home-card-header">
-            <div>
-              <div className="of-home-card-title-row">
-                <h2 className="of-home-card-title">
-                  <MicIcon size={17} />
-                  Quick voice test
-                </h2>
-                {engineSummary ? (
-                  <span className="of-home-engine-chip">
-                    {engineSummary.styleLabel
-                      ? `${engineSummary.providerLabel} • ${engineSummary.styleLabel}`
-                      : engineSummary.providerLabel}
-                  </span>
-                ) : null}
-              </div>
-              <p className="of-home-card-desc">
-                Focus the box and hold <strong>{shortcutLabel}</strong>, or click{' '}
-                <strong>Start test</strong> to verify your microphone and transcription.
+        {/* Card 2: Fun Milestone & 4 Clean Big Stats */}
+        <article
+          className="of-home-card"
+          data-testid="home-milestone-card"
+          aria-label="Voice stats and milestone progress"
+        >
+          <div className="of-home-milestone-head">
+            <div className="of-home-milestone-left">
+              <span className="of-home-kicker">Voice Stats</span>
+              <h2 className="of-home-milestone-headline">
+                {milestone.current.emoji} {milestone.headline}
+              </h2>
+              <p className="of-home-milestone-speed">
+                <span aria-hidden="true">⚡</span>
+                <span>{milestone.speedLine}</span>
               </p>
             </div>
-            <button
-              type="button"
-              className={`of-home-btn ${
-                isListening ? 'of-home-btn--recording' : 'of-home-btn--primary'
-              }`}
-              onClick={handleToggleTest}
-            >
-              {isListening ? <StopIcon size={14} /> : <MicIcon size={15} />}
-              {isListening ? 'Stop test' : 'Start test'}
-            </button>
+            <div className="of-home-fun-fact" data-testid="home-milestone-fun-fact">
+              <span aria-hidden="true">{milestone.timeSavedMinutes >= 4 ? '☕' : '✨'}</span>
+              <span>{milestone.funFact}</span>
+            </div>
           </div>
 
-          <div className={`of-home-voice-stage${isListening ? ' is-listening' : ''}`}>
-            <div className="of-home-wave-row">
-              <div className="of-home-waveform" aria-hidden="true">
-                {waveBars.map((height, idx) => (
-                  <span
-                    key={idx}
-                    className="of-home-wave-bar"
-                    style={{ height: `${Math.round(height * 100)}%` }}
-                  />
-                ))}
-              </div>
+          <div className="of-home-progress-wrap">
+            <div className="of-home-progress-meta">
+              <span>
+                {milestone.next
+                  ? `Next: ${milestone.next.title} · ${formatNumber(milestone.wordsToNext)} words to go`
+                  : 'All milestones unlocked 🏆'}
+              </span>
+              <span className="of-home-progress-pct">{milestone.progressPct}%</span>
+            </div>
+            <div
+              className="of-home-progress-track"
+              role="progressbar"
+              aria-label="Progress toward next milestone"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={milestone.progressPct}
+            >
+              <div
+                className="of-home-progress-fill"
+                style={{
+                  width: `${Math.max(milestone.totalWords > 0 ? 4 : 0, milestone.progressPct)}%`,
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="of-home-stats-row">
+            <div className="of-home-stat-tile">
+              <span className="of-home-stat-label">Total Words</span>
+              <span className="of-home-stat-value">{formatNumber(stats.wordsDictated)}</span>
+            </div>
+            <div className="of-home-stat-tile">
+              <span className="of-home-stat-label">Speed (WPM)</span>
+              <span className="of-home-stat-value">
+                {stats.averageWpm > 0 ? `${Math.round(stats.averageWpm)}` : '—'}
+              </span>
+            </div>
+            <div className="of-home-stat-tile">
+              <span className="of-home-stat-label">Time Saved</span>
+              <span className="of-home-stat-value">{formatTimeSaved(stats.timeSavedSeconds)}</span>
+            </div>
+            <div className="of-home-stat-tile">
+              <span className="of-home-stat-label">Day Streak</span>
+              <span className="of-home-stat-value">{streakDays > 0 ? `${streakDays}d` : '0d'}</span>
+            </div>
+          </div>
+        </article>
+
+        {/* Card 3: Simple Voice Test Box + Last 3 Notes */}
+        <section className="of-home-card" aria-label="Voice test and recent notes">
+          <div className="of-home-test-head">
+            <div className="of-home-test-title-wrap">
+              <h2 className="of-home-card-title">Try your voice</h2>
               {isListening ? (
                 <span className="of-home-listening-pill">
                   <span className="of-home-pulse-dot" />
                   Listening • {formatTimer(testElapsedSec)}
                 </span>
-              ) : isBridgeProcessing ? (
-                <span className="of-home-idle-pill">Transcribing…</span>
-              ) : (
-                <span className="of-home-idle-pill">Mic ready</span>
-              )}
+              ) : null}
             </div>
-
-            <div className="of-home-prompts-row">
-              <span className="of-home-prompts-label">Try saying:</span>
-              {QUICK_TEST_PROMPTS.map((preset) => {
-                const isSelected = selectedPromptId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`of-home-chip-btn${isSelected ? ' is-selected' : ''}`}
-                    onClick={() =>
-                      setSelectedPromptId((prev) => (prev === preset.id ? null : preset.id))
-                    }
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {selectedPrompt ? (
-              <div className="of-home-prompt-preview">
-                <span>
-                  Read aloud:{' '}
-                  <span className="of-home-prompt-quote">“{selectedPrompt.sample}”</span>
-                </span>
-                <button
-                  type="button"
-                  className="of-home-btn of-home-btn--sm"
-                  onClick={() => setSelectedPromptId(null)}
-                >
-                  Hide
-                </button>
-              </div>
-            ) : null}
-
-            <textarea
-              ref={textareaRef}
-              className={`of-home-textarea ${isListening ? 'of-home-textarea--active' : ''}`}
-              value={displayedTestValue}
-              onChange={handleTextareaChange}
-              onKeyDown={handleTextareaKeyDown}
-              onFocus={() => {
-                isBoxFocusedRef.current = true;
-              }}
-              onBlur={() => {
-                isBoxFocusedRef.current = false;
-              }}
-              placeholder={`Click here and hold ${shortcutLabel} to test dictating a quick sentence...`}
-              aria-label="Test dictation input"
-              aria-live="polite"
-            />
-
-            {testNotice ? (
-              <div className="of-home-feedback" role="status">
-                {testNotice}
-              </div>
-            ) : null}
+            <button
+              type="button"
+              className={`of-home-btn-mint${isListening ? ' is-listening' : ''}`}
+              aria-label={isListening ? 'Stop test' : 'Start test'}
+              onClick={handleToggleTest}
+            >
+              {isListening ? <StopIcon size={13} /> : <MicIcon size={15} />}
+              <span>{isListening ? 'Stop test' : 'Click to test your voice'}</span>
+            </button>
           </div>
 
-          <div className="of-home-test-footer">
-            <div className="of-home-test-metrics">
-              <span>
-                {formatNumber(sandboxWordCount)}{' '}
-                {sandboxWordCount === 1 ? 'word' : 'words'}
-              </span>
-              {sandboxWpm !== null ? <span>{sandboxWpm} WPM</span> : null}
-            </div>
+          <textarea
+            ref={textareaRef}
+            className={`of-home-textarea${isListening ? ' is-listening' : ''}`}
+            value={displayedTestValue}
+            onChange={(event) => {
+              setTestText(event.target.value);
+              setInterimText('');
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && isListening) {
+                event.preventDefault();
+                void stopTestDictation();
+              }
+            }}
+            onFocus={() => {
+              isBoxFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              isBoxFocusedRef.current = false;
+            }}
+            placeholder={`Click the button above or hold ${formattedShortcutLabel} and say anything…`}
+            aria-label="Test dictation input"
+            aria-live="polite"
+          />
+
+          {testNotice || displayedTestValue ? (
             <div className="of-home-test-actions">
-              <button
-                type="button"
-                className="of-home-btn of-home-btn--sm"
-                onClick={handleCopyTest}
-                disabled={sandboxWordCount === 0}
-              >
-                {copied ? <CheckIcon /> : <CopyIcon />}
-                {copied ? 'Copied' : 'Copy'}
-              </button>
-              <button
-                type="button"
-                className="of-home-btn of-home-btn--sm"
-                onClick={handleClearTest}
-                disabled={!displayedTestValue && testElapsedSec === 0 && !testNotice}
-              >
-                Clear
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section className="of-home-card" aria-label="Recent activity">
-          <div className="of-home-card-header">
-            <div>
-              <div className="of-home-card-title-row">
-                <h2 className="of-home-card-title">
-                  <ActivityIcon size={17} />
-                  Recent activity
-                </h2>
-                {recentItems.length > 0 ? (
-                  <span className="of-home-engine-chip">
-                    {formatNumber(recentItems.length)} recent
-                  </span>
-                ) : null}
-              </div>
-              <p className="of-home-card-desc">
-                Your latest voice transcriptions with app context, speed, and quick copy.
+              <p className="of-home-notice" role={testNotice ? 'status' : undefined}>
+                {testNotice ?? `${formatNumber(countWords(displayedTestValue))} words`}
               </p>
+              {displayedTestValue ? (
+                <div className="of-home-pills-row">
+                  <button
+                    type="button"
+                    className="of-home-btn-ghost"
+                    onClick={() => void handleCopyTest()}
+                  >
+                    {copiedTest ? <CheckIcon /> : <CopyIcon />}
+                    <span>{copiedTest ? 'Copied' : 'Copy'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="of-home-btn-ghost"
+                    onClick={handleClearTest}
+                  >
+                    Clear
+                  </button>
+                </div>
+              ) : null}
             </div>
-            <div className="of-home-test-actions">
-              <button
-                type="button"
-                className="of-home-btn of-home-btn--sm"
-                onClick={handleRefreshActivity}
-                disabled={isRefreshingActivity}
-              >
-                <RefreshIcon />
-                {isRefreshingActivity ? 'Refreshing...' : 'Refresh'}
-              </button>
+          ) : null}
+
+          <div className="of-home-notes-section">
+            <div className="of-home-notes-head">
+              <span className="of-home-notes-label">Last 3 notes</span>
               {onOpenHistory ? (
                 <button
                   type="button"
-                  className="of-home-btn of-home-btn--sm"
+                  className="of-home-link-btn"
                   onClick={onOpenHistory}
                 >
-                  View all
-                  <ArrowRightIcon />
+                  View all →
                 </button>
               ) : null}
             </div>
-          </div>
 
-          {visibleRecentItems.length === 0 ? (
-            <div className="of-home-empty">
-              <p className="of-home-empty-title">No recent dictations yet</p>
-              <p className="of-home-empty-desc">
-                Hold <kbd className="of-home-kbd">{shortcutLabel}</kbd> in any app or try the quick
-                voice test above to see your activity here.
+            {visibleRecentItems.length === 0 ? (
+              <p className="of-home-empty-notes">
+                Your latest voice notes will show up here so you can copy them in one click.
               </p>
-            </div>
-          ) : (
-            <div className="of-home-activity-list">
-              {visibleRecentItems.map((item) => {
-                const isItemCopied = copiedItemId === item.id;
-                const durationLabel = formatDurationCompact(item.durationMs);
-                return (
-                  <article key={item.id} className="of-home-activity-item">
-                    <div className="of-home-activity-main">
-                      <p className="of-home-activity-text">{item.formattedText}</p>
-                      <div className="of-home-activity-meta">
-                        {item.appName ? (
-                          <span className="of-home-activity-app">{item.appName}</span>
-                        ) : null}
-                        {item.hasCleanupChanges ? (
-                          <span className="of-home-activity-cleaned">
-                            <SparkleIcon size={11} />
-                            Cleaned
+            ) : (
+              <div className="of-home-notes-list">
+                {visibleRecentItems.map((item) => {
+                  const isCopied = copiedItemId === item.id;
+                  return (
+                    <article key={item.id} className="of-home-note-row">
+                      <div className="of-home-note-body">
+                        <p className="of-home-note-text">{item.formattedText}</p>
+                        {item.createdAt > 0 ? (
+                          <span className="of-home-note-time">
+                            {formatRelativeTime(item.createdAt)}
                           </span>
                         ) : null}
-                        {item.error ? (
-                          <span className="of-home-activity-error">Issue</span>
-                        ) : null}
-                        <span>
-                          {formatNumber(item.wordCount)}{' '}
-                          {item.wordCount === 1 ? 'word' : 'words'}
-                        </span>
-                        {item.wpm > 0 ? <span>• {Math.round(item.wpm)} WPM</span> : null}
-                        {durationLabel ? <span>• {durationLabel}</span> : null}
-                        {item.createdAt > 0 ? (
-                          <span>• {formatRelativeTime(item.createdAt)}</span>
-                        ) : null}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="of-home-btn of-home-btn--sm"
-                      onClick={() => void handleCopyActivityItem(item)}
-                      aria-label={`Copy transcript ${item.id}`}
-                    >
-                      {isItemCopied ? <CheckIcon /> : <CopyIcon />}
-                      {isItemCopied ? 'Copied' : 'Copy'}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        <section className="of-home-card" aria-label="Permission status">
-          <div className="of-home-card-header">
-            <div>
-              <div className="of-home-card-title-row">
-                <h2 className="of-home-card-title">
-                  <ShieldCheckIcon size={17} />
-                  Permissions
-                </h2>
-                {allRequiredGranted ? (
-                  <span className="of-home-badge of-home-badge--success">All ready</span>
-                ) : null}
+                      <button
+                        type="button"
+                        className="of-home-btn-ghost"
+                        onClick={() => void handleCopyActivityItem(item)}
+                        aria-label={`Copy transcript ${item.id}`}
+                      >
+                        {isCopied ? <CheckIcon /> : <CopyIcon />}
+                        <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </article>
+                  );
+                })}
               </div>
-              <p className="of-home-card-desc">
-                {allRequiredGranted
-                  ? 'All required system permissions are enabled.'
-                  : 'Grant the required permissions below so Open Flow can hear you and insert text.'}
-              </p>
-            </div>
-            <div className="of-home-test-actions">
-              {allRequiredGranted ? (
-                <button
-                  type="button"
-                  className="of-home-btn of-home-btn--sm"
-                  onClick={() => setShowPermDetails((prev) => !prev)}
-                >
-                  {showPermDetails ? 'Hide details' : 'Details'}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="of-home-btn of-home-btn--sm"
-                onClick={handleRefreshPermissions}
-                disabled={isRefreshingPerms}
-              >
-                <RefreshIcon />
-                {isRefreshingPerms ? 'Checking...' : 'Re-check'}
-              </button>
-            </div>
+            )}
           </div>
-
-          {showPermRows ? (
-            <div className="of-home-perm-list">
-              {visiblePermissions.map((item) => {
-                const state = permissions[item.kind] ?? 'unknown';
-                const badge = getPermissionBadge(state);
-                const isGranted = state === 'granted';
-                const isBusy = pendingPermKind === item.kind;
-                const actionLabel =
-                  state === 'denied' || state === 'restricted' || item.kind !== 'microphone'
-                    ? 'Open Settings'
-                    : 'Grant Access';
-
-                return (
-                  <div key={item.kind} className="of-home-perm-row">
-                    <div className="of-home-perm-info">
-                      <div className="of-home-perm-title-row">
-                        <span className="of-home-perm-title">{item.title}</span>
-                        {!item.required ? (
-                          <span className="of-home-perm-optional">Optional</span>
-                        ) : null}
-                        <span className={`of-home-badge of-home-badge--${badge.tone}`}>
-                          {badge.label}
-                        </span>
-                      </div>
-                      <p className="of-home-perm-desc">{item.description}</p>
-                    </div>
-                    {!isGranted ? (
-                      <div className="of-home-perm-actions">
-                        <button
-                          type="button"
-                          className="of-home-btn of-home-btn--sm of-home-btn--primary"
-                          onClick={() => void handlePermissionAction(item.kind, state)}
-                          disabled={isBusy}
-                        >
-                          {isBusy ? 'Opening...' : actionLabel}
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
         </section>
       </div>
     </section>

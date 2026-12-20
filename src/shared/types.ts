@@ -934,6 +934,8 @@ export interface HotkeySettings {
 
 export interface AudioSettings {
   inputDeviceId: string;
+  /** Human-readable device label (e.g. 'RODE NT-USB') for cross-origin fallback matching. */
+  inputDeviceLabel?: string;
   sampleRate: 16000 | 44100 | 48000;
   noiseSuppression: boolean;
   echoCancellation: boolean;
@@ -1198,6 +1200,7 @@ export const IPC_CHANNELS = {
   CALLS_EXPORT: 'calls:export',
   CALLS_GET_TRANSCRIPT: 'calls:get-transcript',
   CALLS_SUMMARIZE: 'calls:summarize',
+  CALLS_TRANSCRIBE_CHUNK: 'calls:transcribe-chunk',
 
   // Style Profiles
   STYLE_LIST: 'style:list',
@@ -1384,6 +1387,10 @@ export interface IpcInvokeMap {
   [IPC_CHANNELS.CALLS_SUMMARIZE]: {
     args: [callId: string];
     result: CallTranscript | null;
+  };
+  [IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK]: {
+    args: [input: { callId: string; audioBase64: string; mimeType?: string; speaker?: string; durationMs?: number }];
+    result: { text: string; call: CallRecording | null };
   };
 
   [IPC_CHANNELS.STYLE_LIST]: {

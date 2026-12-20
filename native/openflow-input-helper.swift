@@ -268,6 +268,18 @@ private enum TriggerToken: Hashable {
     }
   }
 
+  var isModifier: Bool {
+    switch self {
+    case .anyCtrl, .leftCtrl, .rightCtrl,
+      .anyAlt, .leftAlt, .rightAlt,
+      .anyCmd, .leftCmd, .rightCmd,
+      .anyShift, .leftShift, .rightShift:
+      return true
+    case .exact(let name):
+      return name == "Fn"
+    }
+  }
+
   var isCapsLock: Bool {
     if case .exact("CapsLock") = self {
       return true
@@ -293,6 +305,7 @@ private struct CompiledTrigger {
   let role: TriggerRole
   let tokens: [TriggerToken]
   let includesCapsLock: Bool
+  let isModifierOnly: Bool
   let isSingleMouseButton: Bool
   let mouseTokenNames: Set<String>
 
@@ -325,6 +338,7 @@ private struct CompiledTrigger {
     guard !tokens.isEmpty else { return nil }
 
     let includesCapsLock = tokens.contains(where: { $0.isCapsLock })
+    let isModifierOnly = !tokens.isEmpty && tokens.allSatisfy { $0.isModifier }
     let mouseNames = Set(tokens.compactMap { $0.mouseName })
     let isSingleMouseButton = tokens.count == 1 && mouseNames.count == 1
 
@@ -333,6 +347,7 @@ private struct CompiledTrigger {
       role: role,
       tokens: tokens,
       includesCapsLock: includesCapsLock,
+      isModifierOnly: isModifierOnly,
       isSingleMouseButton: isSingleMouseButton,
       mouseTokenNames: mouseNames
     )
@@ -342,27 +357,27 @@ private struct CompiledTrigger {
     switch token.lowercased() {
     case "ctrl", "control", "⌃":
       return .anyCtrl
-    case "leftctrl", "leftcontrol", "lctrl":
+    case "leftctrl", "leftcontrol", "lctrl", "controlleft":
       return .leftCtrl
-    case "rightctrl", "rightcontrol", "rctrl":
+    case "rightctrl", "rightcontrol", "rctrl", "controlright":
       return .rightCtrl
     case "alt", "opt", "option", "⌥":
       return .anyAlt
-    case "leftalt", "leftopt", "leftoption", "lalt", "lopt":
+    case "leftalt", "leftopt", "leftoption", "lalt", "lopt", "altleft", "optionleft":
       return .leftAlt
-    case "rightalt", "rightopt", "rightoption", "ralt", "ropt":
+    case "rightalt", "rightopt", "rightoption", "ralt", "ropt", "altright", "optionright":
       return .rightAlt
-    case "cmd", "command", "⌘", "cmdorctrl", "commandorcontrol", "super", "meta":
+    case "cmd", "command", "⌘", "cmdorctrl", "commandorcontrol", "super", "meta", "win", "windows":
       return .anyCmd
-    case "leftcmd", "leftcommand", "lcmd":
+    case "leftcmd", "leftcommand", "lcmd", "metaleft", "commandleft":
       return .leftCmd
-    case "rightcmd", "rightcommand", "rcmd":
+    case "rightcmd", "rightcommand", "rcmd", "metaright", "commandright":
       return .rightCmd
     case "shift", "⇧":
       return .anyShift
-    case "leftshift", "lshift":
+    case "leftshift", "lshift", "shiftleft":
       return .leftShift
-    case "rightshift", "rshift":
+    case "rightshift", "rshift", "shiftright":
       return .rightShift
     case "fn", "globe", "function":
       return .exact("Fn")
@@ -476,8 +491,10 @@ private final class InputEngine {
   private var heldKeys: Set<String> = []
   private var heldMouseButtons: Set<String> = []
   private var activeTriggers: [String: TriggerRole] = [:]
+  private var abortedTriggers: Set<String> = []
   private var suppressedMouseButtons: Set<Int> = []
   private var suppressedKeyCodes: Set<Int> = []
+  private var lastNonModifierKeyDownAtMs: Int64 = 0
   private var lastCapsLockFlag: Bool =
     CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
   private var capsLockStatelessDown: Bool = false
@@ -496,22 +513,27 @@ private final class InputEngine {
 
     var nextCompiled: [CompiledTrigger] = []
     var seenRaw: Set<String> = []
+    var seenTokenSets: Set<Set<TriggerToken>> = []
 
     for raw in self.currentRawTriggers {
-      if let compiled = CompiledTrigger.compile(raw: raw, role: .dictate),
-        !seenRaw.contains(compiled.raw)
-      {
-        seenRaw.insert(compiled.raw)
-        nextCompiled.append(compiled)
+      if let compiled = CompiledTrigger.compile(raw: raw, role: .dictate) {
+        let tokenSet = Set(compiled.tokens)
+        if !seenRaw.contains(compiled.raw) && !seenTokenSets.contains(tokenSet) {
+          seenRaw.insert(compiled.raw)
+          seenTokenSets.insert(tokenSet)
+          nextCompiled.append(compiled)
+        }
       }
     }
 
     for raw in self.currentRawSendTriggers {
-      if let compiled = CompiledTrigger.compile(raw: raw, role: .send),
-        !seenRaw.contains(compiled.raw)
-      {
-        seenRaw.insert(compiled.raw)
-        nextCompiled.append(compiled)
+      if let compiled = CompiledTrigger.compile(raw: raw, role: .send) {
+        let tokenSet = Set(compiled.tokens)
+        if !seenRaw.contains(compiled.raw) && !seenTokenSets.contains(tokenSet) {
+          seenRaw.insert(compiled.raw)
+          seenTokenSets.insert(tokenSet)
+          nextCompiled.append(compiled)
+        }
       }
     }
 
@@ -528,6 +550,11 @@ private final class InputEngine {
       }
     }
 
+    if nextTestMode {
+      self.abortedTriggers.removeAll()
+    } else {
+      self.abortedTriggers = self.abortedTriggers.filter { validRawSet.contains($0) }
+    }
     self.suppressedMouseButtons.removeAll()
     self.suppressedKeyCodes.removeAll()
     self.compiledTriggers = nextCompiled
@@ -539,9 +566,21 @@ private final class InputEngine {
       if let tap = eventTap {
         CGEvent.tapEnable(tap: tap, enable: true)
       }
-      if !capsLockStatelessDown {
-        lastCapsLockFlag = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+      let ts = nowMs()
+      heldKeys.removeAll()
+      heldMouseButtons.removeAll()
+      abortedTriggers.removeAll()
+      suppressedKeyCodes.removeAll()
+      suppressedMouseButtons.removeAll()
+      capsLockStatelessDown = false
+      if !activeTriggers.isEmpty {
+        let stuck = activeTriggers
+        activeTriggers.removeAll()
+        for (raw, role) in stuck {
+          emitTriggerEvent(action: "cancel", trigger: raw, role: role, timestamp: ts)
+        }
       }
+      lastCapsLockFlag = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
       return Unmanaged.passUnretained(event)
     }
 
@@ -577,6 +616,20 @@ private final class InputEngine {
       timestamp: ts,
       excludingKeyName: activeKeyName
     )
+
+    // Clear ghost non-modifier keys whose keyUp was dropped (e.g. during Secure Input)
+    // once no chord modifiers are held and no non-modifier key was pressed in the last 3s.
+    let chordModifierMask: CGEventFlags = [
+      .maskControl,
+      .maskAlternate,
+      .maskCommand,
+      .maskShift,
+      .maskSecondaryFn,
+    ]
+    let noModifiersHeld = rawFlags == 0 || flags.intersection(chordModifierMask).isEmpty
+    if noModifiersHeld && (lastNonModifierKeyDownAtMs == 0 || ts - lastNonModifierKeyDownAtMs >= 3000) {
+      clearGhostNonModifierKeys(timestamp: ts)
+    }
 
     guard let keyName = activeKeyName else {
       return Unmanaged.passUnretained(event)
@@ -688,6 +741,11 @@ private final class InputEngine {
 
   private func handleKeyEvent(_ event: CGEvent, isDown: Bool) -> Unmanaged<CGEvent>? {
     let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+    let ts = nowMs()
+    if isDown && !modifierKeyCodes.contains(keyCode) {
+      lastNonModifierKeyDownAtMs = ts
+    }
+
     let isAutoRepeat = isDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
     if isAutoRepeat {
       if !testMode && suppressedKeyCodes.contains(keyCode) {
@@ -696,7 +754,6 @@ private final class InputEngine {
       return Unmanaged.passUnretained(event)
     }
 
-    let ts = nowMs()
     reconcileStaleModifiers(flags: event.flags, rawFlags: event.flags.rawValue, timestamp: ts)
 
     let keyName = keyCodeToName[keyCode] ?? "Key\(keyCode)"
@@ -823,6 +880,31 @@ private final class InputEngine {
 
     var matchedAnyTrigger = false
 
+    // 0. Clear aborted status once a previously aborted trigger's required tokens are released.
+    if !abortedTriggers.isEmpty {
+      for compiled in compiledTriggers {
+        if abortedTriggers.contains(compiled.raw) && !compiled.isStillHeld(held: allHeld) {
+          abortedTriggers.remove(compiled.raw)
+        }
+      }
+    }
+
+    // 0b. If a standalone-modifier / modifier-only dictate trigger (e.g. Control, Alt, RightAlt,
+    // Fn, Command, Shift) is active and ANY non-trigger key is pressed (e.g. Ctrl+C, Ctrl+Tab,
+    // Ctrl+Arrow), immediately cancel that trigger and mark it aborted until released so `up`
+    // does not fire a stop and the chord key passes through unsuppressed.
+    if kind == "key" && action == "down" && modifierNameToKeyCode[tokenName] == nil {
+      for compiled in compiledTriggers {
+        if activeTriggers[compiled.raw] == .dictate && compiled.isModifierOnly
+          && !compiled.tokens.contains(where: { $0.matches(tokenName) })
+        {
+          activeTriggers.removeValue(forKey: compiled.raw)
+          abortedTriggers.insert(compiled.raw)
+          emitTriggerEvent(action: "cancel", trigger: compiled.raw, role: .dictate, timestamp: timestamp)
+        }
+      }
+    }
+
     // 1. Deactivate any active triggers whose required tokens are no longer all held.
     for compiled in compiledTriggers {
       if let role = activeTriggers[compiled.raw], !compiled.isStillHeld(held: allHeld) {
@@ -835,7 +917,7 @@ private final class InputEngine {
     // 2. Activate any inactive triggers satisfied on a "down" transition.
     if action == "down" {
       for compiled in compiledTriggers {
-        if activeTriggers[compiled.raw] != nil {
+        if activeTriggers[compiled.raw] != nil || abortedTriggers.contains(compiled.raw) {
           continue
         }
         // Do not activate sendTriggers while any dictate trigger is currently active/held.
@@ -954,6 +1036,14 @@ private final class InputEngine {
       return
     }
 
+    if !abortedTriggers.isEmpty {
+      for compiled in compiledTriggers {
+        if abortedTriggers.contains(compiled.raw) && !compiled.isStillHeld(held: allHeld) {
+          abortedTriggers.remove(compiled.raw)
+        }
+      }
+    }
+
     if !activeTriggers.isEmpty {
       var deactivatedAny = false
       for compiled in compiledTriggers {
@@ -974,6 +1064,34 @@ private final class InputEngine {
             buttonNumber: nil,
             timestamp: timestamp
           )
+        }
+      }
+    }
+  }
+
+  private func clearGhostNonModifierKeys(timestamp: Int64) {
+    let ghostKeys = heldKeys.filter { modifierNameToKeyCode[$0] == nil }
+    guard !ghostKeys.isEmpty else {
+      return
+    }
+    for ghost in ghostKeys {
+      heldKeys.remove(ghost)
+    }
+    suppressedKeyCodes.removeAll()
+
+    let allHeld = currentHeldSet()
+    if !abortedTriggers.isEmpty {
+      for compiled in compiledTriggers {
+        if abortedTriggers.contains(compiled.raw) && !compiled.isStillHeld(held: allHeld) {
+          abortedTriggers.remove(compiled.raw)
+        }
+      }
+    }
+    if !activeTriggers.isEmpty {
+      for compiled in compiledTriggers {
+        if let role = activeTriggers[compiled.raw], !compiled.isStillHeld(held: allHeld) {
+          activeTriggers.removeValue(forKey: compiled.raw)
+          emitTriggerEvent(action: "cancel", trigger: compiled.raw, role: role, timestamp: timestamp)
         }
       }
     }

@@ -89,6 +89,7 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.CALLS_EXPORT]: true,
   [IPC_CHANNELS.CALLS_GET_TRANSCRIPT]: true,
   [IPC_CHANNELS.CALLS_SUMMARIZE]: true,
+  [IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK]: true,
   [IPC_CHANNELS.STYLE_LIST]: true,
   [IPC_CHANNELS.STYLE_GET]: true,
   [IPC_CHANNELS.STYLE_UPDATE]: true,
@@ -240,6 +241,13 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     export: (id: string, format?: CallExportFormat) => Promise<string>;
     getTranscript: (callId: string) => Promise<CallTranscript | null>;
     summarize: (callId: string) => Promise<CallTranscript | null>;
+    transcribeChunk: (input: {
+      callId: string;
+      audioBase64: string;
+      mimeType?: string;
+      speaker?: string;
+      durationMs?: number;
+    }) => Promise<{ text: string; call: CallRecording | null }>;
   };
 
   styles: {
@@ -381,6 +389,7 @@ export const openflowApi: WindowOpenFlowApi & {
     export: (id, format) => invoke(IPC_CHANNELS.CALLS_EXPORT, id, format),
     getTranscript: (callId) => invoke(IPC_CHANNELS.CALLS_GET_TRANSCRIPT, callId),
     summarize: (callId) => invoke(IPC_CHANNELS.CALLS_SUMMARIZE, callId),
+    transcribeChunk: (input) => invoke(IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK, input),
   },
 
   styles: {

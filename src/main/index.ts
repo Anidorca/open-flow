@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app, clipboard, ipcMain, type BrowserWindow } from 'electron';
 import {
+  CallAutoDetector,
   CallsManager,
   createCallsManager,
   toCallRecording,
@@ -31,6 +32,13 @@ import {
   type TransformPreset as StoreTransformPreset,
 } from './store';
 import {
+  analyzeWavAudioEnergy,
+  isLocalWhisperModelName,
+  isSilentAudioStats,
+  LOW_AUDIO_HALLUCINATION_PEAK_THRESHOLD,
+  LOW_AUDIO_HALLUCINATION_RMS_THRESHOLD,
+  resolveCloudWhisperModel,
+  stripWhisperSilenceHallucination,
   Transcriber,
   type DictionaryEntry as TranscriberDictionaryEntry,
   type ExternalStyleProfileLike,
@@ -41,7 +49,10 @@ import {
   PromptTransformer,
   createTransformerFromSettings,
 } from './transformer';
-import { type TransformPreset as TransformerPresetKey } from '../shared/transformer';
+import {
+  matchKeywordRules,
+  type TransformPreset as TransformerPresetKey,
+} from '../shared/transformer';
 import { createWindowManager, type WindowManager } from './windows';
 import {
   IPC_CHANNELS,
@@ -272,12 +283,15 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
       : typeof raw.mouseButton === 'string'
         ? raw.mouseButton
         : '';
-  const mouseSendButton =
+  const rawMouseSendButton =
     typeof extHotkeys.mouseSendButton === 'string'
       ? extHotkeys.mouseSendButton
       : typeof raw.mouseSendButton === 'string'
         ? raw.mouseSendButton
         : '';
+  const mouseSendButton = areTriggersEquivalent(mouseButton, rawMouseSendButton)
+    ? ''
+    : rawMouseSendButton;
   const keyboardPresetRaw = extHotkeys.keyboardPreset ?? raw.keyboardPreset;
   const keyboardPreset: KeyboardPreset | undefined =
     keyboardPresetRaw === 'macbook' ||
@@ -327,7 +341,12 @@ export function mapStoreSettingsToShared(raw: AppSettings): Settings {
         : {}),
     },
     audio: {
-      inputDeviceId: raw.microphoneId ?? '',
+      inputDeviceId:
+        raw.microphoneId ??
+        (typeof extAudio.inputDeviceId === 'string' ? extAudio.inputDeviceId : ''),
+      ...(typeof extAudio.inputDeviceLabel === 'string'
+        ? { inputDeviceLabel: extAudio.inputDeviceLabel.trim() }
+        : {}),
       sampleRate:
         sampleRate === 16000 || sampleRate === 44100 || sampleRate === 48000 ? sampleRate : 16000,
       noiseSuppression:
@@ -487,6 +506,29 @@ export function buildStoreSettingsPatch(
       extHk.mouseSendButton = patch.hotkeys.mouseSendButton;
       next.mouseSendButton = patch.hotkeys.mouseSendButton;
     }
+
+    const currentExtHk = isRecord(currentExt.hotkeys) ? currentExt.hotkeys : {};
+    const effectiveMouseButton =
+      patch.hotkeys.mouseButton !== undefined
+        ? patch.hotkeys.mouseButton
+        : typeof currentExtHk.mouseButton === 'string'
+          ? currentExtHk.mouseButton
+          : typeof current.mouseButton === 'string'
+            ? current.mouseButton
+            : '';
+    const effectiveMouseSendButton =
+      patch.hotkeys.mouseSendButton !== undefined
+        ? patch.hotkeys.mouseSendButton
+        : typeof currentExtHk.mouseSendButton === 'string'
+          ? currentExtHk.mouseSendButton
+          : typeof current.mouseSendButton === 'string'
+            ? current.mouseSendButton
+            : '';
+    if (areTriggersEquivalent(effectiveMouseButton, effectiveMouseSendButton)) {
+      extHk.mouseSendButton = '';
+      next.mouseSendButton = '';
+    }
+
     if (patch.hotkeys.keyboardPreset !== undefined) {
       extHk.keyboardPreset = patch.hotkeys.keyboardPreset;
       next.keyboardPreset = patch.hotkeys.keyboardPreset;
@@ -502,13 +544,27 @@ export function buildStoreSettingsPatch(
   }
 
   if (patch.audio) {
+    const extAud: Record<string, unknown> = {};
     if (patch.audio.inputDeviceId !== undefined) {
-      next.microphoneId = patch.audio.inputDeviceId || null;
+      const cleanedDeviceId = patch.audio.inputDeviceId.trim();
+      next.microphoneId = cleanedDeviceId || null;
+      extAud.inputDeviceId = cleanedDeviceId;
+      if (
+        patch.audio.inputDeviceLabel === undefined &&
+        (!cleanedDeviceId || cleanedDeviceId === 'default')
+      ) {
+        extAud.inputDeviceLabel = '';
+      }
+    }
+    if (patch.audio.inputDeviceLabel !== undefined) {
+      extAud.inputDeviceLabel =
+        typeof patch.audio.inputDeviceLabel === 'string'
+          ? patch.audio.inputDeviceLabel.trim()
+          : '';
     }
     if (patch.audio.muteSystemAudioWhileRecording !== undefined) {
       next.autoMuteMedia = patch.audio.muteSystemAudioWhileRecording;
     }
-    const extAud: Record<string, unknown> = {};
     if (patch.audio.sampleRate !== undefined) extAud.sampleRate = patch.audio.sampleRate;
     if (patch.audio.noiseSuppression !== undefined) {
       extAud.noiseSuppression = patch.audio.noiseSuppression;
@@ -526,6 +582,26 @@ export function buildStoreSettingsPatch(
       extAud.minSpeechDurationMs = patch.audio.minSpeechDurationMs;
     }
     if (Object.keys(extAud).length > 0) mergeExtSection('audio', extAud);
+  } else if (typeof patch.microphoneId === 'string' || patch.microphoneId === null) {
+    const cleanedDeviceId = typeof patch.microphoneId === 'string' ? patch.microphoneId.trim() : '';
+    next.microphoneId = cleanedDeviceId || null;
+    const extAud: Record<string, unknown> = { inputDeviceId: cleanedDeviceId };
+    if (typeof patch.inputDeviceLabel === 'string') {
+      extAud.inputDeviceLabel = patch.inputDeviceLabel.trim();
+    } else if (!cleanedDeviceId || cleanedDeviceId === 'default') {
+      extAud.inputDeviceLabel = '';
+    }
+    mergeExtSection('audio', extAud);
+  }
+
+  if (isRecord(patch.apiKeys)) {
+    for (const keyName of ['openai', 'groq', 'deepgram', 'anthropic'] as const) {
+      const val = patch.apiKeys[keyName];
+      if (typeof val === 'string') {
+        nextApiKeys[keyName] = val;
+        keysModified = true;
+      }
+    }
   }
 
   if (patch.transcription) {
@@ -557,6 +633,45 @@ export function buildStoreSettingsPatch(
     if (patch.transcription.deepgramApiKey !== undefined) {
       nextApiKeys.deepgram = patch.transcription.deepgramApiKey;
       keysModified = true;
+    }
+  }
+
+  // If a cloud API key is newly saved (via `patch.transcription` or legacy `patch.apiKeys`)
+  // while provider is still on default 'local-whisper', automatically promote transcriptionProvider
+  // and sanitize local whisper model names like 'base.en' to the cloud model.
+  if (patch.transcription || isRecord(patch.apiKeys)) {
+    const openAiKeyPatch =
+      patch.transcription?.openaiApiKey ??
+      (isRecord(patch.apiKeys) && typeof patch.apiKeys.openai === 'string'
+        ? patch.apiKeys.openai
+        : undefined);
+    const groqKeyPatch =
+      patch.transcription?.groqApiKey ??
+      (isRecord(patch.apiKeys) && typeof patch.apiKeys.groq === 'string'
+        ? patch.apiKeys.groq
+        : undefined);
+
+    if (
+      patch.transcription?.sttProvider === undefined &&
+      next.transcriptionProvider === undefined &&
+      current.transcriptionProvider === 'local-whisper'
+    ) {
+      if (openAiKeyPatch?.trim()) {
+        next.transcriptionProvider = 'openai';
+      } else if (groqKeyPatch?.trim()) {
+        next.transcriptionProvider = 'groq';
+      }
+    }
+
+    const effectiveProvider = next.transcriptionProvider ?? current.transcriptionProvider;
+    const effectiveModel = next.transcriptionModel ?? current.transcriptionModel;
+    if (effectiveProvider === 'openai' && isLocalWhisperModelName(effectiveModel)) {
+      next.transcriptionModel = resolveCloudWhisperModel('openai', effectiveModel);
+    } else if (
+      effectiveProvider === 'groq' &&
+      (isLocalWhisperModelName(effectiveModel) || effectiveModel === 'whisper-1')
+    ) {
+      next.transcriptionModel = resolveCloudWhisperModel('groq', effectiveModel);
     }
   }
 
@@ -991,6 +1106,96 @@ function safeNormalizeAccelerator(raw: string): string | null {
   }
 }
 
+function areTriggersEquivalent(a: string, b: string): boolean {
+  const trimA = a.trim();
+  const trimB = b.trim();
+  if (!trimA || !trimB) {
+    return false;
+  }
+  const normA = safeNormalizeAccelerator(trimA);
+  const normB = safeNormalizeAccelerator(trimB);
+  if (normA !== null && normB !== null) {
+    return normA === normB;
+  }
+  return trimA.toLowerCase() === trimB.toLowerCase();
+}
+
+const BUILTIN_LIVE_KEYWORD_RULES: readonly KeywordRule[] = [
+  {
+    id: 'builtin-kw-coding-prompt',
+    name: 'Coding Prompt',
+    keywords: ['coding prompt'],
+    matchPosition: 'prefix',
+    caseSensitive: false,
+    stripKeyword: true,
+    action: 'transform',
+    transformPresetId: 'coding-task',
+    replacementText: 'Turn rough ideas into a clear, step-by-step AI coding prompt.',
+    priority: -10,
+    enabled: true,
+    usageCount: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: 'builtin-kw-bullet-points',
+    name: 'Bullet Points',
+    keywords: ['bullet points'],
+    matchPosition: 'prefix',
+    caseSensitive: false,
+    stripKeyword: true,
+    action: 'transform',
+    transformPresetId: 'action-items',
+    replacementText: 'Organize the spoken points into a crisp checklist.',
+    priority: -10,
+    enabled: true,
+    usageCount: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: 'builtin-kw-t3-note',
+    name: 'T3 Note',
+    keywords: ['t3 note'],
+    matchPosition: 'prefix',
+    caseSensitive: false,
+    stripKeyword: true,
+    action: 'send-t3-note',
+    transformPresetId: 'note',
+    replacementText: 'Polish the thought into a structured note with summary and action items.',
+    priority: -10,
+    enabled: true,
+    usageCount: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: 'builtin-kw-email',
+    name: 'Email',
+    keywords: ['email'],
+    matchPosition: 'prefix',
+    caseSensitive: false,
+    stripKeyword: true,
+    action: 'transform',
+    transformPresetId: 'custom',
+    replacementText: 'Turn the spoken message into a polite email with greeting, concise body, and sign-off.',
+    priority: -10,
+    enabled: true,
+    usageCount: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+];
+
+const BUILTIN_TRANSFORMER_PRESET_KEYS = new Set<string>([
+  'structured-prompt',
+  'coding-task',
+  'note',
+  'summary',
+  'action-items',
+  'custom',
+]);
+
 export interface OpenFlowMainControllerOptions {
   userDataDir?: string;
   fetchFn?: typeof fetch;
@@ -1004,6 +1209,7 @@ export class OpenFlowMainController {
   private readonly windows: WindowManager;
   private readonly transcriber: Transcriber;
   private readonly callsManager: CallsManager;
+  private readonly callAutoDetector: CallAutoDetector;
   private transformer: PromptTransformer;
   private readonly fetchFn: typeof fetch;
   private readonly options: OpenFlowMainControllerOptions;
@@ -1017,6 +1223,9 @@ export class OpenFlowMainController {
   private appState: AppState;
   private recordedChunks: AudioChunk[] = [];
   private recordingStartedAt: number | null = null;
+  private acceptingTrailingAudio = false;
+  private stoppingDictation = false;
+  private trailingAudioResolve: (() => void) | null = null;
   private activeContext: ActiveAppContext | null = null;
   private activeTranscriptionAbort: AbortController | null = null;
   private pendingSendAfterInject = false;
@@ -1041,6 +1250,10 @@ export class OpenFlowMainController {
       ...storeOptions,
       transcriber: this.transcriber,
       summarizer: { fetchFn: this.fetchFn },
+    });
+    this.callAutoDetector = new CallAutoDetector({
+      callsManager: this.callsManager,
+      enabled: true,
     });
     this.transformer = new PromptTransformer({
       provider: 'auto',
@@ -1129,12 +1342,49 @@ export class OpenFlowMainController {
       return;
     }
     await Promise.all([this.store.init(), this.callsManager.init()]);
-    const rawSettings = await this.store.getSettings();
+    let rawSettings = await this.store.getSettings();
+
+    // Self-heal persisted mouseButton === mouseSendButton conflict on disk so Mouse5/Mouse4
+    // works cleanly for Push-to-Talk without competing with Send.
+    const rawExtHk = isRecord(rawSettings.extensions) && isRecord(rawSettings.extensions.hotkeys)
+      ? rawSettings.extensions.hotkeys
+      : {};
+    const persistedMouse =
+      typeof rawExtHk.mouseButton === 'string'
+        ? rawExtHk.mouseButton
+        : typeof rawSettings.mouseButton === 'string'
+          ? rawSettings.mouseButton
+          : '';
+    const persistedMouseSend =
+      typeof rawExtHk.mouseSendButton === 'string'
+        ? rawExtHk.mouseSendButton
+        : typeof rawSettings.mouseSendButton === 'string'
+          ? rawSettings.mouseSendButton
+          : '';
+    if (areTriggersEquivalent(persistedMouse, persistedMouseSend)) {
+      const currentExt = isRecord(rawSettings.extensions) ? rawSettings.extensions : {};
+      rawSettings = await this.store.updateSettings({
+        mouseSendButton: '',
+        extensions: {
+          ...currentExt,
+          hotkeys: {
+            ...rawExtHk,
+            mouseSendButton: '',
+          },
+        },
+      });
+    }
+
     const settings = mapStoreSettingsToShared(rawSettings);
 
     await this.syncTranscriberFromStore(settings, rawSettings);
     this.applyLoginItemSetting(settings.general.launchAtLogin);
     this.subscribeCallEvents();
+    const autoDetectCalls = settings.calls?.autoDetectCalls ?? true;
+    this.callAutoDetector.setEnabled(autoDetectCalls);
+    if (autoDetectCalls && process.platform === 'darwin' && !process.env.VITEST) {
+      this.callAutoDetector.start();
+    }
     this.windows.init(settings);
     if (settings.general.overlayAlwaysVisible) {
       this.windows.showOverlay();
@@ -1179,6 +1429,13 @@ export class OpenFlowMainController {
     this.disposed = true;
     this.dictationSessionSeq += 1;
     this.pendingSendAfterInject = false;
+    this.acceptingTrailingAudio = false;
+    this.stoppingDictation = false;
+    if (this.trailingAudioResolve) {
+      const resolve = this.trailingAudioResolve;
+      this.trailingAudioResolve = null;
+      resolve();
+    }
     if (this.activeTranscriptionAbort) {
       try {
         this.activeTranscriptionAbort.abort();
@@ -1195,6 +1452,11 @@ export class OpenFlowMainController {
       }
     }
     this.callEventUnsubs = [];
+    try {
+      this.callAutoDetector.dispose();
+    } catch {
+      // Ignore call auto-detector teardown errors.
+    }
     try {
       this.nativeInputHelper.dispose();
     } catch {
@@ -1410,21 +1672,43 @@ export class OpenFlowMainController {
     const activeStyleCategory =
       settings.styles?.activeCategory ?? settings.formatting.activeStyleCategory;
 
-    const hasCloudKey = Boolean(
-      settings.transcription.openaiApiKey.trim() || settings.transcription.groqApiKey.trim(),
-    );
+    const openaiApiKey = settings.transcription.openaiApiKey.trim();
+    const groqApiKey = settings.transcription.groqApiKey.trim();
+    const hasOpenAiKey = Boolean(openaiApiKey);
+    const hasGroqKey = Boolean(groqApiKey);
+    const hasCloudKey = hasOpenAiKey || hasGroqKey;
     const sttProviderRaw = settings.transcription.sttProvider as string;
-    const wantsLocalWhisper =
-      !hasCloudKey || sttProviderRaw === 'whisper-local' || sttProviderRaw === 'local';
+    const explicitlyWantsLocal =
+      sttProviderRaw === 'whisper-local' || sttProviderRaw === 'local';
     const localCommand = discoverLocalWhisperBinary();
     const localModelPath = discoverLocalWhisperModel(
       settings.transcription.localWhisperModelPath,
       this.resolveUserDataDir(),
     );
     const hasCustomEndpoint = Boolean(settings.transcription.customEndpointUrl.trim());
-    const useLocalMetalWhisper = Boolean(
-      wantsLocalWhisper && !hasCustomEndpoint && localCommand && localModelPath,
-    );
+
+    let resolvedProvider: ProviderPreference = mapTranscriberProvider(settings);
+    let useLocalMetalWhisper = false;
+
+    if (sttProviderRaw === 'openai' && hasOpenAiKey) {
+      resolvedProvider = 'openai';
+    } else if (sttProviderRaw === 'groq' && hasGroqKey) {
+      resolvedProvider = 'groq';
+    } else if (sttProviderRaw === 'auto' && hasCloudKey) {
+      resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
+    } else if (!hasCloudKey || explicitlyWantsLocal) {
+      if (!hasCustomEndpoint && localCommand && localModelPath) {
+        useLocalMetalWhisper = true;
+        resolvedProvider = 'local';
+      } else if (hasCloudKey) {
+        resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
+      }
+    } else if (hasCloudKey) {
+      resolvedProvider = hasOpenAiKey ? 'openai' : 'groq';
+    }
+
+    const usingCloudPrimary =
+      !useLocalMetalWhisper && (resolvedProvider === 'openai' || resolvedProvider === 'groq');
 
     const cleanupMode = useLocalMetalWhisper
       ? settings.formatting.enablePostProcessing
@@ -1438,17 +1722,24 @@ export class OpenFlowMainController {
         : settings.transcription.language;
 
     this.transcriber.updateConfig({
-      provider: useLocalMetalWhisper ? 'local' : mapTranscriberProvider(settings),
+      provider: resolvedProvider,
       allowFallback: true,
-      openaiApiKey: settings.transcription.openaiApiKey || undefined,
-      groqApiKey: settings.transcription.groqApiKey || undefined,
+      offlineFallbackOnly: usingCloudPrimary,
+      openaiApiKey: openaiApiKey || undefined,
+      groqApiKey: groqApiKey || undefined,
       openaiWhisperModel:
-        settings.transcription.sttProvider === 'openai' && settings.transcription.sttModel
-          ? settings.transcription.sttModel
+        resolvedProvider === 'openai' || hasOpenAiKey
+          ? resolveCloudWhisperModel(
+              'openai',
+              sttProviderRaw === 'openai' ? settings.transcription.sttModel : undefined,
+            )
           : undefined,
       groqWhisperModel:
-        settings.transcription.sttProvider === 'groq' && settings.transcription.sttModel
-          ? settings.transcription.sttModel
+        resolvedProvider === 'groq' || hasGroqKey
+          ? resolveCloudWhisperModel(
+              'groq',
+              sttProviderRaw === 'groq' ? settings.transcription.sttModel : undefined,
+            )
           : undefined,
       openaiCleanupModel:
         settings.formatting.llmProvider === 'openai' && settings.formatting.llmModel
@@ -1477,8 +1768,13 @@ export class OpenFlowMainController {
     });
 
     const resolvedRaw = rawSettings ?? (await this.store.getSettings());
-    this.callsManager.syncFromSettings(resolvedRaw);
-    this.callsManager.updateVocabulary({ dictionary, snippets });
+    // CallsManager shares `this.transcriber`, so sync only its summarizer & vocabulary
+    // without clobbering the main transcriber's cloud-first / local-fallback config.
+    this.callsManager.syncFromSettings(resolvedRaw, {
+      dictionary,
+      snippets,
+      skipTranscriberSync: true,
+    });
 
     this.transformer = createTransformerFromSettings(settings, {
       dictionary,
@@ -1557,6 +1853,13 @@ export class OpenFlowMainController {
       if (!handledByPtt) {
         this.toggleHotkey?.handleNativeTriggerUp(trigger);
       }
+    });
+
+    this.nativeInputHelper.on('trigger-cancel', () => {
+      if (this.disposed) {
+        return;
+      }
+      void this.cancelDictation();
     });
 
     this.nativeInputHelper.on('send-trigger', () => {
@@ -1648,7 +1951,14 @@ export class OpenFlowMainController {
       mouseTrigger,
       includeToggleInNative ? toggleTrigger : '',
     ].filter(Boolean);
-    const sendTriggers = [(settings.hotkeys.mouseSendButton ?? '').trim()].filter(Boolean);
+    const rawSendTrigger = (settings.hotkeys.mouseSendButton ?? '').trim();
+    const sendTrigger =
+      rawSendTrigger &&
+      !areTriggersEquivalent(rawSendTrigger, mouseTrigger) &&
+      !areTriggersEquivalent(rawSendTrigger, pttTrigger)
+        ? rawSendTrigger
+        : '';
+    const sendTriggers = [sendTrigger].filter(Boolean);
 
     this.nativeInputHelper.configure({ triggers, sendTriggers });
 
@@ -1792,19 +2102,93 @@ export class OpenFlowMainController {
     this.windows.sendRecordingStart(mode, this.recordingStartedAt);
   }
 
+  private waitForTrailingAudioFlush(timeoutMs: number, sessionSeq: number): Promise<void> {
+    if (timeoutMs <= 0 || sessionSeq !== this.dictationSessionSeq || this.disposed) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.trailingAudioResolve === finish) {
+          this.trailingAudioResolve = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      this.trailingAudioResolve = finish;
+    });
+  }
+
+  private async runTransform(
+    input: TransformExecutionInput & { customInstructions?: string; keywords?: string[] },
+  ): Promise<TransformExecutionResult> {
+    const storedPreset = input.presetId
+      ? await this.store.getTransformPreset(input.presetId)
+      : null;
+    const sharedPreset = storedPreset ? mapStoreTransformPresetToShared(storedPreset) : null;
+    const presetKey: TransformerPresetKey = sharedPreset
+      ? mapActionToTransformerPreset(sharedPreset.action)
+      : BUILTIN_TRANSFORMER_PRESET_KEYS.has(input.presetId)
+        ? (input.presetId as TransformerPresetKey)
+        : 'structured-prompt';
+    const customInstructions = [
+      storedPreset?.prompt ?? '',
+      input.customInstructions?.trim() ?? '',
+      input.targetLanguage ? `Translate/output in ${input.targetLanguage}.` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const result = await this.transformer.transform({
+      transcript: input.text,
+      preset: presetKey,
+      keywords: input.keywords,
+      customInstructions: customInstructions || undefined,
+      context: input.context ?? undefined,
+    });
+    if (storedPreset) {
+      await this.store.recordTransformPresetUsage(storedPreset.id);
+    }
+    await this.store.addTransformHistoryEntry({
+      presetId: storedPreset?.id ?? null,
+      presetName: storedPreset?.name ?? input.presetId,
+      prompt: customInstructions || storedPreset?.prompt || '',
+      inputText: input.text,
+      outputText: result.structuredPrompt,
+      provider: result.providerUsed,
+      model: result.modelUsed,
+      durationMs: result.durationMs,
+    });
+    const llmProvider: LlmProvider | null =
+      result.providerUsed === 'heuristic' ? 'none' : result.providerUsed;
+    return {
+      presetId: input.presetId,
+      inputText: input.text,
+      outputText: result.structuredPrompt,
+      llmProvider,
+      llmModel: result.modelUsed || null,
+      durationMs: result.durationMs,
+      timestamp: Date.now(),
+    };
+  }
+
   private async stopDictation(): Promise<TranscriptItem | null> {
     this.resetHotkeysToIdle();
 
-    if (!this.appState.isRecording) {
+    if (!this.appState.isRecording || this.stoppingDictation) {
       return null;
     }
 
+    this.stoppingDictation = true;
     const sessionSeq = this.dictationSessionSeq;
     const startedAt = this.recordingStartedAt ?? Date.now();
-    const chunks = this.recordedChunks;
-    this.recordedChunks = [];
-    this.recordingStartedAt = null;
 
+    // Emit EVENT_RECORDING_STOP first and wait up to 120ms (skipped in VITEST) for trailing
+    // PCM chunks from OverlayApp before snapshotting `recordedChunks` so the last syllable isn't clipped.
+    this.acceptingTrailingAudio = true;
     this.windows.sendRecordingStop('completed');
     this.updateAppState({
       status: 'processing',
@@ -1812,6 +2196,21 @@ export class OpenFlowMainController {
       isProcessing: true,
       audioLevel: 0,
     });
+
+    if (!process.env.VITEST) {
+      await this.waitForTrailingAudioFlush(120, sessionSeq);
+    }
+
+    if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+      this.pendingSendAfterInject = false;
+      return null;
+    }
+    this.acceptingTrailingAudio = false;
+    this.stoppingDictation = false;
+
+    const chunks = this.recordedChunks;
+    this.recordedChunks = [];
+    this.recordingStartedAt = null;
 
     try {
       const rawSettings = await this.store.getSettings();
@@ -1835,6 +2234,28 @@ export class OpenFlowMainController {
           status: 'idle',
           isRecording: false,
           isProcessing: false,
+        });
+        return null;
+      }
+
+      // Silence guard: compute real PCM 16-bit RMS & peak energy before calling Whisper
+      // so a muted/wrong microphone never causes Whisper to hallucinate "You" or "Thank you.".
+      const audioStats = analyzeWavAudioEnergy(wavBuffer);
+      if (isSilentAudioStats(audioStats)) {
+        const silenceError: AppError = {
+          code: 'AUDIO_CAPTURE_FAILED',
+          message: 'No audio detected — try switching your microphone in Open Flow.',
+          recoverable: true,
+          timestamp: Date.now(),
+        };
+        this.pendingSendAfterInject = false;
+        this.windows.sendError(silenceError);
+        this.updateAppState({
+          status: 'error',
+          isRecording: false,
+          isProcessing: false,
+          partialTranscript: '',
+          error: silenceError,
         });
         return null;
       }
@@ -1869,9 +2290,37 @@ export class OpenFlowMainController {
         return null;
       }
 
-      const finalText = result.text.trim();
+      if (result.warnings && result.warnings.length > 0) {
+        console.warn('[transcriber] warnings:', result.warnings.join(' | '));
+      }
+
+      let finalText = stripWhisperSilenceHallucination(
+        result.text.trim(),
+        audioStats,
+      ).trim();
       if (!finalText) {
         this.pendingSendAfterInject = false;
+        if (
+          audioStats &&
+          audioStats.rms < LOW_AUDIO_HALLUCINATION_RMS_THRESHOLD &&
+          audioStats.peak < LOW_AUDIO_HALLUCINATION_PEAK_THRESHOLD
+        ) {
+          const lowAudioError: AppError = {
+            code: 'AUDIO_CAPTURE_FAILED',
+            message: 'No audio detected — try switching your microphone in Open Flow.',
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+          this.windows.sendError(lowAudioError);
+          this.updateAppState({
+            status: 'error',
+            isRecording: false,
+            isProcessing: false,
+            partialTranscript: '',
+            error: lowAudioError,
+          });
+          return null;
+        }
         this.updateAppState({
           status: 'idle',
           isRecording: false,
@@ -1880,6 +2329,126 @@ export class OpenFlowMainController {
           error: null,
         });
         return null;
+      }
+
+      // Evaluate saved enabled keyword rules (plus built-in prefix keyword triggers when enabled)
+      // so speaking a keyword during live dictation actually transforms the final prompt before pasting.
+      let matchedKeywordRuleId: string | null = null;
+      let matchedTransformPresetId: string | null = null;
+      let keywordT3NoteSent = false;
+      const keywordRulesEnabled =
+        settings.transforms?.enabled !== false &&
+        settings.transforms?.enableKeywordRules !== false;
+      if (keywordRulesEnabled) {
+        try {
+          const savedRules = await this.store.listKeywordRules();
+          let kwMatch = matchKeywordRules(finalText, savedRules);
+          if (!kwMatch) {
+            const savedTriggerSet = new Set(
+              savedRules.flatMap((r) => r.keywords.map((k) => k.trim().toLowerCase())),
+            );
+            const activeBuiltins = BUILTIN_LIVE_KEYWORD_RULES.filter(
+              (rule) => !rule.keywords.some((k) => savedTriggerSet.has(k.toLowerCase())),
+            );
+            const candidate = matchKeywordRules(finalText, activeBuiltins);
+            if (candidate && candidate.remainingText.trim().length > 0) {
+              kwMatch = candidate;
+            }
+          }
+
+          if (kwMatch) {
+            const rule = kwMatch.rule;
+            const bodyText = kwMatch.remainingText.trim() || finalText;
+            if (rule.action === 'transform') {
+              const presetId =
+                rule.transformPresetId?.trim() ||
+                settings.transforms?.defaultPresetId?.trim() ||
+                'structured-prompt';
+              const transformed = await this.runTransform({
+                presetId,
+                text: bodyText,
+                context: this.activeContext,
+                customInstructions: rule.replacementText?.trim() || undefined,
+                keywords: [kwMatch.matchedKeyword],
+              });
+              if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+                this.pendingSendAfterInject = false;
+                return null;
+              }
+              if (transformed.outputText.trim()) {
+                finalText = transformed.outputText.trim();
+                matchedKeywordRuleId = rule.id;
+                matchedTransformPresetId = presetId;
+              }
+            } else if (rule.action === 'send-t3-note') {
+              const presetId = rule.transformPresetId?.trim() || 'note';
+              const transformed = await this.runTransform({
+                presetId,
+                text: bodyText,
+                context: this.activeContext,
+                customInstructions: rule.replacementText?.trim() || undefined,
+                keywords: [kwMatch.matchedKeyword],
+              });
+              if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+                this.pendingSendAfterInject = false;
+                return null;
+              }
+              if (transformed.outputText.trim()) {
+                finalText = transformed.outputText.trim();
+                matchedKeywordRuleId = rule.id;
+                matchedTransformPresetId = presetId;
+              }
+              if (settings.t3?.enabled && !settings.transforms?.confirmBeforeT3Send) {
+                const sendRes = await this.transformer
+                  .sendT3NotePayload(
+                    {
+                      id: `kw-${Date.now()}`,
+                      title: rule.name,
+                      body: finalText,
+                      rawTranscript: result.rawText,
+                      kind: settings.t3.defaultKind ?? 'note',
+                      project: rule.t3Target ?? settings.t3.defaultProject ?? undefined,
+                      sourceApp: this.activeContext,
+                      keywordRuleId: rule.id,
+                      transformPresetId: presetId,
+                      createdAt: Date.now(),
+                    },
+                    {
+                      enabled: true,
+                      endpointUrl: settings.t3.endpointUrl || undefined,
+                      authToken: settings.t3.apiKey || undefined,
+                      project: rule.t3Target ?? settings.t3.defaultProject ?? undefined,
+                    },
+                  )
+                  .catch(() => null);
+                if (sendRes?.ok) {
+                  keywordT3NoteSent = true;
+                }
+              }
+            } else if (rule.action === 'insert-text' && rule.replacementText?.trim()) {
+              finalText =
+                rule.stripKeyword && kwMatch.remainingText.trim()
+                  ? `${rule.replacementText.trim()} ${kwMatch.remainingText.trim()}`
+                  : rule.replacementText.trim();
+              matchedKeywordRuleId = rule.id;
+            } else if (rule.action === 'style-switch' && rule.styleCategory) {
+              const styled = await this.transcriber.cleanupText(bodyText, {
+                styleProfile: rule.styleCategory,
+                appContext: this.activeContext ?? undefined,
+              });
+              if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
+                this.pendingSendAfterInject = false;
+                return null;
+              }
+              if (styled.text.trim()) {
+                finalText = styled.text.trim();
+                matchedKeywordRuleId = rule.id;
+              }
+            }
+          }
+        } catch (kwErr) {
+          console.warn('[keyword-rules] transform failed, using transcribed text:', kwErr);
+        }
       }
 
       const liveContext = await readActiveContext({ includeSelectedText: false }).catch(() => null);
@@ -1961,6 +2530,7 @@ export class OpenFlowMainController {
           settings.formatting.enablePostProcessing && settings.formatting.llmModel
             ? settings.formatting.llmModel
             : null,
+        ...(keywordT3NoteSent ? { t3NoteSent: true } : {}),
         error: injectionError,
         respectSaveHistorySetting: true,
       });
@@ -1990,6 +2560,8 @@ export class OpenFlowMainController {
             wpm,
             appliedDictionaryIds: result.cleanupApplied.appliedDictionaryIds,
             appliedSnippetIds: result.cleanupApplied.appliedSnippetIds,
+            ...(matchedKeywordRuleId ? { keywordRuleId: matchedKeywordRuleId } : {}),
+            ...(matchedTransformPresetId ? { transformPresetId: matchedTransformPresetId } : {}),
             injected,
           }
         : {
@@ -2014,6 +2586,9 @@ export class OpenFlowMainController {
             llmModel: settings.formatting.llmModel || null,
             appliedDictionaryIds: result.cleanupApplied.appliedDictionaryIds,
             appliedSnippetIds: result.cleanupApplied.appliedSnippetIds,
+            ...(matchedKeywordRuleId ? { keywordRuleId: matchedKeywordRuleId } : {}),
+            ...(matchedTransformPresetId ? { transformPresetId: matchedTransformPresetId } : {}),
+            ...(keywordT3NoteSent ? { t3NoteSent: true } : {}),
             injected,
             error: injectionError,
           };
@@ -2051,6 +2626,13 @@ export class OpenFlowMainController {
   private async cancelDictation(): Promise<void> {
     this.dictationSessionSeq += 1;
     this.pendingSendAfterInject = false;
+    this.acceptingTrailingAudio = false;
+    this.stoppingDictation = false;
+    if (this.trailingAudioResolve) {
+      const resolve = this.trailingAudioResolve;
+      this.trailingAudioResolve = null;
+      resolve();
+    }
     if (this.activeTranscriptionAbort) {
       try {
         this.activeTranscriptionAbort.abort();
@@ -2217,15 +2799,22 @@ export class OpenFlowMainController {
     this.ipcRegistered = true;
 
     ipcMain.on(IPC_CHANNELS.AUDIO_CHUNK, (_event, chunk: AudioChunk) => {
-      if (!this.appState.isRecording) {
+      if (!this.appState.isRecording && !this.acceptingTrailingAudio) {
         return;
       }
       this.recordedChunks.push(chunk);
-      this.appState.audioLevel = chunk.rmsLevel;
-      this.windows.sendAudioLevel({
-        level: chunk.rmsLevel,
-        timestamp: chunk.timestamp,
-      });
+      if (this.appState.isRecording) {
+        this.appState.audioLevel = chunk.rmsLevel;
+        this.windows.sendAudioLevel({
+          level: chunk.rmsLevel,
+          timestamp: chunk.timestamp,
+        });
+      }
+      if (this.acceptingTrailingAudio && chunk.isFinal && this.trailingAudioResolve) {
+        const resolve = this.trailingAudioResolve;
+        this.trailingAudioResolve = null;
+        resolve();
+      }
     });
 
     ipcMain.handle(IPC_CHANNELS.APP_GET_STATE, () => ({
@@ -2484,15 +3073,29 @@ export class OpenFlowMainController {
     });
     ipcMain.handle(IPC_CHANNELS.SETTINGS_UPDATE, async (_event, patch: PartialSettings) => {
       const current = await this.store.getSettings();
+      const prevShared = mapStoreSettingsToShared(current);
       const storePatch = buildStoreSettingsPatch(current, patch);
       const updatedRaw = await this.store.updateSettings(storePatch);
       const updated = mapStoreSettingsToShared(updatedRaw);
       this.applyLoginItemSetting(updated.general.launchAtLogin);
+      this.callAutoDetector.setEnabled(updated.calls?.autoDetectCalls ?? true);
       this.windows.applySettings(updated);
-      if (this.options.registerHotkeys !== false) {
-        this.registerHotkeys(updated);
-      } else {
-        this.syncNativeInputHelper(updated, { attemptStart: false });
+      const hotkeysChanged =
+        prevShared.hotkeys.pushToTalk !== updated.hotkeys.pushToTalk ||
+        prevShared.hotkeys.toggleDictation !== updated.hotkeys.toggleDictation ||
+        prevShared.hotkeys.cancelKey !== updated.hotkeys.cancelKey ||
+        (prevShared.hotkeys.mouseButton ?? '') !== (updated.hotkeys.mouseButton ?? '') ||
+        (prevShared.hotkeys.mouseSendButton ?? '') !== (updated.hotkeys.mouseSendButton ?? '') ||
+        prevShared.hotkeys.commandMode !== updated.hotkeys.commandMode ||
+        (prevShared.hotkeys.callRecording ?? '') !== (updated.hotkeys.callRecording ?? '') ||
+        (prevShared.hotkeys.transformSelection ?? '') !== (updated.hotkeys.transformSelection ?? '') ||
+        (prevShared.hotkeys.quickT3Note ?? '') !== (updated.hotkeys.quickT3Note ?? '');
+      if (hotkeysChanged) {
+        if (this.options.registerHotkeys !== false) {
+          this.registerHotkeys(updated);
+        } else {
+          this.syncNativeInputHelper(updated, { attemptStart: false });
+        }
       }
       await this.syncTranscriberFromStore(updated, updatedRaw);
       return updated;
@@ -2501,6 +3104,7 @@ export class OpenFlowMainController {
       const resetRaw = await this.store.resetSettings();
       const reset = mapStoreSettingsToShared(resetRaw);
       this.applyLoginItemSetting(reset.general.launchAtLogin);
+      this.callAutoDetector.setEnabled(reset.calls?.autoDetectCalls ?? true);
       this.windows.applySettings(reset);
       if (this.options.registerHotkeys !== false) {
         this.registerHotkeys(reset);
@@ -2592,6 +3196,97 @@ export class OpenFlowMainController {
       const updated = await this.callsManager.getCall(callId);
       return updated ? toCallTranscript(updated) : null;
     });
+    ipcMain.handle(
+      IPC_CHANNELS.CALLS_TRANSCRIBE_CHUNK,
+      async (
+        _event,
+        input: {
+          callId: string;
+          audioBase64: string;
+          mimeType?: string;
+          speaker?: string;
+          durationMs?: number;
+        },
+      ) => {
+        const callId = typeof input?.callId === 'string' ? input.callId.trim() : '';
+        if (!callId) {
+          return { text: '', call: null };
+        }
+        const existingCall = await this.callsManager.getCall(callId);
+        if (!existingCall) {
+          return { text: '', call: null };
+        }
+
+        const rawB64 = typeof input?.audioBase64 === 'string' ? input.audioBase64.trim() : '';
+        if (!rawB64) {
+          return { text: '', call: toCallRecording(existingCall) };
+        }
+        const strippedB64 =
+          rawB64.startsWith('data:') && rawB64.includes(',')
+            ? rawB64.slice(rawB64.indexOf(',') + 1)
+            : rawB64;
+        const audioBuffer = Buffer.from(strippedB64, 'base64');
+        if (audioBuffer.length === 0) {
+          return { text: '', call: toCallRecording(existingCall) };
+        }
+
+        const audioStats = analyzeWavAudioEnergy(audioBuffer);
+        if (isSilentAudioStats(audioStats)) {
+          return { text: '', call: toCallRecording(existingCall) };
+        }
+
+        const rawSettings = await this.store.getSettings();
+        const settings = mapStoreSettingsToShared(rawSettings);
+        await this.syncTranscriberFromStore(settings, rawSettings);
+
+        const mimeType = input.mimeType?.trim() || 'audio/wav';
+        const fileName = mimeType.includes('webm')
+          ? 'call-chunk.webm'
+          : mimeType.includes('ogg') || mimeType.includes('opus')
+            ? 'call-chunk.ogg'
+            : 'call-chunk.wav';
+
+        const result = await this.transcriber.transcribe(
+          {
+            buffer: audioBuffer,
+            mimeType,
+            fileName,
+            durationMs: input.durationMs ?? audioStats?.durationMs,
+            sampleRate: audioStats?.sampleRate ?? settings.audio.sampleRate,
+            channels: audioStats?.channels ?? 1,
+          },
+          {
+            language:
+              existingCall.language && existingCall.language !== 'auto'
+                ? existingCall.language
+                : undefined,
+          },
+        );
+
+        const cleanedText = stripWhisperSilenceHallucination(
+          result.text.trim(),
+          audioStats,
+        ).trim();
+        if (!cleanedText) {
+          return { text: '', call: toCallRecording(existingCall) };
+        }
+
+        const { call: updatedCall } = await this.callsManager.appendTranscriptSegment(callId, {
+          speaker: input.speaker?.trim() || 'You',
+          text: cleanedText,
+          rawText: result.rawText?.trim() || cleanedText,
+          durationMs: input.durationMs ?? result.audioDurationMs ?? audioStats?.durationMs,
+          language: result.language || existingCall.language,
+          source: 'mic',
+        });
+
+        const mapped = toCallRecording(updatedCall);
+        if (this.callEventUnsubs.length === 0 && !this.disposed) {
+          this.windows.sendCallUpdated(mapped);
+        }
+        return { text: cleanedText, call: mapped };
+      },
+    );
 
     // Style Profiles
     ipcMain.handle(IPC_CHANNELS.STYLE_LIST, async () => {
@@ -2708,49 +3403,9 @@ export class OpenFlowMainController {
     ipcMain.handle(IPC_CHANNELS.TRANSFORM_DELETE_PRESET, async (_event, id: string) =>
       this.store.deleteTransformPreset(id),
     );
-    ipcMain.handle(IPC_CHANNELS.TRANSFORM_RUN, async (_event, input: TransformExecutionInput) => {
-      const storedPreset = await this.store.getTransformPreset(input.presetId);
-      const sharedPreset = storedPreset ? mapStoreTransformPresetToShared(storedPreset) : null;
-      const presetKey: TransformerPresetKey = sharedPreset
-        ? mapActionToTransformerPreset(sharedPreset.action)
-        : (input.presetId as TransformerPresetKey);
-      const customInstructions = [
-        storedPreset?.prompt ?? '',
-        input.targetLanguage ? `Translate/output in ${input.targetLanguage}.` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
-      const result = await this.transformer.transform({
-        transcript: input.text,
-        preset: presetKey,
-        customInstructions: customInstructions || undefined,
-        context: input.context ?? undefined,
-      });
-      if (storedPreset) {
-        await this.store.recordTransformPresetUsage(storedPreset.id);
-      }
-      await this.store.addTransformHistoryEntry({
-        presetId: storedPreset?.id ?? null,
-        presetName: storedPreset?.name ?? input.presetId,
-        prompt: storedPreset?.prompt ?? '',
-        inputText: input.text,
-        outputText: result.structuredPrompt,
-        provider: result.providerUsed,
-        model: result.modelUsed,
-        durationMs: result.durationMs,
-      });
-      const llmProvider: LlmProvider | null =
-        result.providerUsed === 'heuristic' ? 'none' : result.providerUsed;
-      return {
-        presetId: input.presetId,
-        inputText: input.text,
-        outputText: result.structuredPrompt,
-        llmProvider,
-        llmModel: result.modelUsed || null,
-        durationMs: result.durationMs,
-        timestamp: Date.now(),
-      } satisfies TransformExecutionResult;
-    });
+    ipcMain.handle(IPC_CHANNELS.TRANSFORM_RUN, async (_event, input: TransformExecutionInput) =>
+      this.runTransform(input),
+    );
 
     // Keyword Rules
     ipcMain.handle(IPC_CHANNELS.KEYWORD_RULES_LIST, async () => this.store.listKeywordRules());
