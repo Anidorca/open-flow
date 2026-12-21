@@ -436,4 +436,39 @@ describe('LocalModelDownloader & bundled local runtime discovery', () => {
       await new Promise<void>((resolve) => unavailableServer.close(() => resolve()));
     }
   });
+
+  it('auto-promotes stale MAC_DMG_DOWNLOAD_URL env var to canonical v0.5.3 release', async () => {
+    const emptyReleaseDir = makeTempDir('of-stale-env-');
+    const prevUrl = process.env.MAC_DMG_DOWNLOAD_URL;
+    const prevSize = process.env.MAC_DMG_SIZE_BYTES;
+    const prevSha = process.env.MAC_DMG_SHA256;
+    process.env.MAC_DMG_DOWNLOAD_URL =
+      'https://github.com/Anidorca/open-flow/releases/download/v0.5.2/Open-Flow-0.5.2-arm64.dmg';
+    process.env.MAC_DMG_SIZE_BYTES = '122854984';
+    process.env.MAC_DMG_SHA256 = 'oldsha';
+
+    const { app } = createApp({ releaseDir: emptyReleaseDir });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+    try {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const infoRes = await fetch(`http://127.0.0.1:${port}/api/installer/info`);
+      const info = (await infoRes.json()) as Record<string, unknown>;
+      expect(info.version).toBe('0.5.3');
+      expect(info.remoteUrl).toBe(
+        'https://github.com/Anidorca/open-flow/releases/download/v0.5.3/Open-Flow-0.5.3-arm64.dmg',
+      );
+      expect(info.sizeBytes).toBe(134805439);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevUrl === undefined) delete process.env.MAC_DMG_DOWNLOAD_URL;
+      else process.env.MAC_DMG_DOWNLOAD_URL = prevUrl;
+      if (prevSize === undefined) delete process.env.MAC_DMG_SIZE_BYTES;
+      else process.env.MAC_DMG_SIZE_BYTES = prevSize;
+      if (prevSha === undefined) delete process.env.MAC_DMG_SHA256;
+      else process.env.MAC_DMG_SHA256 = prevSha;
+    }
+  });
 });

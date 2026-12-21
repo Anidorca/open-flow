@@ -13,6 +13,11 @@ const express = require('express');
 
 const SERVICE_NAME = 'open-flow-server';
 const SERVICE_VERSION = '0.5.3';
+const CANONICAL_MAC_RELEASE = {
+  url: 'https://github.com/Anidorca/open-flow/releases/download/v0.5.3/Open-Flow-0.5.3-arm64.dmg',
+  sizeBytes: 134805439,
+  sha256: 'd0ae9a4f85b45e78307d53be6abd8bca9777c676b4d1e59aaaa0e9a648555f33',
+};
 
 const DEFAULT_PORT = 3001;
 const DEFAULT_HOST = '0.0.0.0';
@@ -130,6 +135,16 @@ function normalizeBaseUrl(url, fallback) {
   }
 }
 
+function isSemverOlder(candidateVersion, referenceVersion) {
+  const a = String(candidateVersion || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const b = String(referenceVersion || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    if ((a[i] || 0) < (b[i] || 0)) return true;
+    if ((a[i] || 0) > (b[i] || 0)) return false;
+  }
+  return false;
+}
+
 function loadConfig(overrides = {}) {
   const env = process.env;
   const dataDir = (overrides.dataDir ?? env.DATA_DIR ?? '').trim();
@@ -144,17 +159,32 @@ function loadConfig(overrides = {}) {
   const releaseDirInput = overrides.releaseDir ?? env.RELEASE_DIR;
   const releaseDir = releaseDirInput ? path.resolve(String(releaseDirInput)) : DEFAULT_RELEASE_DIR;
   const macDmgPath = (overrides.macDmgPath ?? env.MAC_DMG_PATH ?? '').trim();
-  const macDmgFallbackUrl = normalizeBaseUrl(
+  const hasExplicitFallbackOverride = Object.prototype.hasOwnProperty.call(
+    overrides,
+    'macDmgFallbackUrl'
+  );
+  let macDmgFallbackUrl = normalizeBaseUrl(
     overrides.macDmgFallbackUrl ?? env.MAC_DMG_DOWNLOAD_URL ?? '',
     ''
   );
-  const macDmgFallbackSizeBytes = parsePositiveInt(
+  let macDmgFallbackSizeBytes = parsePositiveInt(
     overrides.macDmgFallbackSizeBytes ?? env.MAC_DMG_SIZE_BYTES,
     0
   );
-  const macDmgFallbackSha256 = (
+  let macDmgFallbackSha256 = (
     overrides.macDmgFallbackSha256 ?? env.MAC_DMG_SHA256 ?? ''
   ).trim() || null;
+
+  // If a hosted env var (e.g. Render Blueprint lag) still points to an older release DMG than
+  // SERVICE_VERSION, automatically promote it to this release's canonical GitHub DMG.
+  if (!hasExplicitFallbackOverride && macDmgFallbackUrl) {
+    const envVerMatch = macDmgFallbackUrl.match(/(\d+\.\d+\.\d+)/);
+    if (envVerMatch && isSemverOlder(envVerMatch[1], SERVICE_VERSION)) {
+      macDmgFallbackUrl = CANONICAL_MAC_RELEASE.url;
+      macDmgFallbackSizeBytes = CANONICAL_MAC_RELEASE.sizeBytes;
+      macDmgFallbackSha256 = CANONICAL_MAC_RELEASE.sha256;
+    }
+  }
 
   return {
     port: parsePort(overrides.port ?? env.PORT, DEFAULT_PORT),
