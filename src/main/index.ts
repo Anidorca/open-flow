@@ -18,8 +18,15 @@ import {
   isNativeOnlyTrigger,
   normalizeAccelerator,
 } from './hotkey';
-import { getActiveAppContext, injectText, readActiveContext } from './injector';
+import {
+  classifyEditableFocus,
+  getActiveAppContext,
+  injectText,
+  readActiveContext,
+  type ActiveContext,
+} from './injector';
 import { LocalLlmManager } from './localLlm';
+import { LocalWhisperServer } from './localWhisper';
 import { NativeInputHelper } from './nativeInputHelper';
 import {
   getPermissionsStatus,
@@ -1304,6 +1311,7 @@ export class OpenFlowMainController {
   private readonly fetchFn: typeof fetch;
   private readonly options: OpenFlowMainControllerOptions;
   private readonly localLlm: LocalLlmManager;
+  private readonly localWhisper: LocalWhisperServer;
   private readonly nativeInputHelper: NativeInputHelper;
   private pttHotkey: HotkeyManager | null = null;
   private toggleHotkey: HotkeyManager | null = null;
@@ -1416,6 +1424,33 @@ export class OpenFlowMainController {
     this.localLlm = new LocalLlmManager({
       userDataDir: this.resolveUserDataDir(),
     });
+    this.localWhisper = new LocalWhisperServer({
+      userDataDir: this.resolveUserDataDir(),
+      onReady: (inferenceUrl) => {
+        if (this.disposed) {
+          return;
+        }
+        const currentCfg = this.transcriber.getConfig();
+        if (!currentCfg.localEndpoint || currentCfg.localFallbackToCli) {
+          this.transcriber.updateConfig({
+            localEndpoint: inferenceUrl,
+            localFallbackToCli: true,
+          });
+        }
+      },
+      onExit: () => {
+        if (this.disposed) {
+          return;
+        }
+        const currentCfg = this.transcriber.getConfig();
+        if (currentCfg.localFallbackToCli) {
+          this.transcriber.updateConfig({
+            localEndpoint: undefined,
+            localFallbackToCli: false,
+          });
+        }
+      },
+    });
     this.nativeInputHelper = new NativeInputHelper();
     this.wireNativeInputHelper();
 
@@ -1482,6 +1517,11 @@ export class OpenFlowMainController {
     await this.syncTranscriberFromStore(settings, rawSettings);
     if (!process.env.VITEST) {
       void this.localLlm.start();
+      const warmWhisperModel = discoverLocalWhisperModel(
+        settings.transcription.localWhisperModelPath,
+        this.resolveUserDataDir(),
+      );
+      void this.localWhisper.start(warmWhisperModel ?? undefined);
     }
     this.applyLoginItemSetting(settings.general.launchAtLogin);
     this.subscribeCallEvents();
@@ -1568,6 +1608,11 @@ export class OpenFlowMainController {
       this.localLlm.dispose();
     } catch {
       // Ignore local LLM teardown errors.
+    }
+    try {
+      this.localWhisper.dispose();
+    } catch {
+      // Ignore local Whisper server teardown errors.
     }
     try {
       this.nativeInputHelper.dispose();
@@ -1662,6 +1707,39 @@ export class OpenFlowMainController {
       // Ignore when app.getPath is unavailable (e.g. unit tests).
     }
     return path.join(os.homedir(), 'Library', 'Application Support', 'open-flow');
+  }
+
+  private async readFreshActiveContext(): Promise<ActiveContext | null> {
+    if (this.nativeInputHelper.isReady()) {
+      const raw = await this.nativeInputHelper.getActiveContext(250).catch(() => null);
+      if (raw && typeof raw.appName === 'string' && raw.appName.trim()) {
+        const focusedRole = typeof raw.focusedRole === 'string' ? raw.focusedRole : null;
+        const focusedSubrole = typeof raw.focusedSubrole === 'string' ? raw.focusedSubrole : null;
+        const valueSettable = typeof raw.valueSettable === 'boolean' ? raw.valueSettable : null;
+        const isEditable = typeof raw.isEditable === 'boolean' ? raw.isEditable : null;
+        return {
+          appName: raw.appName,
+          bundleId: typeof raw.bundleId === 'string' ? raw.bundleId : null,
+          processName: typeof raw.processName === 'string' ? raw.processName : null,
+          pid: typeof raw.pid === 'number' ? raw.pid : null,
+          windowTitle: typeof raw.windowTitle === 'string' ? raw.windowTitle : null,
+          url: typeof raw.url === 'string' ? raw.url : null,
+          focusedRole,
+          focusedSubrole,
+          isEditable,
+          valueSettable,
+          hasEditableFocus: classifyEditableFocus({
+            focusedRole,
+            focusedSubrole,
+            isEditable,
+            valueSettable,
+          }),
+          selectedText: null,
+          isSecureInput: raw.isSecureInput === true,
+        };
+      }
+    }
+    return readActiveContext({ includeSelectedText: false }).catch(() => null);
   }
 
   private async isHubTextboxFocused(): Promise<boolean> {
@@ -1881,7 +1959,13 @@ export class OpenFlowMainController {
           : undefined,
       localCommand: localCommand ?? undefined,
       localModelPath: localModelPath ?? (settings.transcription.localWhisperModelPath || undefined),
-      localEndpoint: settings.transcription.customEndpointUrl || undefined,
+      localEndpoint:
+        settings.transcription.customEndpointUrl.trim() ||
+        this.localWhisper.getInferenceUrl() ||
+        undefined,
+      localFallbackToCli:
+        !settings.transcription.customEndpointUrl.trim() &&
+        Boolean(this.localWhisper.getInferenceUrl()),
       language: resolvedLanguage,
       cleanupMode,
       cleanupProvider: strictLocalMode || isLocalOrNoLlm ? 'auto' : cleanupProvider,
@@ -1896,6 +1980,19 @@ export class OpenFlowMainController {
       dictionary,
       snippets,
     });
+
+    // Keep warm local whisper-server synced whenever settings change or after a crash.
+    if (
+      !process.env.VITEST &&
+      strictLocalMode &&
+      !settings.transcription.customEndpointUrl.trim() &&
+      localModelPath
+    ) {
+      const whisperStatus = this.localWhisper.getStatus();
+      if (!whisperStatus.ready || whisperStatus.modelPath !== localModelPath) {
+        void this.localWhisper.start(localModelPath);
+      }
+    }
 
     // CallsManager shares `this.transcriber`, so sync only its summarizer & vocabulary
     // without clobbering the main transcriber's local-first config.
@@ -2776,11 +2873,13 @@ export class OpenFlowMainController {
           settings.formatting.defaultStyle ??
           'natural';
         const activeStyle =
-          rawStyleHint === 'personal'
+          rawStyleHint === 'personal' || rawStyleHint === 'personal_message'
             ? 'casual'
             : rawStyleHint === 'orders'
               ? 'work'
-              : rawStyleHint;
+              : rawStyleHint === 'ais'
+                ? 'ai'
+                : rawStyleHint;
         try {
           const polished = await this.localLlm.polish({
             text: finalText,
@@ -2801,7 +2900,9 @@ export class OpenFlowMainController {
         }
       }
 
-      const liveContext = await readActiveContext({ includeSelectedText: false }).catch(() => null);
+      // Read FRESH active focus right before paste (<2ms via native Swift helper, fallback to osascript)
+      // so switching apps/password fields during transcription can never paste into the wrong target.
+      const liveContext = await this.readFreshActiveContext();
       if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
         this.pendingSendAfterInject = false;
         return null;
@@ -2834,9 +2935,14 @@ export class OpenFlowMainController {
         outcomeReason = 'Select a textbox first, then dictate';
       } else {
         this.updateAppState({ status: 'injecting' });
+        const effectivePrePasteDelayMs =
+          rawSettings.pasteDelayMs === 50 ? 15 : rawSettings.pasteDelayMs;
         const injectRes = await injectText(finalText, {
-          prePasteDelayMs: rawSettings.pasteDelayMs,
+          prePasteDelayMs: effectivePrePasteDelayMs,
           restoreClipboard: rawSettings.restoreClipboardAfterPaste,
+          customPasteTrigger: this.nativeInputHelper.canPostEvents()
+            ? () => this.nativeInputHelper.triggerPaste(500)
+            : undefined,
         });
         if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
           this.pendingSendAfterInject = false;
@@ -3864,6 +3970,7 @@ export class OpenFlowMainController {
           translateTo,
           style,
           waitForStartupMs: 8000,
+          forceLlm: true,
         });
       },
     );

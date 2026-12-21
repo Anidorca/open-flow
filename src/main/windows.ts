@@ -11,6 +11,7 @@ import {
   nativeImage,
   type NativeImage,
   nativeTheme,
+  powerMonitor,
   type Rectangle,
   screen,
   shell,
@@ -528,6 +529,7 @@ export class WindowManager {
   private overlayHideTimer: ReturnType<typeof setTimeout> | null = null;
   private overlayInteractive = false;
   private pendingOverlayHideAfterHover = false;
+  private reanchorScheduled = false;
 
   constructor(options: WindowManagerOptions = {}) {
     this.options = options;
@@ -577,6 +579,10 @@ export class WindowManager {
       screen.on('display-added', this.handleDisplayChange);
       screen.on('display-removed', this.handleDisplayChange);
       nativeTheme.on('updated', this.handleNativeThemeUpdated);
+      if (typeof powerMonitor?.on === 'function') {
+        powerMonitor.on('resume', this.handleDisplayChange);
+        powerMonitor.on('unlock-screen', this.handleDisplayChange);
+      }
     }
 
     if (this.showInMenuBar) {
@@ -810,7 +816,7 @@ export class WindowManager {
       minimizable: false,
       fullscreenable: false,
       closable: false,
-      movable: true,
+      movable: !this.isAnchoredOverlayPosition(),
       focusable: this.options.overlayFocusable ?? false,
       ...(isMacOS() ? { hiddenInMissionControl: true } : {}),
       webPreferences: {
@@ -833,8 +839,22 @@ export class WindowManager {
     this.configureWindowNavigationGuards(win);
 
     win.on('moved', () => {
+      // Anchored Bottom Bar and Top Notch must stay snapped to the display edge;
+      // macOS sleep/wake or display switches emit 'moved' without user dragging.
       if (!this.programmaticOverlayMove) {
-        this.overlayManuallyPositioned = true;
+        if (this.isAnchoredOverlayPosition()) {
+          if (!this.reanchorScheduled) {
+            this.reanchorScheduled = true;
+            setImmediate(() => {
+              this.reanchorScheduled = false;
+              if (!this.disposed && this.isAnchoredOverlayPosition()) {
+                this.repositionOverlay(true);
+              }
+            });
+          }
+        } else {
+          this.overlayManuallyPositioned = true;
+        }
       }
     });
 
@@ -896,7 +916,8 @@ export class WindowManager {
 
     const shouldReposition =
       options.reposition ??
-      (!wasVisible && (!this.overlayManuallyPositioned || this.overlayPosition === 'cursor'));
+      (this.isAnchoredOverlayPosition() ||
+        (!wasVisible && (!this.overlayManuallyPositioned || this.overlayPosition === 'cursor')));
 
     if (shouldReposition) {
       this.applyOverlayBounds(win);
@@ -904,6 +925,11 @@ export class WindowManager {
 
     this.applyOverlayWindowLevel(win);
     win.showInactive();
+    // On macOS cross-DPI monitor switches, verify bounds again after showInactive so AppKit
+    // doesn't leave the window mis-scaled in the middle of the new display.
+    if (shouldReposition && isMacOS() && this.isAnchoredOverlayPosition()) {
+      this.applyOverlayBounds(win);
+    }
     return win;
   }
 
@@ -1093,12 +1119,16 @@ export class WindowManager {
     if (state.status !== 'idle') {
       this.pendingOverlayHideAfterHover = false;
       this.clearOverlayHideTimer();
-      const enteringActiveFromIdle = previousStatus === 'idle' && state.status === 'listening';
+      const enteringListening = previousStatus !== 'listening' && state.status === 'listening';
       const reposition =
-        (enteringActiveFromIdle &&
-          (this.overlayPosition === 'cursor' || !this.overlayManuallyPositioned)) ||
+        (enteringListening &&
+          (this.isAnchoredOverlayPosition() ||
+            this.overlayPosition === 'cursor' ||
+            !this.overlayManuallyPositioned)) ||
         (!this.isOverlayVisible() &&
-          (!this.overlayManuallyPositioned || this.overlayPosition === 'cursor'));
+          (this.isAnchoredOverlayPosition() ||
+            !this.overlayManuallyPositioned ||
+            this.overlayPosition === 'cursor'));
       this.showOverlay({ reposition });
     } else if (!this.overlayAlwaysVisible) {
       const hasFreshOutcome =
@@ -1315,6 +1345,10 @@ export class WindowManager {
       screen.off('display-added', this.handleDisplayChange);
       screen.off('display-removed', this.handleDisplayChange);
       nativeTheme.off('updated', this.handleNativeThemeUpdated);
+      if (typeof powerMonitor?.off === 'function') {
+        powerMonitor.off('resume', this.handleDisplayChange);
+        powerMonitor.off('unlock-screen', this.handleDisplayChange);
+      }
       this.initialized = false;
     }
 
@@ -1354,11 +1388,20 @@ export class WindowManager {
     this.isQuitting = true;
   };
 
+  private isAnchoredOverlayPosition(): boolean {
+    return (
+      this.overlayPosition === 'bottom' ||
+      (this.overlayPosition === 'top' && this.notchStyle !== 'pill')
+    );
+  }
+
   private readonly handleDisplayChange = (): void => {
     if (this.disposed) {
       return;
     }
-    this.repositionOverlay(false);
+    // Always re-anchor cleanly on display connect/disconnect/resize/Dock change so
+    // the overlay never drifts into the middle of an external ultrawide monitor.
+    this.repositionOverlay(true);
   };
 
   private readonly handleNativeThemeUpdated = (): void => {
@@ -1471,10 +1514,26 @@ export class WindowManager {
 
     this.programmaticOverlayMove = true;
     try {
+      if (typeof win.setMovable === 'function') {
+        win.setMovable(!this.isAnchoredOverlayPosition());
+      }
       if (toggleResizable) {
         win.setResizable(true);
       }
       win.setBounds(bounds, false);
+      // macOS cross-DPI displays (e.g. Retina @2x <-> external @1x) sometimes apply a stale
+      // backing scale on the first setBounds; verify & re-apply once if drifted.
+      if (isMacOS() && typeof win.getBounds === 'function') {
+        const applied = win.getBounds();
+        if (
+          Math.abs(applied.x - bounds.x) > 2 ||
+          Math.abs(applied.y - bounds.y) > 2 ||
+          applied.width !== bounds.width ||
+          applied.height !== bounds.height
+        ) {
+          win.setBounds(bounds, false);
+        }
+      }
     } finally {
       if (toggleResizable && !win.isDestroyed()) {
         win.setResizable(false);
@@ -1685,7 +1744,10 @@ export class WindowManager {
             label: 'Top Center (Notch)',
             type: 'radio',
             checked: this.overlayPosition === 'top',
-            click: () => this.setOverlayPosition('top'),
+            click: () => {
+              this.notchStyle = 'notch';
+              this.setOverlayPosition('top');
+            },
           },
           {
             label: 'Bottom Center',

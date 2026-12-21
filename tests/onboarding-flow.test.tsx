@@ -33,7 +33,7 @@ const require = createRequire(import.meta.url);
 const { createApp } = require('../server/index.js');
 
 const REMOTE_RELEASE_DMG_URL =
-  'https://github.com/Anidorca/open-flow/releases/download/v0.5.1/Open-Flow-0.5.1-arm64.dmg';
+  'https://github.com/Anidorca/open-flow/releases/download/v0.5.2/Open-Flow-0.5.2-arm64.dmg';
 
 function ensureMatchMedia(): void {
   if (!window.matchMedia) {
@@ -67,9 +67,9 @@ describe('v0.5.0 Calm 10-Step Onboarding, MX Keys/Mouse, Local AI & Live Transcr
           return new Response(
             JSON.stringify({
               available: true,
-              filename: 'Open Flow-0.5.1-arm64.dmg',
-              downloadFilename: 'Open-Flow-0.5.1-arm64.dmg',
-              version: '0.5.1',
+              filename: 'Open Flow-0.5.2-arm64.dmg',
+              downloadFilename: 'Open-Flow-0.5.2-arm64.dmg',
+              version: '0.5.2',
               arch: 'arm64',
               platform: 'darwin',
               sizeBytes: 122241024,
@@ -545,7 +545,7 @@ describe('v0.5.0 Calm 10-Step Onboarding, MX Keys/Mouse, Local AI & Live Transcr
     expect(summary).toHaveTextContent('100% Local · 2 kw · German');
     expect(summary).toHaveTextContent('Polite Email');
 
-    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.5\.1\)/i });
+    const downloadLink = await screen.findByRole('link', { name: /download mac app \(v0\.5\.2\)/i });
     expect(downloadLink).toHaveAttribute('href', REMOTE_RELEASE_DMG_URL);
     expect(downloadLink).not.toHaveAttribute('download');
     downloadLink.addEventListener('click', (event) => event.preventDefault(), { once: true });
@@ -1628,13 +1628,13 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
     tempDirs.push(tmpRoot);
     const tmpDir = path.join(tmpRoot, '.t3-dotdir-test');
 
-    const fakeDmgDir = path.join(tmpDir, 'release', '0.5.1');
+    const fakeDmgDir = path.join(tmpDir, 'release', '0.5.2');
     const fakeDistDir = path.join(tmpDir, 'dist-web');
     fs.mkdirSync(fakeDmgDir, { recursive: true });
     fs.mkdirSync(fakeDistDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDistDir, 'index.html'), '<!doctype html><title>Open Flow</title>');
-    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.5.1-arm64.dmg');
-    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.5.1');
+    const fakeDmgPath = path.join(fakeDmgDir, 'Open Flow-0.5.2-arm64.dmg');
+    const dmgBytes = Buffer.from('FAKE-DMG-PAYLOAD-OPEN-FLOW-0.5.2');
     fs.writeFileSync(fakeDmgPath, dmgBytes);
 
     const { app } = createApp({
@@ -1651,14 +1651,14 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.1
+      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.2
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as {
         version: string;
         capabilities: Record<string, boolean>;
       };
-      expect(health.version).toBe('0.5.1');
+      expect(health.version).toBe('0.5.2');
       expect(health.capabilities.onboarding).toBe(true);
       expect(health.capabilities.macInstaller).toBe(true);
 
@@ -1667,7 +1667,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
-      expect(info.version).toBe('0.5.1');
+      expect(info.version).toBe('0.5.2');
       expect(info.sizeBytes).toBe(dmgBytes.length);
       expect(typeof info.sha256).toBe('string');
       expect((info.sha256 as string).length).toBe(64);
@@ -1676,7 +1676,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       // 3. DMG download streams exact bytes with attachment header
       const dlRes = await fetch(`${base}/download/mac`);
       expect(dlRes.status).toBe(200);
-      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.5.1-arm64.dmg');
+      expect(dlRes.headers.get('content-disposition')).toContain('Open-Flow-0.5.2-arm64.dmg');
       const dlBuf = Buffer.from(await dlRes.arrayBuffer());
       expect(dlBuf.equals(dmgBytes)).toBe(true);
 
@@ -1784,7 +1784,7 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(true);
-      expect(info.version).toBe('0.5.1');
+      expect(info.version).toBe('0.5.2');
       expect(info.sizeBytes).toBe(122241024);
       expect(info.remoteUrl).toBe(remoteUrl);
 
@@ -1824,19 +1824,19 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports SERVICE_VERSION 0.5.1
+      // 1. Health reports SERVICE_VERSION 0.5.2
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('0.5.1');
+      expect(health.version).toBe('0.5.2');
 
-      // 2. /api/installer/info returns 0.5.1 defaults when no DMG exists
+      // 2. /api/installer/info returns 0.5.2 defaults when no DMG exists
       const infoRes = await fetch(`${base}/api/installer/info`);
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(false);
-      expect(info.version).toBe('0.5.1');
-      expect(info.filename).toBe('Open-Flow-0.5.1-arm64.dmg');
+      expect(info.version).toBe('0.5.2');
+      expect(info.filename).toBe('Open-Flow-0.5.2-arm64.dmg');
 
       // 3. POST /api/onboarding preserves step IDs + mouseVerified + testWpm + testedTranscript
       for (const stepId of [
@@ -2433,7 +2433,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
 
     try {
       const version = await shim.invoke(IPC_CHANNELS.APP_GET_VERSION);
-      expect(version).toBe('0.5.1');
+      expect(version).toBe('0.5.2');
 
       const settings = await shim.settings.get();
       expect(settings.general.overlayPosition).toBe('bottom');

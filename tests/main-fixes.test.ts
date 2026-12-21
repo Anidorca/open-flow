@@ -110,12 +110,17 @@ vi.mock('child_process', () => ({
   execFile: mockExecFile,
 }));
 
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import {
   classifyEditableFocus,
   injectText,
   restoreClipboard,
   saveClipboard,
 } from '../src/main/injector';
+import { needsLocalLlmPass, polishWithLocalRules } from '../src/main/localLlm';
+import { LocalWhisperServer } from '../src/main/localWhisper';
+import { NativeInputHelper } from '../src/main/nativeInputHelper';
 import {
   LocalStore,
   StoreValidationError,
@@ -372,6 +377,189 @@ describe('classifyEditableFocus void-dictation classifier', () => {
     expect(classifyEditableFocus({ focusedRole: 'AXWebArea', valueSettable: false })).toBeNull();
     expect(classifyEditableFocus({ focusedRole: 'AXGroup', valueSettable: false })).toBeNull();
     expect(classifyEditableFocus({ focusedRole: null })).toBeNull();
+  });
+
+  it('uses customPasteTrigger (native-helper) for instant paste and falls back cleanly when it returns false', async () => {
+    const customSpy = vi.fn(async () => true);
+    const resFast = await injectText('Instant paste', {
+      prePasteDelayMs: 0,
+      restoreDelayMs: 0,
+      restoreClipboard: false,
+      customPasteTrigger: customSpy,
+    });
+    expect(resFast.injected).toBe(true);
+    expect(resFast.method).toBe('native-helper');
+    expect(customSpy).toHaveBeenCalledTimes(1);
+
+    const failingSpy = vi.fn(async () => false);
+    const resFallback = await injectText('Fallback paste', {
+      prePasteDelayMs: 0,
+      restoreDelayMs: 0,
+      restoreClipboard: false,
+      customPasteTrigger: failingSpy,
+    });
+    expect(failingSpy).toHaveBeenCalledTimes(1);
+    expect(resFallback.injected).toBe(true);
+    expect(resFallback.method).not.toBe('native-helper');
+  });
+
+  it('needsLocalLlmPass takes instant <1ms rules fast-path for clean everyday text and runs LLM for translation, rewrite styles, self-corrections, or forceLlm', () => {
+    expect(
+      needsLocalLlmPass('The app is working well, let us ship it today.', {
+        style: 'natural',
+        translateTo: null,
+      }),
+    ).toBe(false);
+    expect(
+      needsLocalLlmPass('Can we deploy agents on this task?', {
+        style: 'work',
+        translateTo: null,
+      }),
+    ).toBe(false);
+
+    expect(
+      needsLocalLlmPass('Meet me Friday.', { style: 'natural', translateTo: 'de' }),
+    ).toBe(true);
+    expect(
+      needsLocalLlmPass('Meet me Friday.', { style: 'email', translateTo: null }),
+    ).toBe(true);
+    expect(
+      needsLocalLlmPass('Meet me at 3, no actually 4.', { style: 'work', translateTo: null }),
+    ).toBe(true);
+    expect(
+      needsLocalLlmPass('Simple test.', { style: 'natural', translateTo: null, forceLlm: true }),
+    ).toBe(true);
+  });
+
+  it('polishWithLocalRules preserves URLs, emails, file paths, versions, and times verbatim without injecting spaces or caps', () => {
+    const out = polishWithLocalRules({
+      text: 'um email anid@orcainternational.ch and check https://github.com/Anidorca plus src/main/windows.ts for v0.5.2 at 4:30',
+      keywords: ['Anidorca'],
+      style: 'work',
+    });
+    expect(out).toContain('anid@orcainternational.ch');
+    expect(out).toContain('https://github.com/Anidorca');
+    expect(out).toContain('src/main/windows.ts');
+    expect(out).toContain('v0.5.2');
+    expect(out).toContain('4:30');
+    expect(out).not.toMatch(/orcainternational\.\s+Ch/i);
+    expect(out).not.toMatch(/https:\s+\/\//i);
+  });
+
+  it('LocalWhisperServer launches with -l auto on multilingual models, polls /health JSON, and keeps SIGKILL escalation armed after dispose()', async () => {
+    vi.useFakeTimers();
+    try {
+      const killCalls: string[] = [];
+      let spawnedArgs: string[] = [];
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        killed: false,
+        exitCode: null as number | null,
+        kill: vi.fn((sig?: string) => {
+          killCalls.push(String(sig ?? 'SIGTERM'));
+          if (sig === 'SIGKILL') {
+            fakeChild.exitCode = 137;
+            fakeChild.killed = true;
+            fakeChild.emit('exit', 137, 'SIGKILL');
+          }
+          return true;
+        }),
+      });
+
+      const healthUrls: string[] = [];
+      const server = new LocalWhisperServer({
+        allowInTest: true,
+        binaryPath: '/opt/homebrew/bin/whisper-server',
+        modelPath: '/tmp/ggml-base.bin',
+        port: 18599,
+        spawnFn: ((_bin: string, args: string[]) => {
+          spawnedArgs = args;
+          return fakeChild;
+        }) as never,
+        fetchFn: (async (url: RequestInfo | URL) => {
+          healthUrls.push(String(url));
+          return new Response(JSON.stringify({ status: 'ok' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+
+      const ok = await server.start('/tmp/ggml-base.bin');
+      expect(ok).toBe(true);
+      expect(server.getInferenceUrl()).toBe('http://127.0.0.1:18599/inference');
+      expect(spawnedArgs).toContain('-l');
+      expect(spawnedArgs[spawnedArgs.indexOf('-l') + 1]).toBe('auto');
+      expect(healthUrls[0]).toBe('http://127.0.0.1:18599/health');
+
+      // Dispose sends SIGTERM and keeps the 500ms SIGKILL escalation armed for slow-exiting children.
+      server.dispose();
+      expect(killCalls).toEqual(['SIGTERM']);
+      vi.advanceTimersByTime(550);
+      expect(killCalls).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('NativeInputHelper.triggerPaste requires canSuppress=true, resolves paste-result & active-context-result, and clears pending calls on child error', async () => {
+    const stdinWrites: string[] = [];
+    const fakeStdout = new PassThrough();
+    const fakeStdin = Object.assign(new PassThrough(), {
+      writable: true,
+      destroyed: false,
+      write: vi.fn((chunk: string) => {
+        stdinWrites.push(chunk);
+        return true;
+      }),
+    });
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin: fakeStdin,
+      stdout: fakeStdout,
+      stderr: new PassThrough(),
+      killed: false,
+      exitCode: null as number | null,
+      kill: vi.fn(() => true),
+    });
+
+    const helper = new NativeInputHelper({
+      binaryPath: '/tmp/fake-helper',
+      platform: 'darwin',
+      spawnFn: (() => fakeChild) as never,
+    });
+    expect(helper.start()).toBe(true);
+
+    // 1. listenOnly mode (canSuppress: false) MUST refuse triggerPaste so paste never silently fails
+    fakeStdout.write(`${JSON.stringify({ type: 'status', ready: true, canSuppress: false, mode: 'listenOnly' })}\n`);
+    expect(helper.isReady()).toBe(true);
+    expect(helper.canPostEvents()).toBe(false);
+    expect(await helper.triggerPaste(200)).toBe(false);
+
+    // 2. Active defaultTap (canSuppress: true) sends paste & resolves true immediately on paste-result
+    fakeStdout.write(`${JSON.stringify({ type: 'status', ready: true, canSuppress: true, mode: 'defaultTap' })}\n`);
+    expect(helper.canPostEvents()).toBe(true);
+    const pastePromise = helper.triggerPaste(200);
+    const lastPasteCmd = JSON.parse(stdinWrites[stdinWrites.length - 1]);
+    expect(lastPasteCmd.cmd).toBe('paste');
+    fakeStdout.write(`${JSON.stringify({ type: 'paste-result', id: lastPasteCmd.id, ok: true })}\n`);
+    expect(await pastePromise).toBe(true);
+
+    // 3. active-context resolves cleanly from native helper
+    const ctxPromise = helper.getActiveContext(200);
+    const lastCtxCmd = JSON.parse(stdinWrites[stdinWrites.length - 1]);
+    expect(lastCtxCmd.cmd).toBe('active-context');
+    fakeStdout.write(
+      `${JSON.stringify({ type: 'active-context-result', id: lastCtxCmd.id, ok: true, context: { appName: 'T3 Code (Beta)', focusedRole: 'AXTextArea' } })}\n`,
+    );
+    const ctx = await ctxPromise;
+    expect(ctx?.appName).toBe('T3 Code (Beta)');
+
+    // 4. Child error immediately rejects pending paste without waiting 500ms timeout
+    const stuckPaste = helper.triggerPaste(500);
+    fakeChild.emit('error', new Error('broken pipe'));
+    expect(await stuckPaste).toBe(false);
+    helper.dispose();
   });
 });
 

@@ -192,10 +192,21 @@ export class NativeInputHelper extends EventEmitter {
   private child: ChildProcess | null = null;
   private stdoutBuffer = '';
   private ready = false;
+  private canSuppress = false;
   private disposed = false;
   private exitHandlerAttached = false;
   private stopHook: (() => void) | null = null;
   private forceKillTimers = new Set<ReturnType<typeof setTimeout>>();
+  private pasteSeq = 0;
+  private pendingPastes = new Map<
+    string,
+    { resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private contextSeq = 0;
+  private pendingContexts = new Map<
+    string,
+    { resolve: (ctx: Record<string, unknown> | null) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   private readonly handleProcessExit = (): void => {
     this.killChildImmediately();
@@ -240,6 +251,10 @@ export class NativeInputHelper extends EventEmitter {
     return this.ready && this.isRunning();
   }
 
+  public canPostEvents(): boolean {
+    return this.isReady() && this.canSuppress;
+  }
+
   public isTestMode(): boolean {
     return this.config.testMode;
   }
@@ -278,6 +293,7 @@ export class NativeInputHelper extends EventEmitter {
 
     this.stdoutBuffer = '';
     this.ready = false;
+    this.canSuppress = false;
 
     let child: ChildProcess;
     try {
@@ -333,8 +349,10 @@ export class NativeInputHelper extends EventEmitter {
       if (this.child === child) {
         this.child = null;
         this.ready = false;
+        this.canSuppress = false;
         this.detachProcessExitHandler();
       }
+      this.rejectAllPendingPastes();
       this.reportError(err);
       this.emit('status', {
         ready: false,
@@ -351,6 +369,7 @@ export class NativeInputHelper extends EventEmitter {
       this.child = null;
       const wasReady = this.ready;
       this.ready = false;
+      this.canSuppress = false;
       this.detachProcessExitHandler();
 
       if (!this.disposed && wasReady) {
@@ -360,6 +379,7 @@ export class NativeInputHelper extends EventEmitter {
           running: false,
         });
       }
+      this.rejectAllPendingPastes();
     };
 
     child.on('close', (code, signal) => {
@@ -401,14 +421,83 @@ export class NativeInputHelper extends EventEmitter {
     const child = this.child;
     this.child = null;
     this.ready = false;
+    this.canSuppress = false;
     this.stdoutBuffer = '';
     this.detachProcessExitHandler();
+    this.rejectAllPendingPastes();
 
     if (!child) {
       return;
     }
 
     this.terminateChild(child);
+  }
+
+  /**
+   * Triggers an instant native macOS Cmd+V keystroke via the resident Swift helper (<2ms),
+   * only when the helper holds full active Accessibility/PostEvent trust (`canSuppress === true`).
+   */
+  public triggerPaste(timeoutMs = 500): Promise<boolean> {
+    if (this.disposed || !this.canPostEvents() || !this.child?.stdin?.writable) {
+      return Promise.resolve(false);
+    }
+
+    const reqId = `p-${++this.pasteSeq}`;
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingPastes.delete(reqId);
+        resolve(false);
+      }, Math.max(50, timeoutMs));
+      timer.unref?.();
+
+      this.pendingPastes.set(reqId, { resolve, timer });
+      const sent = this.sendCommand({ cmd: 'paste', id: reqId });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingPastes.delete(reqId);
+        resolve(false);
+      }
+    });
+  }
+
+  /**
+   * Queries the current frontmost macOS app & AXFocusedUIElement role/settable status
+   * directly inside the resident Swift helper (<2ms, avoiding cold osascript spawns).
+   */
+  public getActiveContext(timeoutMs = 300): Promise<Record<string, unknown> | null> {
+    if (this.disposed || !this.isReady() || !this.child?.stdin?.writable) {
+      return Promise.resolve(null);
+    }
+
+    const reqId = `c-${++this.contextSeq}`;
+    return new Promise<Record<string, unknown> | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingContexts.delete(reqId);
+        resolve(null);
+      }, Math.max(50, timeoutMs));
+      timer.unref?.();
+
+      this.pendingContexts.set(reqId, { resolve, timer });
+      const sent = this.sendCommand({ cmd: 'active-context', id: reqId });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingContexts.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
+  private rejectAllPendingPastes(): void {
+    for (const [, pending] of this.pendingPastes) {
+      clearTimeout(pending.timer);
+      pending.resolve(false);
+    }
+    this.pendingPastes.clear();
+    for (const [, pending] of this.pendingContexts) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+    }
+    this.pendingContexts.clear();
   }
 
   /**
@@ -538,6 +627,7 @@ export class NativeInputHelper extends EventEmitter {
       case 'status': {
         const ready = Boolean(parsed.ready);
         this.ready = ready;
+        this.canSuppress = ready && parsed.canSuppress === true;
         const status: NativeInputHelperStatus = {
           ready,
           running: ready ? this.isRunning() : false,
@@ -618,6 +708,29 @@ export class NativeInputHelper extends EventEmitter {
         };
 
         this.emit('input', inputEvent);
+        return;
+      }
+
+      case 'paste-result': {
+        const reqId = typeof parsed.id === 'string' ? parsed.id : '';
+        const pending = reqId ? this.pendingPastes.get(reqId) : undefined;
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingPastes.delete(reqId);
+          pending.resolve(parsed.ok === true);
+        }
+        return;
+      }
+
+      case 'active-context-result': {
+        const reqId = typeof parsed.id === 'string' ? parsed.id : '';
+        const pending = reqId ? this.pendingContexts.get(reqId) : undefined;
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingContexts.delete(reqId);
+          const ctx = parsed.ok === true && isRecord(parsed.context) ? parsed.context : null;
+          pending.resolve(ctx);
+        }
         return;
       }
 

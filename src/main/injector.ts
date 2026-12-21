@@ -15,7 +15,7 @@ const MACOS_KEYCODE_V = 9; // kVK_ANSI_V
 const MAX_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap per pasteboard format
 
 export type PasteMethod = 'auto' | 'cgevent' | 'osascript';
-export type ExecutedPasteMethod = 'cgevent' | 'osascript';
+export type ExecutedPasteMethod = 'native-helper' | 'cgevent' | 'osascript';
 
 export type { ClipboardBookmark };
 
@@ -49,6 +49,8 @@ export interface InjectOptions {
   timeoutMs?: number;
   /** Trim leading/trailing whitespace before checking emptiness and injecting. Defaults to `false`. */
   trim?: boolean;
+  /** Optional instant native Cmd+V dispatcher (e.g. via resident Swift helper, <2ms). Falls back to osascript if it returns false or throws. */
+  customPasteTrigger?: () => Promise<boolean>;
 }
 
 export interface InjectResult {
@@ -152,7 +154,7 @@ export interface ContextReadOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_PRE_PASTE_DELAY_MS = 40;
+const DEFAULT_PRE_PASTE_DELAY_MS = 15;
 const DEFAULT_RESTORE_DELAY_MS = 180;
 const DEFAULT_PASTE_TIMEOUT_MS = 3000;
 const DEFAULT_CONTEXT_TIMEOUT_MS = 1500;
@@ -427,10 +429,27 @@ export async function injectText(text: string, options: InjectOptions = {}): Pro
     try {
       await clipboard.writeText(textToInject);
       await sleep(prePasteDelayMs);
-      usedMethod = await triggerPaste(method, timeoutMs);
+      let pastedViaHelper = false;
+      if (typeof options.customPasteTrigger === 'function') {
+        try {
+          pastedViaHelper = await options.customPasteTrigger();
+          if (pastedViaHelper) {
+            usedMethod = 'native-helper';
+          }
+        } catch {
+          pastedViaHelper = false;
+        }
+      }
+      if (!pastedViaHelper) {
+        usedMethod = await triggerPaste(method, timeoutMs);
+      }
 
-      if (shouldRestore && restoreDelayMs > 0) {
-        await sleep(restoreDelayMs);
+      const effectiveRestoreDelayMs =
+        usedMethod === 'native-helper'
+          ? Math.max(restoreDelayMs, 320)
+          : restoreDelayMs;
+      if (shouldRestore && effectiveRestoreDelayMs > 0) {
+        await sleep(effectiveRestoreDelayMs);
       }
     } catch (error) {
       pasteError = formatError(error);

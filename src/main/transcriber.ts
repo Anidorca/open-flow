@@ -268,6 +268,8 @@ export interface TranscriberConfig {
 
   /** Local Whisper HTTP endpoint (OpenAI-compatible `/v1/audio/transcriptions` or whisper.cpp `/inference`). */
   localEndpoint?: string;
+  /** When true, localEndpoint is a managed loopback whisper-server and should fall back fast to localCommand on error/timeout. */
+  localFallbackToCli?: boolean;
   /** Path to local whisper CLI binary (e.g., `whisper-cli`) invoked via execFile (never shell). */
   localCommand?: string;
   /** Path to GGML/GGUF model file passed to `localCommand`. */
@@ -3469,41 +3471,71 @@ export class Transcriber {
     segments?: TranscriptionSegment[];
   }> {
     const endpoint = this.config.localEndpoint?.trim();
-    if (endpoint) {
-      const localModel = this.config.localModelPath?.trim() || 'whisper-1';
-      const json = await this.fetchJsonWithRetry<Record<string, unknown>>(
-        'local',
-        endpoint,
-        () => ({
-          method: 'POST',
-          body: createAudioFormData(bytes, mimeType, fileName, {
-            model: localModel,
-            response_format: 'json',
-            language: language && language !== 'auto' ? language : undefined,
-            prompt,
-          }),
-        }),
-        signal,
-      );
-
-      if (typeof json.text !== 'string') {
-        throw new TranscriberError(
-          'INVALID_RESPONSE',
-          'Local Whisper endpoint returned a response without a "text" field.',
-          { provider: 'local' },
-        );
-      }
-
-      return {
-        rawText: cleanLocalWhisperArtifacts(json.text),
-        providerUsed: 'local',
-        modelUsed: 'local-http-whisper',
-        language: typeof json.language === 'string' ? json.language : language,
-      };
-    }
-
     const command = this.config.localCommand?.trim();
     const modelPath = this.config.localModelPath?.trim();
+    if (endpoint) {
+      const managedFallback = this.config.localFallbackToCli === true;
+      try {
+        const localModel = modelPath || 'whisper-1';
+        const isEnglishOnlyModel = Boolean(modelPath && /\.en\.bin$/i.test(modelPath));
+        const resolvedEndpointLang =
+          language && language.trim()
+            ? language.trim()
+            : isEnglishOnlyModel
+              ? 'en'
+              : 'auto';
+        const json = await this.fetchJsonWithRetry<Record<string, unknown>>(
+          'local',
+          endpoint,
+          () => ({
+            method: 'POST',
+            body: createAudioFormData(bytes, mimeType, fileName, {
+              model: localModel,
+              response_format: 'json',
+              temperature: '0.0',
+              language: resolvedEndpointLang,
+              prompt,
+            }),
+          }),
+          signal,
+          managedFallback ? { maxRetries: 0, timeoutMs: 8000 } : undefined,
+        );
+
+        if (typeof json.text !== 'string') {
+          throw new TranscriberError(
+            'INVALID_RESPONSE',
+            'Local Whisper endpoint returned a response without a "text" field.',
+            { provider: 'local' },
+          );
+        }
+
+        return {
+          rawText: cleanLocalWhisperArtifacts(json.text),
+          providerUsed: 'local',
+          modelUsed: modelPath || 'local-http-whisper',
+          language: typeof json.language === 'string' ? json.language : language,
+        };
+      } catch (endpointErr) {
+        if (endpointErr instanceof TranscriberError && endpointErr.code === 'ABORTED') {
+          throw endpointErr;
+        }
+        // Only fall back silently to whisper-cli when using our managed loopback whisper-server,
+        // never masking HTTP 401/500 errors on an explicit user customEndpointUrl.
+        if (managedFallback && command && modelPath) {
+          return this.transcribeWithLocalCli(
+            command,
+            modelPath,
+            bytes,
+            fileName,
+            language,
+            prompt,
+            signal,
+          );
+        }
+        throw endpointErr;
+      }
+    }
+
     if (command && modelPath) {
       return this.transcribeWithLocalCli(
         command,
@@ -3543,7 +3575,7 @@ export class Transcriber {
     const audioPath = join(tempDir, `${randomUUID()}-${safeBaseName}`);
     try {
       await writeFile(audioPath, bytes);
-      const args = ['-m', modelPath, '-f', audioPath, '-nt', '-np'];
+      const args = ['-m', modelPath, '-f', audioPath, '-t', '6', '-bo', '1', '-bs', '1', '-nt', '-np'];
       const normalizedLang = language?.trim();
       const isEnglishOnlyModel = /\.en\.bin$/i.test(modelPath);
       if (normalizedLang && normalizedLang !== 'auto') {
@@ -3731,9 +3763,13 @@ export class Transcriber {
     url: string,
     initFactory: () => RequestInit,
     externalSignal?: AbortSignal,
+    overrides?: { maxRetries?: number; timeoutMs?: number },
   ): Promise<T> {
-    const maxRetries = Math.max(0, this.config.maxRetries ?? DEFAULT_MAX_RETRIES);
-    const timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const maxRetries = Math.max(
+      0,
+      overrides?.maxRetries ?? this.config.maxRetries ?? DEFAULT_MAX_RETRIES,
+    );
+    const timeoutMs = overrides?.timeoutMs ?? this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
     let attempt = 0;
     while (true) {

@@ -127,7 +127,7 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   historyRetentionDays: 90,
   maxHistoryEntries: 5000,
   contextAwarenessEnabled: true,
-  pasteDelayMs: 50,
+  pasteDelayMs: 15,
   restoreClipboardAfterPaste: true,
 });
 

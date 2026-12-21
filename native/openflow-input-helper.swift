@@ -5,6 +5,15 @@ import Foundation
 // MARK: - Output Helpers
 
 private let outputLock = NSLock()
+private let syntheticEventMarker: Int64 = 0x4F46_5041_5354_4501
+private let pasteDispatchQueue = DispatchQueue(
+  label: "com.openflow.input-helper.paste",
+  qos: .userInteractive
+)
+private let contextDispatchQueue = DispatchQueue(
+  label: "com.openflow.input-helper.context",
+  qos: .userInteractive
+)
 
 private func nowMs() -> Int64 {
   Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -620,6 +629,12 @@ private final class InputEngine {
   }
 
   func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    // Ignore our own synthetic Cmd+V paste events so we never cancel back-to-back dictations
+    // or corrupt modifier/double-tap state.
+    if event.getIntegerValueField(.eventSourceUserData) == syntheticEventMarker {
+      return Unmanaged.passUnretained(event)
+    }
+
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
       if let tap = eventTap {
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -1431,8 +1446,87 @@ private final class InputEngine {
 
 // MARK: - Stdin Command Reader
 
+private func readFrontmostActiveContext() -> [String: Any] {
+  var result: [String: Any] = [
+    "appName": NSNull(),
+    "bundleId": NSNull(),
+    "processName": NSNull(),
+    "pid": NSNull(),
+    "windowTitle": NSNull(),
+    "url": NSNull(),
+    "focusedRole": NSNull(),
+    "focusedSubrole": NSNull(),
+    "isEditable": NSNull(),
+    "valueSettable": NSNull(),
+    "selectedText": NSNull(),
+    "isSecureInput": false,
+  ]
+
+  guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+    return result
+  }
+
+  let pid = frontApp.processIdentifier
+  result["pid"] = Int(pid)
+  if let localizedName = frontApp.localizedName, !localizedName.isEmpty {
+    result["appName"] = localizedName
+  }
+  if let bundleId = frontApp.bundleIdentifier, !bundleId.isEmpty {
+    result["bundleId"] = bundleId
+  }
+  if let execName = frontApp.executableURL?.lastPathComponent, !execName.isEmpty {
+    result["processName"] = execName
+  }
+
+  guard AXIsProcessTrusted() else {
+    return result
+  }
+
+  let axApp = AXUIElementCreateApplication(pid)
+  var focusedWinRef: CFTypeRef?
+  if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+    let winRef = focusedWinRef
+  {
+    let winElem = winRef as! AXUIElement
+    var titleRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleRef) == .success,
+      let title = titleRef as? String, !title.isEmpty
+    {
+      result["windowTitle"] = title
+    }
+  }
+
+  var focusedElemRef: CFTypeRef?
+  if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
+    let elemRef = focusedElemRef
+  {
+    let elem = elemRef as! AXUIElement
+    var roleRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
+      let role = roleRef as? String, !role.isEmpty
+    {
+      result["focusedRole"] = role
+      if role == "AXSecureTextField" {
+        result["isSecureInput"] = true
+      }
+    }
+    var subroleRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+      let subrole = subroleRef as? String, !subrole.isEmpty
+    {
+      result["focusedSubrole"] = subrole
+    }
+    var settable = DarwinBoolean(false)
+    if AXUIElementIsAttributeSettable(elem, kAXValueAttribute as CFString, &settable) == .success {
+      result["valueSettable"] = settable.boolValue
+    }
+  }
+
+  return result
+}
+
 private func startStdinReader(engine: InputEngine) {
-  let queue = DispatchQueue(label: "com.openflow.input-helper.stdin", qos: .utility)
+  let queue = DispatchQueue(label: "com.openflow.input-helper.stdin", qos: .userInteractive)
   queue.async {
     while let line = readLine(strippingNewline: true) {
       let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1454,6 +1548,56 @@ private func startStdinReader(engine: InputEngine) {
         let testMode = dict["testMode"] as? Bool
         DispatchQueue.main.async {
           engine.applyConfig(triggers: triggers, sendTriggers: sendTriggers, testMode: testMode)
+        }
+      case "paste":
+        let reqId = dict["id"] as? String ?? ""
+        pasteDispatchQueue.async {
+          let trusted = engine.canSuppress && AXIsProcessTrusted() && CGPreflightPostEventAccess()
+          guard trusted else {
+            emitJSON([
+              "type": "paste-result",
+              "id": reqId,
+              "ok": false,
+              "timestamp": nowMs(),
+            ])
+            return
+          }
+          let source = CGEventSource(stateID: .privateState)
+          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true)
+          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
+          if let kd = keyDown, let ku = keyUp {
+            kd.flags = .maskCommand
+            ku.flags = .maskCommand
+            kd.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+            ku.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+            kd.post(tap: .cghidEventTap)
+            ku.post(tap: .cghidEventTap)
+            emitJSON([
+              "type": "paste-result",
+              "id": reqId,
+              "ok": true,
+              "timestamp": nowMs(),
+            ])
+          } else {
+            emitJSON([
+              "type": "paste-result",
+              "id": reqId,
+              "ok": false,
+              "timestamp": nowMs(),
+            ])
+          }
+        }
+      case "active-context":
+        let reqId = dict["id"] as? String ?? ""
+        contextDispatchQueue.async {
+          let ctx = readFrontmostActiveContext()
+          emitJSON([
+            "type": "active-context-result",
+            "id": reqId,
+            "ok": true,
+            "context": ctx,
+            "timestamp": nowMs(),
+          ])
         }
       case "ping":
         emitJSON([

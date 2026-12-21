@@ -18,6 +18,7 @@ export const PREFERRED_LOCAL_MODEL_FILENAME = 'qwen2.5-0.5b-instruct-q4_k_m.gguf
 export const MAX_LOCAL_MODEL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB cap for fast local small models
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 3500;
+const EXTENDED_REQUEST_TIMEOUT_MS = 5500;
 const STARTUP_HEALTH_TIMEOUT_MS = 10_000;
 const STARTUP_POLL_INTERVAL_MS = 120;
 const KILL_ESCALATION_MS = 500;
@@ -31,6 +32,8 @@ export interface LocalLlmPolishInput {
   style?: string;
   /** Optional max milliseconds to wait if llama-server is currently starting up. */
   waitForStartupMs?: number;
+  /** Always invoke the local LLM instead of taking the instant <1ms rules fast-path. */
+  forceLlm?: boolean;
 }
 
 export interface LocalLlmPolishResult {
@@ -81,6 +84,8 @@ const STYLE_INSTRUCTIONS: Record<string, string> = {
   technical: 'Keep technical terminology accurate and concise.',
   code: 'Preserve technical identifiers, symbols, and code terms verbatim.',
   ai: 'Format as a clear, structured, unambiguous prompt for an AI assistant.',
+  ais: 'Format as a clear, structured, unambiguous prompt for an AI assistant.',
+  personal_message: 'Use a warm, natural, casual conversational tone.',
   natural: 'Keep the tone natural, clear, and easy to read.',
 };
 
@@ -302,6 +307,28 @@ export function polishWithLocalRules(input: LocalLlmPolishInput): string {
   const keywords = sanitizeKeywords(input.keywords);
   const style = normalizeStyle(input.style);
 
+  // 0. Protect URLs, email addresses, domains, file paths, versions, and clock times from punctuation spacing/casing.
+  const protectedTokens: string[] = [];
+  const stashToken = (match: string): string => {
+    const idx = protectedTokens.length;
+    protectedTokens.push(match);
+    return `\uE002OFTOK${idx}\uE003`;
+  };
+  text = text
+    .replace(/\bhttps?:\/\/[^\s<>()"']+/gi, stashToken)
+    .replace(/\bwww\.[^\s<>()"']+/gi, stashToken)
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, stashToken)
+    .replace(
+      /(?<![\p{L}\p{N}_])(?:[A-Za-z0-9_-]+\/)+[A-Za-z0-9_.-]+(?![\p{L}\p{N}_])/gu,
+      stashToken,
+    )
+    .replace(
+      /\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|py|swift|css|html|yaml|yml|sh|dmg|app|bin|gguf|wav|png|jpg|jpeg|pdf|com|org|net|io|ch|de|ai|app|dev|co|to)\b/gi,
+      stashToken,
+    )
+    .replace(/\bv?\d+\.\d+(?:\.\d+)*\b/g, stashToken)
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, stashToken);
+
   // 1. Remove leading & mid-sentence spoken filler words/clauses cleanly (preserving real words like "err").
   text = text
     .replace(
@@ -341,6 +368,14 @@ export function polishWithLocalRules(input: LocalLlmPolishInput): string {
       return `${prefix}${letter.toUpperCase()}`;
     });
 
+  // Restore protected URLs, emails, paths, versions, and times verbatim.
+  if (protectedTokens.length > 0) {
+    text = text.replace(/\uE002OFTOK(\d+)\uE003/g, (_m, idxStr: string) => {
+      const idx = Number.parseInt(idxStr, 10);
+      return protectedTokens[idx] ?? '';
+    });
+  }
+
   // 5. Style-aware lightweight formatting.
   if (style === 'email') {
     // Format opening greeting ("Hi sarah ..." -> "Hi Sarah,\n\n...") if not already multi-paragraph.
@@ -358,11 +393,17 @@ export function polishWithLocalRules(input: LocalLlmPolishInput): string {
     if (!/[.!?]$/.test(text) && text.split(/\s+/).length >= 3) {
       text = `${text}.`;
     }
-  } else if (style === 'work' || style === 'formal' || style === 'ai' || style === 'natural') {
+  } else if (
+    style === 'work' ||
+    style === 'formal' ||
+    style === 'ai' ||
+    style === 'ais' ||
+    style === 'natural'
+  ) {
     if (!/[.!?:]$/.test(text) && text.split(/\s+/).length >= 3) {
       text = `${text}.`;
     }
-  } else if (style === 'casual' || style === 'personal') {
+  } else if (style === 'casual' || style === 'personal' || style === 'personal_message') {
     // Keep casual messages crisp; add a period only for longer multi-clause sentences.
     if (!/[.!?]$/.test(text) && text.split(/\s+/).length >= 8) {
       text = `${text}.`;
@@ -512,6 +553,37 @@ function sleep(ms: number): Promise<void> {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
+}
+
+const REWRITE_LLM_STYLES = new Set(['email', 'formal', 'concise', 'technical', 'code']);
+
+const SELF_CORRECTION_REGEX =
+  /\b(?:no,?\s+actually|actually,?\s+(?:make|change|let'?s|no|never\s*mind)|wait,?\s+no|scratch\s+that|never\s*mind|sorry,?\s+i\s+mean|i\s+mean,?\s+actually|or\s+rather)\b/i;
+
+/**
+ * Determines whether a dictated transcript benefits from running the local Qwen2.5 LLM,
+ * versus finishing in <1ms via deterministic local rules (which already strip fillers,
+ * clean punctuation/casing, and enforce exact user keyword spelling).
+ */
+export function needsLocalLlmPass(
+  rawText: string,
+  options: { style: string; translateTo: string | null; forceLlm?: boolean },
+): boolean {
+  if (options.forceLlm || options.translateTo !== null) {
+    return true;
+  }
+  if (REWRITE_LLM_STYLES.has(options.style)) {
+    return true;
+  }
+  if (SELF_CORRECTION_REGEX.test(rawText)) {
+    return true;
+  }
+  // Long unpunctuated runs benefit from LLM sentence/clause segmentation.
+  const wordCount = rawText.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 26 && !/[.!?;:]/.test(rawText)) {
+    return true;
+  }
+  return false;
 }
 
 export class LocalLlmManager {
@@ -796,8 +868,9 @@ export class LocalLlmManager {
 
   /**
    * Polishes dictated text 100% locally on Mac via Qwen2.5-0.5B (`llama-server` on 127.0.0.1:18491),
-   * falling back seamlessly in <1ms to deterministic local rules if llama-server is unavailable
-   * or times out. Never contacts any cloud API.
+   * taking an instant (<1ms) deterministic rules fast-path for clean everyday sentences when no
+   * translation, style rewrite, or self-correction is needed, and falling back seamlessly to local
+   * rules if llama-server is unavailable or times out. Never contacts any cloud API.
    */
   public async polish(input: LocalLlmPolishInput): Promise<LocalLlmPolishResult> {
     const startedAt = Date.now();
@@ -837,6 +910,11 @@ export class LocalLlmManager {
       return runRulesFallback();
     }
 
+    // Instant <1ms fast-path for already-clean everyday dictation with no translation/rewrite needed.
+    if (!needsLocalLlmPass(rawText, { style, translateTo, forceLlm: input.forceLlm })) {
+      return runRulesFallback();
+    }
+
     // Ensure local llama-server is started / warm if available.
     if (!this.ready) {
       const waitBudget = Math.max(0, input.waitForStartupMs ?? 0);
@@ -861,12 +939,18 @@ export class LocalLlmManager {
     const systemPrompt = buildSystemPrompt({ style, keywords, translateTo });
     const maxTokens = Math.min(2048, Math.max(256, Math.ceil(rawText.length * 0.6) + 128));
 
+    const effectiveTimeoutMs =
+      translateTo !== null || rawText.length > 250
+        ? Math.max(this.requestTimeoutMs, EXTENDED_REQUEST_TIMEOUT_MS)
+        : this.requestTimeoutMs;
+
     try {
       const response = await this.fetchFn(`${this.baseUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: this.activeModelName,
+          cache_prompt: true,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: `<transcript>\n${rawText}\n</transcript>` },
@@ -875,7 +959,7 @@ export class LocalLlmManager {
           temperature: 0.1,
           stream: false,
         }),
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
       });
 
       if (!response.ok) {
@@ -938,9 +1022,14 @@ export class LocalLlmManager {
         model: reportedModel,
         latencyMs: Math.max(0, Date.now() - startedAt),
       };
-    } catch {
-      this.ready = false;
-      this.stop();
+    } catch (err) {
+      const isTimeoutOrAbort =
+        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      // Only stop & restart llama-server on actual connection failures, never on a single slow-request timeout.
+      if (!isTimeoutOrAbort) {
+        this.ready = false;
+        this.stop();
+      }
       return runRulesFallback();
     }
   }

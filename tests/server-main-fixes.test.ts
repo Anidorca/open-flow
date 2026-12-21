@@ -93,6 +93,10 @@ vi.mock('electron', () => {
     BrowserWindow: MockBrowserWindow,
     Tray: MockTray,
     Menu: { buildFromTemplate: vi.fn(() => ({})) },
+    powerMonitor: {
+      on: vi.fn(),
+      off: vi.fn(),
+    },
     clipboard: {
       readText: vi.fn(() => ''),
       writeText: vi.fn(),

@@ -2156,6 +2156,24 @@ export function OverlayApp({
                   releaseAudioResources();
                 }
               } else if (payload?.type === 'flushed' && sessionId === captureSessionId) {
+                // Emit an empty isFinal marker so main's waitForTrailingAudioFlush unblocks immediately (~5ms)
+                // instead of waiting out the full 120ms safety ceiling.
+                try {
+                  sendAudioChunk({
+                    data: new Uint8Array(0),
+                    sampleRate: CAPTURE_SAMPLE_RATE,
+                    channels: 1,
+                    format: 'pcm_s16le',
+                    sequence: sequence++,
+                    timestamp: Date.now(),
+                    durationMs: 0,
+                    rmsLevel: 0,
+                    isSpeech: false,
+                    isFinal: true,
+                  });
+                } catch {
+                  // Ignore IPC send errors if window is tearing down.
+                }
                 captureSessionId += 1;
                 releaseAudioResources();
               }
