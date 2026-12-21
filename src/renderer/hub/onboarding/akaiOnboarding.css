@@ -2306,6 +2306,112 @@
   background: #c2eae0;
 }
 
+/* On-device Model Auto-Download Progress Strip */
+.akai-model-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--akai-border);
+  font-size: 12.5px;
+  color: var(--akai-paper);
+}
+
+.akai-model-strip.is-ready {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  border-color: rgba(44, 232, 144, 0.28);
+  background: rgba(44, 232, 144, 0.06);
+  color: var(--akai-go);
+}
+
+.akai-model-strip.is-error {
+  border-color: rgba(255, 138, 128, 0.35);
+  background: rgba(255, 138, 128, 0.08);
+  color: #ffb4ab;
+}
+
+.akai-model-dot.is-ok {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--akai-go);
+  flex-shrink: 0;
+}
+
+.akai-model-strip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.akai-model-strip-label {
+  color: var(--akai-paper);
+  line-height: 1.35;
+}
+
+.akai-model-strip.is-error .akai-model-strip-label {
+  color: #ffb4ab;
+}
+
+.akai-model-strip-pct {
+  font-family: var(--akai-font-mono);
+  font-size: 11.5px;
+  color: var(--akai-mint);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.akai-model-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.akai-model-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2ce890, #c2eae0);
+  transition: width 0.2s ease;
+}
+
+.akai-model-retry-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-family: var(--akai-font-display);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.akai-model-retry-btn:hover {
+  background: rgba(194, 234, 224, 0.16);
+  border-color: var(--akai-mint-border);
+}
+
+.akai-install-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--akai-muted);
+  text-align: center;
+}
+
+.akai-install-note strong {
+  color: var(--akai-paper);
+  font-weight: 500;
+}
+
 /* ==========================================================================
    Animations & Responsive
    ========================================================================== */

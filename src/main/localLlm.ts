@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
+import { discoverLocalRuntimeBinary, getValidGgufModelSize } from './localRuntime';
 
 export const LOCAL_LLM_HOST = '127.0.0.1';
 export const LOCAL_LLM_PORT = 18491;
@@ -19,11 +20,12 @@ export const MAX_LOCAL_MODEL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB cap for fa
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 3500;
 const EXTENDED_REQUEST_TIMEOUT_MS = 5500;
-const STARTUP_HEALTH_TIMEOUT_MS = 10_000;
+const STARTUP_HEALTH_TIMEOUT_MS = 25_000;
 const STARTUP_POLL_INTERVAL_MS = 120;
 const KILL_ESCALATION_MS = 500;
 const RESTART_COOLDOWN_MS = 15_000;
 const PRE_SPAWN_STOP_WAIT_MS = 250;
+const MAX_STDERR_CHARS = 2048;
 
 export interface LocalLlmPolishInput {
   text: string;
@@ -103,40 +105,18 @@ function isExecutableFile(candidatePath: string): boolean {
 }
 
 function isValidSmallModelFile(candidatePath: string): number | null {
-  try {
-    const stat = fs.statSync(candidatePath);
-    if (stat.isFile() && stat.size > 0 && stat.size < MAX_LOCAL_MODEL_BYTES) {
-      return stat.size;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return getValidGgufModelSize(candidatePath, MAX_LOCAL_MODEL_BYTES);
 }
 
 export function discoverLocalLlmBinary(
-  candidates: readonly string[] = LOCAL_LLM_BINARY_CANDIDATES,
+  candidates?: readonly string[],
 ): string | null {
-  for (const rawCandidate of candidates) {
-    const candidate = rawCandidate.trim();
-    if (!candidate) {
-      continue;
-    }
-    if (candidate.includes('/') || candidate.includes(path.sep)) {
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-      continue;
-    }
-    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-    for (const dir of pathEntries) {
-      const resolved = path.join(dir, candidate);
-      if (isExecutableFile(resolved)) {
-        return resolved;
-      }
-    }
+  if (candidates !== undefined) {
+    return discoverLocalRuntimeBinary('llama-server', candidates, { includeBundled: false });
   }
-  return null;
+  return discoverLocalRuntimeBinary('llama-server', LOCAL_LLM_BINARY_CANDIDATES, {
+    includeBundled: true,
+  });
 }
 
 function getCandidateModelDirectories(userDataDir?: string): string[] {
@@ -602,6 +582,7 @@ export class LocalLlmManager {
   private disposed = false;
   private startPromise: Promise<boolean> | null = null;
   private lastFailedStartAt = 0;
+  private lastStderr = '';
   private activeBinaryPath: string | null = null;
   private activeModelPath: string | null = null;
   private activeModelName = 'qwen2.5-0.5b-instruct';
@@ -673,6 +654,14 @@ export class LocalLlmManager {
     };
   }
 
+  public resetCooldown(): void {
+    this.lastFailedStartAt = 0;
+  }
+
+  public getLastStderr(): string {
+    return this.lastStderr;
+  }
+
   /**
    * Starts the dedicated local `llama-server` process on `127.0.0.1:18491`.
    * Never spawns during `process.env.VITEST`.
@@ -684,6 +673,11 @@ export class LocalLlmManager {
 
     if (this.ready && this.isRunning()) {
       return true;
+    }
+
+    // Do not poison failure cooldown or start a futile health probe before binary & model exist.
+    if (!this.getBinaryPath() || !this.getModelPath()) {
+      return false;
     }
 
     if (this.startPromise) {
@@ -775,9 +769,13 @@ export class LocalLlmManager {
     this.ready = false;
     this.attachProcessExitHandler();
 
-    // Drain stdout & stderr so pipe buffers never stall llama-server.
+    // Drain stdout & stderr so pipe buffers never stall llama-server, keeping tail diagnostics.
+    this.lastStderr = '';
     child.stdout?.on('data', () => {});
-    child.stderr?.on('data', () => {});
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      this.lastStderr = (this.lastStderr + text).slice(-MAX_STDERR_CHARS);
+    });
 
     let exited = false;
     const markExited = (): void => {

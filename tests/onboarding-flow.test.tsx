@@ -1651,14 +1651,14 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.2
+      // 1. Health reports onboarding + macInstaller capabilities + version 0.5.3
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as {
         version: string;
         capabilities: Record<string, boolean>;
       };
-      expect(health.version).toBe('0.5.2');
+      expect(health.version).toBe('0.5.3');
       expect(health.capabilities.onboarding).toBe(true);
       expect(health.capabilities.macInstaller).toBe(true);
 
@@ -1824,19 +1824,19 @@ describe('Server Onboarding & Mac Installer Endpoints', () => {
       const { port } = server.address() as AddressInfo;
       const base = `http://127.0.0.1:${port}`;
 
-      // 1. Health reports SERVICE_VERSION 0.5.2
+      // 1. Health reports SERVICE_VERSION 0.5.3
       const healthRes = await fetch(`${base}/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('0.5.2');
+      expect(health.version).toBe('0.5.3');
 
-      // 2. /api/installer/info returns 0.5.2 defaults when no DMG exists
+      // 2. /api/installer/info returns 0.5.3 defaults when no DMG exists
       const infoRes = await fetch(`${base}/api/installer/info`);
       expect(infoRes.status).toBe(200);
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.available).toBe(false);
-      expect(info.version).toBe('0.5.2');
-      expect(info.filename).toBe('Open-Flow-0.5.2-arm64.dmg');
+      expect(info.version).toBe('0.5.3');
+      expect(info.filename).toBe('Open-Flow-0.5.3-arm64.dmg');
 
       // 3. POST /api/onboarding preserves step IDs + mouseVerified + testWpm + testedTranscript
       for (const stepId of [
@@ -2433,7 +2433,7 @@ describe('Fun Milestones, OverlayApp Milestone Banner, Home Showcase & WebShim v
 
     try {
       const version = await shim.invoke(IPC_CHANNELS.APP_GET_VERSION);
-      expect(version).toBe('0.5.2');
+      expect(version).toBe('0.5.3');
 
       const settings = await shim.settings.get();
       expect(settings.general.overlayPosition).toBe('bottom');

@@ -24,6 +24,7 @@ import {
   type IpcSendChannel,
   type IpcSendMap,
   type KeywordRule,
+  type LocalModelsStatus,
   type NativeInputEvent,
   type OpenFlowApi,
   type PartialSettings,
@@ -121,6 +122,8 @@ const INVOKE_CHANNEL_ALLOWLIST: Record<IpcInvokeChannel, true> = {
   [IPC_CHANNELS.TEXT_INJECT]: true,
   [IPC_CHANNELS.INPUT_SET_TEST_MODE]: true,
   [IPC_CHANNELS.LOCAL_AI_TEST]: true,
+  [IPC_CHANNELS.MODELS_GET_STATUS]: true,
+  [IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD]: true,
 };
 
 const SEND_CHANNEL_ALLOWLIST: Record<IpcSendChannel, true> = {
@@ -138,6 +141,7 @@ const EVENT_CHANNEL_ALLOWLIST: Record<IpcEventChannel, true> = {
   [IPC_CHANNELS.EVENT_RECORDING_STOP]: true,
   [IPC_CHANNELS.EVENT_CALL_UPDATED]: true,
   [IPC_CHANNELS.EVENT_NATIVE_INPUT]: true,
+  [IPC_CHANNELS.EVENT_MODELS_STATUS]: true,
 };
 
 const ALLOWED_INVOKE_CHANNELS = new Set<string>(Object.keys(INVOKE_CHANNEL_ALLOWLIST));
@@ -320,6 +324,11 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     ) => Promise<IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['result']>;
   };
 
+  models?: {
+    getStatus: () => Promise<LocalModelsStatus>;
+    ensureDownload: () => Promise<LocalModelsStatus>;
+  };
+
   overlay?: {
     setInteractive: (interactive: boolean) => Promise<void>;
   };
@@ -339,6 +348,7 @@ export interface WindowOpenFlowApi extends OpenFlowApi {
     ) => Unsubscribe;
     onCallUpdated: (listener: (call: CallRecording) => void) => Unsubscribe;
     onNativeInput: (listener: (event: NativeInputEvent) => void) => Unsubscribe;
+    onModelsStatus?: (listener: (status: LocalModelsStatus) => void) => Unsubscribe;
   };
 }
 
@@ -466,6 +476,11 @@ export const openflowApi: WindowOpenFlowApi & {
     test: (input) => invoke(IPC_CHANNELS.LOCAL_AI_TEST, input),
   },
 
+  models: {
+    getStatus: () => invoke(IPC_CHANNELS.MODELS_GET_STATUS),
+    ensureDownload: () => invoke(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD),
+  },
+
   overlay: {
     setInteractive: (interactive) => invoke(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, interactive),
   },
@@ -481,6 +496,7 @@ export const openflowApi: WindowOpenFlowApi & {
     onRecordingStop: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_STOP, listener),
     onCallUpdated: (listener) => on(IPC_CHANNELS.EVENT_CALL_UPDATED, listener),
     onNativeInput: (listener) => on(IPC_CHANNELS.EVENT_NATIVE_INPUT, listener),
+    onModelsStatus: (listener) => on(IPC_CHANNELS.EVENT_MODELS_STATUS, listener),
   },
 };
 

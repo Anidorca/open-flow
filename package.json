@@ -1,6 +1,6 @@
 {
   "name": "open-flow",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "Open-source macOS voice-to-text desktop application built with Electron, React, and TypeScript.",
   "author": "Open Flow",
@@ -20,6 +20,7 @@
     "build:preload": "vite build --mode preload",
     "build:electron": "npm run build:main && npm run build:preload",
     "build:native": "mkdir -p native/bin && swiftc -O -target arm64-apple-macos13.0 native/openflow-input-helper.swift -o native/bin/openflow-input-helper",
+    "bundle:local": "node scripts/bundle-local-engines.mjs",
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
     "preview": "npm run build && electron .",
     "start": "node server/index.js",
@@ -27,9 +28,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "pack": "npm run build:native && npm run build && electron-builder --mac --dir",
-    "dist": "npm run build:native && npm run build && electron-builder --mac",
-    "dist:mac": "npm run build:native && npm run build && electron-builder --mac dmg"
+    "pack": "npm run build:native && npm run bundle:local && npm run build && electron-builder --mac --dir",
+    "dist": "npm run build:native && npm run bundle:local && npm run build && electron-builder --mac",
+    "dist:mac": "npm run build:native && npm run bundle:local && npm run build && electron-builder --mac dmg"
   },
   "dependencies": {
     "express": "^5.3.0",
@@ -70,6 +71,13 @@
       {
         "from": "native/bin",
         "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "native/local-runtime",
+        "to": "local-runtime",
         "filter": [
           "**/*"
         ]

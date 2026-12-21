@@ -60,7 +60,7 @@ import {
   type AudioRecordingResult,
 } from './audioRecorder';
 
-const APP_VERSION = '0.5.2';
+const APP_VERSION = '0.5.3';
 const BROADCAST_CHANNEL_NAME = 'open-flow:web-shim:v1';
 
 const STORAGE_KEYS = {
@@ -139,6 +139,8 @@ const VALID_INVOKE_CHANNELS = new Set<string>([
   IPC_CHANNELS.TEXT_INJECT,
   IPC_CHANNELS.INPUT_SET_TEST_MODE,
   IPC_CHANNELS.LOCAL_AI_TEST,
+  IPC_CHANNELS.MODELS_GET_STATUS,
+  IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD,
 ]);
 
 const VALID_SEND_CHANNELS = new Set<string>([IPC_CHANNELS.AUDIO_CHUNK]);
@@ -154,6 +156,7 @@ const VALID_EVENT_CHANNELS = new Set<string>([
   IPC_CHANNELS.EVENT_RECORDING_STOP,
   IPC_CHANNELS.EVENT_CALL_UPDATED,
   IPC_CHANNELS.EVENT_NATIVE_INPUT,
+  IPC_CHANNELS.EVENT_MODELS_STATUS,
 ]);
 
 const VALID_DICT_CATEGORIES = new Set<DictionaryCategory>([
@@ -2696,6 +2699,34 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
         const [input] = args as IpcInvokeMap[typeof IPC_CHANNELS.LOCAL_AI_TEST]['args'];
         return runWebLocalAiTest(input, loadSettings()) as IpcInvokeMap[C]['result'];
       }
+      case IPC_CHANNELS.MODELS_GET_STATUS:
+      case IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD: {
+        return {
+          ready: true,
+          allReady: true,
+          downloading: false,
+          whisper: {
+            id: 'whisper',
+            filename: 'ggml-base.bin',
+            state: 'ready',
+            downloadedBytes: 147_951_465,
+            totalBytes: 147_951_465,
+            percent: 100,
+            path: null,
+            error: null,
+          },
+          llm: {
+            id: 'llm',
+            filename: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+            state: 'ready',
+            downloadedBytes: 491_400_032,
+            totalBytes: 491_400_032,
+            percent: 100,
+            path: null,
+            error: null,
+          },
+        } as IpcInvokeMap[C]['result'];
+      }
 
       case IPC_CHANNELS.CALLS_LIST:
         return Array.from(webCalls.values()) as IpcInvokeMap[C]['result'];
@@ -3239,6 +3270,11 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       test: (input) => invoke(IPC_CHANNELS.LOCAL_AI_TEST, input),
     },
 
+    models: {
+      getStatus: () => invoke(IPC_CHANNELS.MODELS_GET_STATUS),
+      ensureDownload: () => invoke(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD),
+    },
+
     events: {
       onStateChanged: (listener) => on(IPC_CHANNELS.EVENT_STATE_CHANGED, listener),
       onAudioLevel: (listener) => on(IPC_CHANNELS.EVENT_AUDIO_LEVEL, listener),
@@ -3250,6 +3286,7 @@ export function createWebOpenFlowApi(options: WebShimOptions = {}): WebOpenFlowA
       onRecordingStop: (listener) => on(IPC_CHANNELS.EVENT_RECORDING_STOP, listener),
       onCallUpdated: (listener) => on(IPC_CHANNELS.EVENT_CALL_UPDATED, listener),
       onNativeInput: () => () => undefined,
+      onModelsStatus: () => () => undefined,
     },
 
     dispose(): void {

@@ -26,7 +26,9 @@ import {
   type ActiveContext,
 } from './injector';
 import { LocalLlmManager } from './localLlm';
-import { LocalWhisperServer } from './localWhisper';
+import { discoverLocalRuntimeBinary } from './localRuntime';
+import { discoverWarmWhisperModel, LocalWhisperServer } from './localWhisper';
+import { LocalModelDownloader } from './modelDownloader';
 import { NativeInputHelper } from './nativeInputHelper';
 import {
   getPermissionsStatus,
@@ -54,6 +56,7 @@ import {
   resolveCloudWhisperModel,
   stripWhisperSilenceHallucination,
   Transcriber,
+  TranscriberError,
   type DictionaryEntry as TranscriberDictionaryEntry,
   type ExternalStyleProfileLike,
   type ProviderPreference,
@@ -134,91 +137,22 @@ export const LOCAL_WHISPER_BINARY_CANDIDATES = [
   'whisper-cli',
 ] as const;
 
-function isExecutableFile(candidatePath: string): boolean {
-  try {
-    const stat = fs.statSync(candidatePath);
-    if (!stat.isFile()) {
-      return false;
-    }
-    fs.accessSync(candidatePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isExistingModelFile(candidatePath: string): boolean {
-  try {
-    const stat = fs.statSync(candidatePath);
-    return stat.isFile() && stat.size > 0;
-  } catch {
-    return false;
-  }
-}
-
 export function discoverLocalWhisperBinary(
-  candidates: readonly string[] = LOCAL_WHISPER_BINARY_CANDIDATES,
+  candidates?: readonly string[],
 ): string | null {
-  for (const rawCandidate of candidates) {
-    const candidate = rawCandidate.trim();
-    if (!candidate) {
-      continue;
-    }
-    if (candidate.includes('/') || candidate.includes(path.sep)) {
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-      continue;
-    }
-    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-    for (const dir of pathEntries) {
-      const resolved = path.join(dir, candidate);
-      if (isExecutableFile(resolved)) {
-        return resolved;
-      }
-    }
+  if (candidates !== undefined) {
+    return discoverLocalRuntimeBinary('whisper-cli', candidates, { includeBundled: false });
   }
-  return null;
+  return discoverLocalRuntimeBinary('whisper-cli', LOCAL_WHISPER_BINARY_CANDIDATES, {
+    includeBundled: true,
+  });
 }
 
 export function discoverLocalWhisperModel(
   configuredPath: string | undefined,
   userDataDir: string,
 ): string | null {
-  const candidates = [
-    configuredPath?.trim() ?? '',
-    path.join(userDataDir, 'models', 'ggml-base.bin'),
-    path.join(userDataDir, 'models', 'ggml-base.en.bin'),
-    path.join(userDataDir, 'models', 'ggml-tiny.en.bin'),
-    path.join(
-      os.homedir(),
-      'Library',
-      'Application Support',
-      'open-flow',
-      'models',
-      'ggml-base.bin',
-    ),
-    path.join(
-      os.homedir(),
-      'Library',
-      'Application Support',
-      'Open Flow',
-      'models',
-      'ggml-base.bin',
-    ),
-  ].filter(Boolean);
-
-  const seen = new Set<string>();
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) {
-      continue;
-    }
-    seen.add(candidate);
-    if (isExistingModelFile(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
+  return discoverWarmWhisperModel(configuredPath, userDataDir);
 }
 
 function isOpenFlowAppContext(
@@ -1312,6 +1246,7 @@ export class OpenFlowMainController {
   private readonly options: OpenFlowMainControllerOptions;
   private readonly localLlm: LocalLlmManager;
   private readonly localWhisper: LocalWhisperServer;
+  private readonly modelDownloader: LocalModelDownloader;
   private readonly nativeInputHelper: NativeInputHelper;
   private pttHotkey: HotkeyManager | null = null;
   private toggleHotkey: HotkeyManager | null = null;
@@ -1451,6 +1386,45 @@ export class OpenFlowMainController {
         }
       },
     });
+    this.modelDownloader = new LocalModelDownloader({
+      userDataDir: this.resolveUserDataDir(),
+      onStatusChange: (status) => {
+        if (this.disposed) {
+          return;
+        }
+        this.windows.sendToHub(IPC_CHANNELS.EVENT_MODELS_STATUS, status);
+      },
+      onModelReady: (id, filePath) => {
+        if (this.disposed) {
+          return;
+        }
+        if (id === 'whisper') {
+          this.localWhisper.resetCooldown();
+          void (async () => {
+            try {
+              const raw = await this.store.getSettings();
+              if (this.disposed) return;
+              const shared = mapStoreSettingsToShared(raw);
+              await this.syncTranscriberFromStore(shared, raw);
+            } catch {
+              // Fallback: still apply model path directly if store read fails.
+              this.transcriber.updateConfig({
+                localCommand: discoverLocalWhisperBinary() ?? undefined,
+                localModelPath: filePath,
+              });
+              if (!process.env.VITEST) {
+                void this.localWhisper.start(filePath);
+              }
+            }
+          })();
+        } else if (id === 'llm') {
+          this.localLlm.resetCooldown();
+          if (!process.env.VITEST) {
+            void this.localLlm.start();
+          }
+        }
+      },
+    });
     this.nativeInputHelper = new NativeInputHelper();
     this.wireNativeInputHelper();
 
@@ -1514,14 +1488,28 @@ export class OpenFlowMainController {
 
     const settings = mapStoreSettingsToShared(rawSettings);
 
+    this.modelDownloader.setConfiguredWhisperModelPath(settings.transcription.localWhisperModelPath);
     await this.syncTranscriberFromStore(settings, rawSettings);
     if (!process.env.VITEST) {
-      void this.localLlm.start();
+      if (this.localLlm.isAvailable()) {
+        void this.localLlm.start();
+      }
       const warmWhisperModel = discoverLocalWhisperModel(
         settings.transcription.localWhisperModelPath,
         this.resolveUserDataDir(),
       );
-      void this.localWhisper.start(warmWhisperModel ?? undefined);
+      if (warmWhisperModel) {
+        void this.localWhisper.start(warmWhisperModel);
+      }
+      // Auto-download missing local voice & AI models when local mode is active (skip for explicit cloud-only configs).
+      const hasConfiguredCloudStt =
+        (settings.transcription.sttProvider === 'openai' && Boolean(settings.transcription.openaiApiKey.trim())) ||
+        (settings.transcription.sttProvider === 'groq' && Boolean(settings.transcription.groqApiKey.trim())) ||
+        (settings.transcription.sttProvider === 'deepgram' && Boolean(settings.transcription.deepgramApiKey.trim()));
+      const hasCustomEndpoint = Boolean(settings.transcription.customEndpointUrl.trim());
+      if (!hasConfiguredCloudStt && !hasCustomEndpoint) {
+        void this.modelDownloader.ensureAll();
+      }
     }
     this.applyLoginItemSetting(settings.general.launchAtLogin);
     this.subscribeCallEvents();
@@ -1603,6 +1591,11 @@ export class OpenFlowMainController {
       this.callAutoDetector.dispose();
     } catch {
       // Ignore call auto-detector teardown errors.
+    }
+    try {
+      this.modelDownloader.dispose();
+    } catch {
+      // Ignore model downloader teardown errors.
     }
     try {
       this.localLlm.dispose();
@@ -3086,7 +3079,37 @@ export class OpenFlowMainController {
       if (sessionSeq !== this.dictationSessionSeq || this.disposed) {
         return null;
       }
-      const appError = toAppError('STT_FAILED', error, true);
+      let appError = toAppError('STT_FAILED', error, true);
+      const modelStatus = this.modelDownloader.getStatus();
+      const isLocalUnavailableError =
+        (error instanceof TranscriberError && error.code === 'LOCAL_UNAVAILABLE') ||
+        appError.message.includes('Local Whisper is not configured');
+      if (!modelStatus.ready && isLocalUnavailableError) {
+        if (modelStatus.whisper.state === 'downloading') {
+          appError = {
+            code: 'STT_FAILED',
+            message: `Finishing one-time voice setup (${modelStatus.whisper.percent}%)… try again in a few seconds.`,
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+        } else if (modelStatus.whisper.state === 'pending') {
+          appError = {
+            code: 'STT_FAILED',
+            message: 'Starting one-time voice setup… try again in a few seconds.',
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+          void this.modelDownloader.ensureAll();
+        } else if (modelStatus.whisper.state === 'error') {
+          appError = {
+            code: 'STT_FAILED',
+            message: 'Voice engine still needs to download. Check Wi-Fi and click Retry in Open Flow.',
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+          void this.modelDownloader.ensureAll();
+        }
+      }
       this.windows.sendError(appError);
       this.updateAppState({
         status: 'error',
@@ -3974,6 +3997,13 @@ export class OpenFlowMainController {
         });
       },
     );
+    ipcMain.handle(IPC_CHANNELS.MODELS_GET_STATUS, () => {
+      return this.modelDownloader.refreshExistingFromDisk();
+    });
+    ipcMain.handle(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD, () => {
+      void this.modelDownloader.ensureAll();
+      return this.modelDownloader.getStatus();
+    });
   }
 }
 

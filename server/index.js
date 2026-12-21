@@ -12,7 +12,7 @@ const path = require('path');
 const express = require('express');
 
 const SERVICE_NAME = 'open-flow-server';
-const SERVICE_VERSION = '0.5.2';
+const SERVICE_VERSION = '0.5.3';
 
 const DEFAULT_PORT = 3001;
 const DEFAULT_HOST = '0.0.0.0';
@@ -1902,27 +1902,66 @@ function findLatestMacDmg(releaseDir, explicitDmgPath) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeHref(rawUrl, fallback = '/download/mac?raw=1') {
+  const candidate = String(rawUrl || '').trim();
+  if (!candidate) return fallback;
+  if (candidate.startsWith('/') && !candidate.startsWith('//')) {
+    return candidate;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Fall through to fallback.
+  }
+  return fallback;
+}
+
+function safeDecodeFilename(rawName, fallback) {
+  try {
+    const decoded = decodeURIComponent(rawName);
+    return decoded || fallback;
+  } catch {
+    return rawName || fallback;
+  }
+}
+
 function resolveMacInstallerInfo(
   releaseDir,
   explicitDmgPath,
   { fallbackUrl = '', fallbackSizeBytes = 0, fallbackSha256 = null } = {}
 ) {
+  const defaultDmgName = `Open-Flow-${SERVICE_VERSION}-arm64.dmg`;
   const filePath = findLatestMacDmg(releaseDir, explicitDmgPath);
   if (!filePath) {
     if (fallbackUrl) {
-      const urlFilename = decodeURIComponent(fallbackUrl.split('/').pop() || 'Open-Flow-0.5.2-arm64.dmg');
+      const urlFilename = safeDecodeFilename(
+        fallbackUrl.split('/').pop() || defaultDmgName,
+        defaultDmgName
+      );
       const versionMatch = urlFilename.match(/(\d+\.\d+\.\d+)/);
       const archMatch = urlFilename.match(/(arm64|x64|universal)/i);
       return {
         available: true,
         filename: urlFilename,
         downloadFilename: urlFilename.replace(/[^A-Za-z0-9._-]+/g, '-'),
-        version: versionMatch ? versionMatch[1] : '0.5.2',
+        version: versionMatch ? versionMatch[1] : SERVICE_VERSION,
         arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
         platform: 'darwin',
         sizeBytes: fallbackSizeBytes,
-        sizeFormatted: fallbackSizeBytes > 0 ? formatBytesHuman(fallbackSizeBytes) : '116.6 MB',
-        signed: 'ad-hoc',
+        sizeFormatted: fallbackSizeBytes > 0 ? formatBytesHuman(fallbackSizeBytes) : 'Apple Silicon DMG',
+        signed: 'developer',
         sha256: fallbackSha256,
         downloadUrl: '/download/mac',
         remoteUrl: fallbackUrl,
@@ -1931,13 +1970,13 @@ function resolveMacInstallerInfo(
     }
     return {
       available: false,
-      filename: 'Open-Flow-0.5.2-arm64.dmg',
-      version: '0.5.2',
+      filename: defaultDmgName,
+      version: SERVICE_VERSION,
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
       sizeFormatted: null,
-      signed: 'ad-hoc',
+      signed: 'developer',
       sha256: null,
       downloadUrl: '/download/mac',
       filePath: null,
@@ -1949,13 +1988,13 @@ function resolveMacInstallerInfo(
   } catch {
     return {
       available: false,
-      filename: 'Open-Flow-0.5.2-arm64.dmg',
-      version: '0.5.2',
+      filename: defaultDmgName,
+      version: SERVICE_VERSION,
       arch: 'arm64',
       platform: 'darwin',
       sizeBytes: 0,
       sizeFormatted: null,
-      signed: 'ad-hoc',
+      signed: 'developer',
       sha256: null,
       downloadUrl: '/download/mac',
       filePath: null,
@@ -1970,12 +2009,12 @@ function resolveMacInstallerInfo(
     available: true,
     filename: rawName,
     downloadFilename: rawName.replace(/[^A-Za-z0-9._-]+/g, '-'),
-    version: versionMatch ? versionMatch[1] : '0.5.2',
+    version: versionMatch ? versionMatch[1] : SERVICE_VERSION,
     arch: archMatch ? archMatch[1].toLowerCase() : 'arm64',
     platform: 'darwin',
     sizeBytes: stat.size,
     sizeFormatted: formatBytesHuman(stat.size),
-    signed: 'ad-hoc',
+    signed: 'developer',
     sha256: null,
     updatedAt: new Date(stat.mtimeMs).toISOString(),
     downloadUrl: '/download/mac',
@@ -2278,6 +2317,99 @@ function createApp(overrides = {}) {
   app.get('/health', handleHealth);
   app.get('/api/health', handleHealth);
 
+  function renderShareDownloadPage(info) {
+    const hrefUrl = sanitizeHref(info.remoteUrl || '/download/mac?raw=1');
+    const safeUrl = escapeHtml(hrefUrl);
+    const safeVersion = escapeHtml(info.version || SERVICE_VERSION);
+    const safeSize = escapeHtml(info.sizeFormatted || 'Apple Silicon DMG');
+    const safeFilename = escapeHtml(info.downloadFilename || `Open-Flow-${SERVICE_VERSION}-arm64.dmg`);
+    const ctaBlock = info.available
+      ? `<a class="cta" href="${safeUrl}" rel="noopener noreferrer">Download for Mac (v${safeVersion})</a>
+    <div class="meta">${safeFilename} · ${safeSize} · Apple Silicon (M1, M2, M3, M4)</div>`
+      : `<div class="cta is-disabled" role="status">Mac installer is updating — please refresh in a moment</div>
+    <div class="meta">Open Flow v${safeVersion} · Apple Silicon (M1, M2, M3, M4)</div>`;
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Download Open Flow for Mac</title>
+  <meta name="description" content="Talk instead of typing on your Mac. Fast, private, 100% on-device voice dictation — no account or API key needed." />
+  <meta property="og:title" content="Open Flow for Mac — Fast, Private Voice Typing" />
+  <meta property="og:description" content="Download Open Flow (v${safeVersion}) for Apple Silicon Mac. 100% local voice typing with zero setup hassle." />
+  <style>
+    :root{--bg:#090802;--card:#121210;--border:rgba(255,255,255,.1);--ink:#f5f5f2;--muted:#a3a39e;--mint:#c2eae0;--green:#2ce890}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(640px circle at 50% 10%,rgba(194,234,224,.10),transparent 65%),var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text",sans-serif;-webkit-font-smoothing:antialiased}
+    .card{width:100%;max-width:480px;padding:34px 30px;border-radius:20px;background:var(--card);border:1px solid var(--border);box-shadow:0 24px 70px rgba(0,0,0,.6)}
+    .brand{display:inline-flex;align-items:center;gap:10px;margin-bottom:18px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+    .logo{width:28px;height:28px;border-radius:8px;background:var(--mint);color:var(--bg);display:grid;place-items:center;font-weight:700;font-size:14px}
+    .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;background:rgba(44,232,144,.1);border:1px solid rgba(44,232,144,.25);color:var(--green);font-size:12px;font-weight:500;margin-bottom:16px}
+    .dot{width:7px;height:7px;border-radius:999px;background:var(--green)}
+    h1{margin:0 0 8px;font-size:26px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+    .sub{margin:0 0 24px;color:var(--muted);font-size:14.5px;line-height:1.5}
+    .cta{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:14px 20px;border-radius:12px;background:var(--mint);color:var(--bg);text-decoration:none;font-weight:600;font-size:15px;transition:transform .12s ease,opacity .12s ease}
+    .cta:hover{opacity:.94;transform:translateY(-1px)}
+    .cta.is-disabled{background:rgba(255,255,255,.08);color:var(--muted);cursor:default}
+    .cta.is-disabled:hover{opacity:1;transform:none}
+    .meta{margin-top:10px;text-align:center;font-size:12px;color:#82827c}
+    .steps{margin:26px 0 0;padding:20px 0 0;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:14px}
+    .steps-title{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:#82827c;margin:0}
+    .step{display:flex;gap:12px;align-items:flex-start;font-size:13.5px;line-height:1.5;color:#d6d6d0}
+    .num{width:22px;height:22px;border-radius:999px;background:rgba(194,234,224,.12);border:1px solid rgba(194,234,224,.28);color:var(--mint);display:grid;place-items:center;font-size:12px;font-weight:600;flex-shrink:0;margin-top:1px}
+    .step strong{color:var(--ink);font-weight:600}
+    .tip{display:block;margin-top:4px;font-size:12.5px;color:var(--muted)}
+    .foot{margin-top:22px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#82827c;gap:12px;flex-wrap:wrap}
+    .foot a{color:var(--mint);text-decoration:none}
+    .foot a:hover{text-decoration:underline}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="logo">|||</span><span>Open Flow</span></div>
+    <div><span class="pill"><span class="dot"></span>100% Private on Your Mac · Free · No API Key</span></div>
+    <h1>Download Open Flow for Mac</h1>
+    <p class="sub">Hold a key, talk naturally, and let go — clean text appears right where you&rsquo;re typing.</p>
+    ${ctaBlock}
+    <section class="steps" aria-label="How to install">
+      <p class="steps-title">3 easy steps to start</p>
+      <div class="step">
+        <span class="num">1</span>
+        <div>Open the downloaded file and drag <strong>Open Flow</strong> into <strong>Applications</strong>.</div>
+      </div>
+      <div class="step">
+        <span class="num">2</span>
+        <div>
+          Open <strong>Open Flow</strong> from Applications.
+          <span class="tip">First time only: if Mac says &ldquo;Apple could not verify&hellip;&rdquo;, click <strong>Done</strong>, open <strong>System Settings &rarr; Privacy &amp; Security</strong>, scroll down, and click <strong>Open Anyway</strong>.</span>
+        </div>
+      </div>
+      <div class="step">
+        <span class="num">3</span>
+        <div>Follow the quick 1-minute setup inside the app. Your voice engine downloads automatically — no account or login needed.</div>
+      </div>
+    </section>
+    <div class="foot">
+      <span>Requires macOS 13+ on Apple Silicon</span>
+      <a href="/app">Open Web Preview &rarr;</a>
+    </div>
+  </main>
+</body>
+</html>`;
+  }
+
+  // Clean public shareable download page for sending directly to friends/family.
+  app.get(['/download', '/share'], (_req, res) => {
+    const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
+      fallbackUrl: config.macDmgFallbackUrl,
+      fallbackSizeBytes: config.macDmgFallbackSizeBytes,
+      fallbackSha256: config.macDmgFallbackSha256,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.status(info.available ? 200 : 503).send(renderShareDownloadPage(info));
+  });
+
   // Public macOS DMG installer download + metadata endpoint
   app.get('/download/mac', (req, res, next) => {
     const info = resolveMacInstallerInfo(config.releaseDir, config.macDmgPath, {
@@ -2301,8 +2433,9 @@ function createApp(overrides = {}) {
       // immediately replaces Render's cold-start waking-up splash page so its 5s
       // refresh timer is unloaded instead of re-triggering downloads in a loop.
       if (!wantsRaw && acceptHeader.includes('text/html')) {
-        const safeUrl = info.remoteUrl.replace(/["'<>]/g, '');
-        const safeName = String(info.downloadFilename || 'Open-Flow-0.5.2-arm64.dmg').replace(/["'<>]/g, '');
+        const rawHref = sanitizeHref(info.remoteUrl);
+        const safeUrl = escapeHtml(rawHref);
+        const safeName = escapeHtml(info.downloadFilename || `Open-Flow-${SERVICE_VERSION}-arm64.dmg`);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.status(200).send(`<!doctype html>
 <html lang="en">
@@ -2324,7 +2457,7 @@ function createApp(overrides = {}) {
     <h1>Open Flow for macOS</h1>
     <p>Your download of <strong>${safeName}</strong> is ready. Click below if it doesn't start automatically.</p>
     <a class="btn" id="dl" href="${safeUrl}">Download ${safeName}</a>
-    <div class="sub"><a href="/install" style="color:#c2eae0">Back to Open Flow Setup</a></div>
+    <div class="sub"><a href="/download" style="color:#c2eae0">Back to Open Flow Download</a></div>
   </div>
   <script>
     (function(){
@@ -2332,7 +2465,7 @@ function createApp(overrides = {}) {
       if (!sessionStorage.getItem(key)) {
         sessionStorage.setItem(key, '1');
         var a = document.createElement('a');
-        a.href = ${JSON.stringify(safeUrl)};
+        a.href = ${JSON.stringify(rawHref)};
         a.rel = 'noopener';
         document.body.appendChild(a);
         a.click();

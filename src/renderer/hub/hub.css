@@ -1559,3 +1559,58 @@
     display: none;
   }
 }
+
+.hub-model-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 22px;
+  background: rgba(194, 234, 224, 0.08);
+  border-bottom: 1px solid rgba(194, 234, 224, 0.22);
+  font-size: 12.5px;
+  color: #e8ecea;
+}
+
+.hub-model-banner.is-error {
+  background: rgba(255, 138, 128, 0.1);
+  border-bottom-color: rgba(255, 138, 128, 0.3);
+  color: #ffb4ab;
+}
+
+.hub-model-banner-text {
+  line-height: 1.35;
+}
+
+.hub-model-banner-track {
+  width: 140px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.hub-model-banner-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2ce890, #c2eae0);
+  transition: width 0.2s ease;
+}
+
+.hub-model-banner-retry {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hub-model-banner-retry:hover {
+  background: rgba(194, 234, 224, 0.18);
+  border-color: rgba(194, 234, 224, 0.45);
+}

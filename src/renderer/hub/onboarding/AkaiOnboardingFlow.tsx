@@ -4,6 +4,7 @@ import {
   type AppError,
   type AudioDevice,
   type KeyboardPreset,
+  type LocalModelsStatus,
   type NativeInputEvent,
   type OnboardingSettings,
   type OnboardingStepId,
@@ -169,6 +170,10 @@ interface ExtendedOpenFlowBridge {
       latencyMs: number;
     }>;
   };
+  models?: {
+    getStatus?: () => Promise<LocalModelsStatus>;
+    ensureDownload?: () => Promise<LocalModelsStatus>;
+  };
   styles?: {
     setActive?: (category: StyleCategory) => Promise<Settings>;
   };
@@ -178,6 +183,7 @@ interface ExtendedOpenFlowBridge {
     onAudioLevel?: (listener: (payload: { level: number; bands?: number[] }) => void) => Unsubscribe;
     onError?: (listener: (error: AppError) => void) => Unsubscribe;
     onRecordingStart?: (listener: (payload: unknown) => void) => Unsubscribe;
+    onModelsStatus?: (listener: (status: LocalModelsStatus) => void) => Unsubscribe;
   };
   app?: {
     checkPermissions?: () => Promise<PermissionsState>;
@@ -241,18 +247,18 @@ const IDLE_BARS = [0.22, 0.28, 0.36, 0.42, 0.48, 0.48, 0.42, 0.36, 0.28, 0.22] a
 
 export const DEFAULT_INSTALLER_INFO: InstallerInfo = {
   available: true,
-  filename: 'Open Flow-0.5.2-arm64.dmg',
-  downloadFilename: 'Open-Flow-0.5.2-arm64.dmg',
-  version: '0.5.2',
+  filename: 'Open Flow-0.5.3-arm64.dmg',
+  downloadFilename: 'Open-Flow-0.5.3-arm64.dmg',
+  version: '0.5.3',
   arch: 'arm64',
   platform: 'darwin',
   sizeBytes: 0,
   sizeFormatted: 'Apple Silicon DMG',
-  signed: 'ad-hoc',
+  signed: 'developer',
   sha256: null,
   downloadUrl: '/download/mac',
   remoteUrl:
-    'https://github.com/Anidorca/open-flow/releases/download/v0.5.2/Open-Flow-0.5.2-arm64.dmg',
+    'https://github.com/Anidorca/open-flow/releases/download/v0.5.3/Open-Flow-0.5.3-arm64.dmg',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1467,6 +1473,8 @@ export function AkaiOnboardingFlow({
   const [localAiTranslateTo, setLocalAiTranslateTo] = useState<string>('none');
   const [localAiTesting, setLocalAiTesting] = useState<boolean>(false);
   const [localAiResult, setLocalAiResult] = useState<LocalAiTestResult | null>(null);
+  const [modelsStatus, setModelsStatus] = useState<LocalModelsStatus | null>(null);
+  const [sawModelsDownload, setSawModelsDownload] = useState<boolean>(false);
 
   // Step 9: Writing Style
   const [styleCategory, setStyleCategory] = useState<StyleCategory>('work');
@@ -4180,7 +4188,162 @@ export function AkaiOnboardingFlow({
   const terminalDownloadUrl = installerInfo.remoteUrl
     ? installerInfo.remoteUrl
     : `${originUrl}${installerInfo.downloadUrl}`;
-  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.2-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.2-arm64.dmg'}`;
+  const terminalInstallCommand = `curl -fL "${terminalDownloadUrl}" -o ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.3-arm64.dmg'} && open ~/Downloads/${installerInfo.downloadFilename || 'Open-Flow-0.5.3-arm64.dmg'}`;
+
+  // Track one-time local voice & AI model auto-download status in Desktop mode.
+  useEffect(() => {
+    if (effectiveWebMode) {
+      return;
+    }
+    const bridge = getBridge();
+    if (!bridge) {
+      return;
+    }
+    let cancelled = false;
+    const applyStatus = (next: LocalModelsStatus | null | undefined) => {
+      if (cancelled || !next) return;
+      setModelsStatus(next);
+      if (next.downloading || !next.ready) {
+        setSawModelsDownload(true);
+      }
+    };
+
+    const loadInitial = async () => {
+      try {
+        const res = bridge.models?.getStatus
+          ? await bridge.models.getStatus()
+          : ((await bridge.invoke?.(IPC_CHANNELS.MODELS_GET_STATUS)) as LocalModelsStatus | undefined);
+        applyStatus(res);
+        if (res && (!res.ready || !res.allReady) && !res.downloading) {
+          const started = bridge.models?.ensureDownload
+            ? await bridge.models.ensureDownload()
+            : ((await bridge.invoke?.(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD)) as
+                | LocalModelsStatus
+                | undefined);
+          applyStatus(started);
+        }
+      } catch {
+        // Ignore bridge errors when models IPC is unavailable in older mocks.
+      }
+    };
+    void loadInitial();
+
+    let unsub: Unsubscribe | undefined;
+    try {
+      if (bridge.events?.onModelsStatus) {
+        unsub = bridge.events.onModelsStatus((status) => applyStatus(status));
+      } else if (bridge.on) {
+        unsub = bridge.on(IPC_CHANNELS.EVENT_MODELS_STATUS, (payload) =>
+          applyStatus(payload as LocalModelsStatus),
+        );
+      }
+    } catch {
+      // Ignore subscription errors in partial test mocks.
+    }
+
+    const onOnline = () => {
+      const run = bridge.models?.ensureDownload
+        ? bridge.models.ensureDownload()
+        : (bridge.invoke?.(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD) as
+            | Promise<LocalModelsStatus | undefined>
+            | undefined);
+      void Promise.resolve(run)
+        .then((next) => applyStatus(next))
+        .catch(() => undefined);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      try {
+        unsub?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    };
+  }, [effectiveWebMode]);
+
+  const handleRetryModelDownload = useCallback(() => {
+    const bridge = getBridge();
+    if (!bridge) return;
+    const run = bridge.models?.ensureDownload
+      ? bridge.models.ensureDownload()
+      : (bridge.invoke?.(IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD) as Promise<LocalModelsStatus | undefined>);
+    void Promise.resolve(run)
+      .then((next) => {
+        if (next) setModelsStatus(next);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const renderModelStatusStrip = (focus: 'whisper' | 'llm' = 'whisper'): React.ReactNode => {
+    if (effectiveWebMode || !modelsStatus) {
+      return null;
+    }
+    const target = focus === 'llm' && modelsStatus.whisper.state === 'ready'
+      ? modelsStatus.llm
+      : modelsStatus.whisper;
+
+    if (target.state === 'ready') {
+      if (!sawModelsDownload) {
+        return null;
+      }
+      return (
+        <div className="akai-model-strip is-ready" data-testid="model-download-strip" role="status">
+          <span className="akai-model-dot is-ok" aria-hidden="true" />
+          <span>
+            {focus === 'llm'
+              ? 'On-device AI brain ready ✓'
+              : 'On-device voice engine ready ✓'}
+          </span>
+        </div>
+      );
+    }
+
+    if (target.state === 'error') {
+      return (
+        <div className="akai-model-strip is-error" data-testid="model-download-strip" role="alert">
+          <div className="akai-model-strip-row">
+            <span className="akai-model-strip-label">
+              {target.error || 'Voice engine download paused. Check Wi-Fi and retry.'}
+            </span>
+            <button
+              type="button"
+              className="akai-model-retry-btn"
+              onClick={handleRetryModelDownload}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const label =
+      target.id === 'whisper'
+        ? `Setting up on-device voice engine… ${target.percent}%`
+        : `Downloading local AI polish model… ${target.percent}%`;
+
+    return (
+      <div className="akai-model-strip is-downloading" data-testid="model-download-strip" role="status">
+        <div className="akai-model-strip-row">
+          <span className="akai-model-strip-label">{label}</span>
+          <span className="akai-model-strip-pct">{target.percent}%</span>
+        </div>
+        <div className="akai-model-bar-track" aria-hidden="true">
+          <div
+            className="akai-model-bar-fill"
+            style={{ width: `${Math.max(4, target.percent)}%` }}
+          />
+        </div>
+      </div>
+    );
+  };
 
   const handleCopyTerminal = useCallback(async () => {
     try {
@@ -4764,6 +4927,8 @@ export function AkaiOnboardingFlow({
                 </p>
               ) : null}
 
+              {renderModelStatusStrip('whisper')}
+
               <div className="akai-card-footer is-end">
                 <button
                   type="button"
@@ -5184,6 +5349,8 @@ export function AkaiOnboardingFlow({
                 </button>
               </div>
 
+              {renderModelStatusStrip('whisper')}
+
               {/* Two Crystal-Clear Live Mini-Tasks */}
               <div className="akai-task-grid">
                 <div
@@ -5493,6 +5660,8 @@ export function AkaiOnboardingFlow({
                 </div>
               </div>
 
+              {renderModelStatusStrip('llm')}
+
               {/* Short Keywords Editor */}
               <div className="akai-local-block">
                 <label htmlFor={keywordInputId} className="akai-field-label">
@@ -5745,8 +5914,13 @@ export function AkaiOnboardingFlow({
                     }}
                   >
                     <DownloadIcon />
-                    <span>Download Mac App (v{installerInfo.version || '0.5.2'})</span>
+                    <span>Download Mac App (v{installerInfo.version || '0.5.3'})</span>
                   </a>
+
+                  <p className="akai-install-note">
+                    Apple Silicon Mac (M1–M4). First open: if Mac shows a notice, open{' '}
+                    <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.
+                  </p>
 
                   <button
                     type="button"

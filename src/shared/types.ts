@@ -1182,6 +1182,29 @@ export interface ProviderTestResult {
 // ---------------------------------------------------------------------------
 
 /** Canonical registry of all Electron IPC channel names. */
+export type LocalModelState = 'ready' | 'downloading' | 'pending' | 'error';
+
+export interface LocalModelEntryStatus {
+  id: 'whisper' | 'llm';
+  filename: string;
+  state: LocalModelState;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  path: string | null;
+  error: string | null;
+}
+
+export interface LocalModelsStatus {
+  /** True once the Whisper speech-to-text model is downloaded and ready for dictation. */
+  ready: boolean;
+  /** True once both Whisper and the local Qwen2.5 polish model are downloaded and ready. */
+  allReady: boolean;
+  downloading: boolean;
+  whisper: LocalModelEntryStatus;
+  llm: LocalModelEntryStatus;
+}
+
 export const IPC_CHANNELS = {
   // App & Window lifecycle
   APP_GET_STATE: 'app:get-state',
@@ -1266,6 +1289,8 @@ export const IPC_CHANNELS = {
   TEXT_INJECT: 'text:inject',
   INPUT_SET_TEST_MODE: 'input:set-test-mode',
   LOCAL_AI_TEST: 'local-ai:test',
+  MODELS_GET_STATUS: 'models:get-status',
+  MODELS_ENSURE_DOWNLOAD: 'models:ensure-download',
 
   // Main -> Renderer push events
   EVENT_STATE_CHANGED: 'event:state-changed',
@@ -1278,6 +1303,7 @@ export const IPC_CHANNELS = {
   EVENT_RECORDING_STOP: 'event:recording-stop',
   EVENT_CALL_UPDATED: 'event:call-updated',
   EVENT_NATIVE_INPUT: 'event:native-input',
+  EVENT_MODELS_STATUS: 'event:models-status',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -1547,6 +1573,14 @@ export interface IpcInvokeMap {
     args: [input: { text: string; keywords?: string[]; translateTo?: string; style?: string }];
     result: { ok: boolean; output: string; engine: 'local-llama' | 'local-rules'; model: string; latencyMs: number };
   };
+  [IPC_CHANNELS.MODELS_GET_STATUS]: {
+    args: [];
+    result: LocalModelsStatus;
+  };
+  [IPC_CHANNELS.MODELS_ENSURE_DOWNLOAD]: {
+    args: [];
+    result: LocalModelsStatus;
+  };
 }
 
 export type IpcInvokeChannel = keyof IpcInvokeMap;
@@ -1570,6 +1604,7 @@ export interface IpcEventMap {
   [IPC_CHANNELS.EVENT_RECORDING_STOP]: { reason: 'completed' | 'cancelled' | 'timeout'; timestamp: number };
   [IPC_CHANNELS.EVENT_CALL_UPDATED]: CallRecording;
   [IPC_CHANNELS.EVENT_NATIVE_INPUT]: NativeInputEvent;
+  [IPC_CHANNELS.EVENT_MODELS_STATUS]: LocalModelsStatus;
 }
 
 export type IpcEventChannel = keyof IpcEventMap;

@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
+import { discoverLocalRuntimeBinary, isValidWhisperModelFile } from './localRuntime';
 
 export const LOCAL_WHISPER_HOST = '127.0.0.1';
 export const LOCAL_WHISPER_PORT = 18492;
@@ -16,11 +17,12 @@ export const LOCAL_WHISPER_SERVER_BINARY_CANDIDATES = [
   'whisper-server',
 ] as const;
 
-const STARTUP_HEALTH_TIMEOUT_MS = 10_000;
+const STARTUP_HEALTH_TIMEOUT_MS = 25_000;
 const STARTUP_POLL_INTERVAL_MS = 100;
 const KILL_ESCALATION_MS = 500;
 const RESTART_COOLDOWN_MS = 15_000;
 const PRE_SPAWN_STOP_WAIT_MS = 250;
+const MAX_STDERR_CHARS = 2048;
 
 export interface LocalWhisperServerOptions {
   userDataDir?: string;
@@ -60,15 +62,6 @@ function isExecutableFile(candidatePath: string): boolean {
   }
 }
 
-function isValidWhisperModelFile(candidatePath: string): boolean {
-  try {
-    const stat = fs.statSync(candidatePath);
-    return stat.isFile() && stat.size > 1_000_000;
-  } catch {
-    return false;
-  }
-}
-
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
@@ -101,28 +94,14 @@ function allocateFreeLoopbackPort(host: string): Promise<number> {
 }
 
 export function discoverLocalWhisperServerBinary(
-  candidates: readonly string[] = LOCAL_WHISPER_SERVER_BINARY_CANDIDATES,
+  candidates?: readonly string[],
 ): string | null {
-  for (const rawCandidate of candidates) {
-    const candidate = rawCandidate.trim();
-    if (!candidate) {
-      continue;
-    }
-    if (candidate.includes('/') || candidate.includes(path.sep)) {
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-      continue;
-    }
-    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-    for (const dir of pathEntries) {
-      const resolved = path.join(dir, candidate);
-      if (isExecutableFile(resolved)) {
-        return resolved;
-      }
-    }
+  if (candidates !== undefined) {
+    return discoverLocalRuntimeBinary('whisper-server', candidates, { includeBundled: false });
   }
-  return null;
+  return discoverLocalRuntimeBinary('whisper-server', LOCAL_WHISPER_SERVER_BINARY_CANDIDATES, {
+    includeBundled: true,
+  });
 }
 
 export function discoverWarmWhisperModel(explicitPath?: string, userDataDir?: string): string | null {
@@ -194,6 +173,7 @@ export class LocalWhisperServer {
   private disposed = false;
   private startPromise: Promise<boolean> | null = null;
   private lastFailedStartAt = 0;
+  private lastStderr = '';
   private activeBinaryPath: string | null = null;
   private activeModelPath: string | null = null;
   private desiredModelPath: string | null = null;
@@ -272,6 +252,14 @@ export class LocalWhisperServer {
       modelPath,
       inferenceUrl: this.getInferenceUrl(),
     };
+  }
+
+  public resetCooldown(): void {
+    this.lastFailedStartAt = 0;
+  }
+
+  public getLastStderr(): string {
+    return this.lastStderr;
   }
 
   public async start(preferredModelPath?: string): Promise<boolean> {
@@ -402,8 +390,12 @@ export class LocalWhisperServer {
     this.ready = false;
     this.attachProcessExitHandler();
 
+    this.lastStderr = '';
     child.stdout?.on('data', () => {});
-    child.stderr?.on('data', () => {});
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      this.lastStderr = (this.lastStderr + text).slice(-MAX_STDERR_CHARS);
+    });
 
     let exited = false;
     const markExited = (): void => {

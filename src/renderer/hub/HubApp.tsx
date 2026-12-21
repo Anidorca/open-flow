@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { LocalModelsStatus } from '../../shared/types';
 import {
   StagingFeedbackBanner,
   isWebMode,
@@ -110,6 +111,11 @@ interface PreloadBridge {
   events?: {
     onStateChanged?: (cb: (state: { status?: string }) => void) => (() => void) | void;
     onSettingsChanged?: (cb: (settings: unknown) => void) => (() => void) | void;
+    onModelsStatus?: (cb: (status: LocalModelsStatus) => void) => (() => void) | void;
+  };
+  models?: {
+    getStatus?: () => Promise<LocalModelsStatus>;
+    ensureDownload?: () => Promise<LocalModelsStatus>;
   };
 }
 
@@ -1181,6 +1187,7 @@ export function HubApp({
   const [bridgeStatus, setBridgeStatus] = useState<EngineStatus | null>(null);
   const [bridgeHotkey, setBridgeHotkey] = useState<string | null>(null);
   const [bridgeVersion, setBridgeVersion] = useState<string | undefined>(undefined);
+  const [modelsStatus, setModelsStatus] = useState<LocalModelsStatus | null>(null);
 
   const hotkeyLabel = propHotkeyLabel ?? bridgeHotkey ?? 'Fn';
   const appVersion = propAppVersion ?? bridgeVersion;
@@ -1311,6 +1318,52 @@ export function HubApp({
             }
           })
           .catch(() => undefined);
+      }
+
+      if (!effectiveWebMode) {
+        const readModels = preload.models?.getStatus
+          ? () => preload.models!.getStatus!()
+          : preload.invoke
+            ? () => preload.invoke!('models:get-status') as Promise<LocalModelsStatus | undefined>
+            : null;
+        if (readModels) {
+          void Promise.resolve(readModels())
+            .then((st) => {
+              if (!cancelled && st) setModelsStatus(st);
+            })
+            .catch(() => undefined);
+        }
+        if (preload.events?.onModelsStatus) {
+          const unsubModels = preload.events.onModelsStatus((st) => {
+            if (!cancelled && st) setModelsStatus(st);
+          });
+          if (unsubModels) cleanups.push(unsubModels);
+        } else if (preload.on) {
+          const unsubModels = preload.on('event:models-status', (payload) => {
+            if (!cancelled && isRecord(payload) && isRecord(payload.whisper)) {
+              setModelsStatus(payload as unknown as LocalModelsStatus);
+            }
+          });
+          if (unsubModels) cleanups.push(unsubModels);
+        }
+        const onOnline = () => {
+          const ensure = preload.models?.ensureDownload
+            ? () => preload.models!.ensureDownload!()
+            : preload.invoke
+              ? () => preload.invoke!('models:ensure-download') as Promise<LocalModelsStatus | undefined>
+              : null;
+          if (ensure) {
+            void Promise.resolve(ensure())
+              .then((st) => {
+                if (!cancelled && st) setModelsStatus(st);
+              })
+              .catch(() => undefined);
+          }
+        };
+        if (typeof window !== 'undefined') {
+          window.addEventListener('online', onOnline);
+          cleanups.push(() => window.removeEventListener('online', onOnline));
+        }
       }
 
       if (preload.events?.onStateChanged) {
@@ -1618,6 +1671,55 @@ export function HubApp({
             appVersion={appVersion}
             onFeedbackSubmit={onFeedbackSubmit}
           />
+        ) : modelsStatus && !modelsStatus.allReady ? (
+          (() => {
+            const activeEntry =
+              modelsStatus.whisper.state !== 'ready' ? modelsStatus.whisper : modelsStatus.llm;
+            if (activeEntry.state === 'pending' && !modelsStatus.downloading) {
+              return null;
+            }
+            const isErr = activeEntry.state === 'error';
+            const label = isErr
+              ? activeEntry.error || 'Voice engine download paused. Check Wi-Fi and click Retry.'
+              : activeEntry.id === 'whisper'
+                ? `Setting up on-device voice engine… ${activeEntry.percent}%`
+                : `Downloading local AI polish model… ${activeEntry.percent}%`;
+            return (
+              <div
+                className={`hub-model-banner${isErr ? ' is-error' : ''}`}
+                role={isErr ? 'alert' : 'status'}
+                data-testid="hub-model-banner"
+              >
+                <span className="hub-model-banner-text">{label}</span>
+                {isErr ? (
+                  <button
+                    type="button"
+                    className="hub-model-banner-retry"
+                    onClick={() => {
+                      const preload = getWindowHost()?.openflow;
+                      const run = preload?.models?.ensureDownload
+                        ? preload.models.ensureDownload()
+                        : (preload?.invoke?.('models:ensure-download') as Promise<LocalModelsStatus | undefined>);
+                      void Promise.resolve(run)
+                        .then((st) => {
+                          if (st) setModelsStatus(st);
+                        })
+                        .catch(() => undefined);
+                    }}
+                  >
+                    Retry
+                  </button>
+                ) : (
+                  <div className="hub-model-banner-track" aria-hidden="true">
+                    <div
+                      className="hub-model-banner-fill"
+                      style={{ width: `${Math.max(4, activeEntry.percent)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()
         ) : null}
 
         <header className="hub-topbar">
